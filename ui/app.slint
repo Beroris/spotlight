@@ -1256,6 +1256,7 @@ component HomeCardView inherits Rectangle {
     in property <length> words-width: root.art-size;
     in property <float> words-fade: 1;
     callback open();
+    callback context(length, length);
     callback play();
 
     property <length> art-size: root.width - 16px;
@@ -1276,6 +1277,11 @@ component HomeCardView inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.open(); }
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
 
         Rectangle {
             x: 8px;
@@ -1370,6 +1376,7 @@ component HomeTileView inherits Rectangle {
     // The tile's width on screen while Home is resizing.
     in property <length> shown-width: root.width;
     callback open();
+    callback context(length, length);
     callback play();
 
     property <length> nudge: touch.has-hover ? 3px : 0px;
@@ -1385,6 +1392,11 @@ component HomeTileView inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.open(); }
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
 
         RoundedArtwork {
             x: 6px;
@@ -2992,6 +3004,43 @@ export component AppWindow inherits Window {
     callback open_home_card(int, int);
     // Plays a Home card's songs, staying on Home.
     callback play_home_card(int, int);
+
+    // ─── Mix: several lists shuffled together ───
+    // The lists in the mix playing, in the order they went in. Empty while no mix plays.
+    in-out property <[string]> mix_titles: [];
+    // Whether the page open in place of a playlist can go in a mix, and is in it.
+    in-out property <bool> detail_mixable: false;
+    in-out property <bool> detail_in_mix: false;
+    // Whether the library playlist open is in the mix.
+    in-out property <bool> library_page_in_mix: false;
+    // Asked as a playlist's or card's menu opens.
+    callback playlist_in_mix(int) -> bool;
+    callback home_card_in_mix(int, int) -> bool;
+    // Puts a library playlist, a Home card or the page open into the mix, or takes it out.
+    callback mix_playlist(int);
+    callback mix_home_card(int, int);
+    callback mix_page();
+    callback remove_mix_source(int);
+    // The menu for a playlist or card: what it's for (0 library, 1 Home) and where it opened.
+    property <int> source-menu-kind: 0;
+    property <int> source-menu-a: 0;
+    property <int> source-menu-b: 0;
+    property <bool> source-menu-in-mix: false;
+    property <length> source-menu-x: 0px;
+    property <length> source-menu-y: 0px;
+    property <bool> page-in-mix: root.in-search ? root.detail_in_mix : root.library_page_in_mix;
+    property <bool> page-mixable: root.in-search ? root.detail_mixable : root.selected_playlist_index >= 0;
+
+    function open-source-menu(kind: int, a: int, b: int, x: length, y: length) {
+        root.source-menu-kind = kind;
+        root.source-menu-a = a;
+        root.source-menu-b = b;
+        root.source-menu-in-mix = kind == 0 ? root.playlist_in_mix(a) : root.home_card_in_mix(a, b);
+        root.source-menu-x = x;
+        root.source-menu-y = y;
+        source-menu.show();
+    }
+
     callback clear_queue();
     callback toggle_fullscreen();
     // The mini player: the window shrinks to a small card of the song playing.
@@ -4161,6 +4210,11 @@ export component AppWindow inherits Window {
                                                     root.open-playlist(index);
                                                     root.activate_playlist(index);
                                                 }
+                                                pointer-event(event) => {
+                                                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                                                        root.open-source-menu(0, index, 0, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                    }
+                                                }
 
                                                 Rectangle {
                                                     x: 0px;
@@ -4423,6 +4477,7 @@ export component AppWindow inherits Window {
                                                 shown-width: home-row.cell-shown;
                                                 open => { root.leave-for-detail(); root.open_home_card(si, ci); keys.focus(); }
                                                 play => { root.play_home_card(si, ci); keys.focus(); }
+                                                context(x, y) => { root.open-source-menu(1, si, ci, x, y); }
                                             }
                                             if !section.tiles && home-cell.in-row : HomeCardView {
                                                 card: card;
@@ -4431,6 +4486,7 @@ export component AppWindow inherits Window {
                                                 words-fade: root.home-words-fade;
                                                 open => { root.leave-for-detail(); root.open_home_card(si, ci); keys.focus(); }
                                                 play => { root.play_home_card(si, ci); keys.focus(); }
+                                                context(x, y) => { root.open-source-menu(1, si, ci, x, y); }
                                             }
                                         }
                                     }
@@ -4648,6 +4704,17 @@ export component AppWindow inherits Window {
                                         height: 38px;
                                         mouse-cursor: pointer;
                                         clicked => { root.play-view(); }
+                                    }
+                                }
+
+                                // Shuffles this list in with what's playing.
+                                if root.page-mixable && !root.show_home : Rectangle {
+                                    width: root.page-in-mix ? 144px : 112px;
+                                    TextButton {
+                                        text: root.page-in-mix ? "Remove from mix" : "Add to mix";
+                                        button-width: parent.width;
+                                        height: 38px;
+                                        clicked => { root.mix_page(); }
                                     }
                                 }
 
@@ -5197,6 +5264,42 @@ export component AppWindow inherits Window {
                                     button-width: 58px;
                                     height: 26px;
                                     clicked => { root.clear_queue(); }
+                                }
+                            }
+                            // The lists shuffled together, each with a cross to take it out.
+                            if root.mix_titles.length > 0 : VerticalLayout {
+                                padding-bottom: 8px;
+                                spacing: 2px;
+                                Text {
+                                    height: 22px;
+                                    text: root.mix_titles.length == 1 ? "Shuffling 1 list. Add more from a playlist's menu" : "Mixing \{root.mix_titles.length} lists";
+                                    color: AppTheme.subtle-text;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                for title[mi] in root.mix_titles : Rectangle {
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    background: AppTheme.text.with-alpha(0.05);
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 2px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: title;
+                                            color: AppTheme.text;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            QueueGlyph { clicked => { root.remove_mix_source(mi); } }
+                                        }
+                                    }
                                 }
                             }
                             QueueList {
@@ -7503,6 +7606,48 @@ export component AppWindow inherits Window {
                     clicked => {
                         track-menu.close();
                         root.track_menu_action("copy-link", root.track_context_index);
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
+
+    // A playlist's or Home card's menu.
+    source-menu := PopupWindow {
+        close-policy: close-on-click-outside;
+        width: 200px;
+        // Two rows, a divider, the gaps and the padding.
+        height: 2 * 32px + 1px + 2 * 2px + 12px;
+        x: max(8px, min(root.source-menu-x, root.width - self.width - 8px));
+        y: max(8px, min(root.source-menu-y, root.height - self.height - 8px));
+
+        MenuSurface {
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+
+                MenuItem {
+                    text: "Play";
+                    clicked => {
+                        source-menu.close();
+                        if (root.source-menu-kind == 0) {
+                            root.activate_playlist(root.source-menu-a);
+                        } else {
+                            root.play_home_card(root.source-menu-a, root.source-menu-b);
+                        }
+                    }
+                }
+                Divider { height: 1px; background: AppTheme.text.transparentize(0.9); }
+                MenuItem {
+                    text: root.source-menu-in-mix ? "Remove from mix" : "Add to mix";
+                    clicked => {
+                        source-menu.close();
+                        if (root.source-menu-kind == 0) {
+                            root.mix_playlist(root.source-menu-a);
+                        } else {
+                            root.mix_home_card(root.source-menu-a, root.source-menu-b);
+                        }
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
