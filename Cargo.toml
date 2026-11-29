@@ -110,11 +110,9 @@ rodio = { version = "0.21", default-features = false, features = ["playback"] }
 [build-dependencies]
 slint-build = "1.7"
 
-# The exe's icon, made from the logo. A build script's dependencies go by the computer that
-# builds, which is the one it runs on.
+# Embeds the exe's icon. A build script's dependencies go by the computer that builds, which is
+# the one it runs on.
 [target.'cfg(target_os = "windows")'.build-dependencies]
-ico = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
 winres = "0.1"
 
 # Real-time audio DSP must be fast even in debug builds, or playback can stutter.
