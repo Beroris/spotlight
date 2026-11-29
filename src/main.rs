@@ -19,6 +19,7 @@ mod lyrics;
 mod media_controls;
 mod media_keys;
 mod memory_trim;
+mod mix;
 mod models;
 mod playback;
 mod spotify;
@@ -107,6 +108,13 @@ struct AppState {
     home_songs_at: HashMap<String, Instant>,
     selected_playlist_uri: String,
     active_queue_playlist_uri: String,
+    /// The lists shuffled together while `active_queue_playlist_uri` is the mix.
+    mix: Vec<mix::MixSource>,
+    /// The list the music last started from, which a new mix starts with.
+    playing_source: Option<mix::MixSource>,
+    /// What the page open in place of a playlist is, when it can go in a mix: the
+    /// `track_view_generation` it was opened as, its key and its title.
+    detail_page: Option<(u64, String, String)>,
     current_track_uri: Option<String>,
     latest_local_track_uri: Option<String>,
     /// Whether the song this PC is playing has played long enough for Recently played.
@@ -522,6 +530,9 @@ fn main() -> Result<()> {
         home_songs_at: HashMap::new(),
         selected_playlist_uri: LIKED_SONGS_PLAYLIST_URI.to_string(),
         active_queue_playlist_uri: LIKED_SONGS_PLAYLIST_URI.to_string(),
+        mix: Vec::new(),
+        playing_source: None,
+        detail_page: None,
         current_track_uri: None,
         latest_local_track_uri: None,
         play_watch: history::Watch::default(),
@@ -1702,6 +1713,8 @@ fn bind_callbacks(
                     let mut guard = state.lock().unwrap();
                     guard.session = guard.session.wrapping_add(1);
                     guard.track_view_generation = guard.track_view_generation.wrapping_add(1);
+                    guard.mix.clear();
+                    guard.playing_source = None;
                     guard.token = None;
                     guard.local_playback_token = None;
                     guard.config.token = None;
@@ -1884,6 +1897,8 @@ fn bind_callbacks(
                             // doesn't count for this one.
                             guard.session = guard.session.wrapping_add(1);
                             guard.play_watch.stopped();
+                            guard.mix.clear();
+                            guard.playing_source = None;
                             guard.token = Some(token.clone());
                             guard.config.token = Some(token.clone());
                             // Known now, so a Reconnect straight after can still tell.
@@ -2487,6 +2502,14 @@ fn bind_callbacks(
             ui.set_track_view_meta("".into());
             ui.set_selected_playlist_index(-1);
             show_tracks(&ui, Vec::new());
+            show_mix(&ui, &state);
+            // A Home card is known by its link. Pages from the song playing or a song's menu
+            // are known by what they are and their title, once it has come.
+            let mix_key = match &source {
+                DetailSource::History => None,
+                DetailSource::Card { card, .. } => Some(card.uri.clone()),
+                _ => Some(String::new()),
+            };
             let ui_weak = ui_weak.clone();
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
@@ -2509,12 +2532,17 @@ fn bind_callbacks(
                                 guard.selected_playlist_uri = SEARCH_RESULTS_URI.to_string();
                                 guard.track_uris = tracks.iter().map(|track| track.uri.clone()).collect();
                                 guard.playlist_track_cache.insert(SEARCH_RESULTS_URI.to_string(), tracks.clone());
+                                guard.detail_page = mix_key.map(|key| {
+                                    let key = if key.is_empty() { format!("{kicker}:{title}") } else { key };
+                                    (generation, key, title.clone())
+                                });
                             }
                             show_tracks(&ui, tracks);
                             ui.set_track_view_title(title.into());
                             ui.set_track_view_kicker(kicker.into());
                             ui.set_selected_playlist_index(-1);
                             ui.set_selected_liked_song_index(-1);
+                            show_mix(&ui, &state);
                         }
                         Err(error) => {
                             append_log(&ui, &format!("Couldn't open that page: {error}"));
@@ -2837,6 +2865,8 @@ fn bind_callbacks(
                             let shuffled = state.lock().unwrap().config.play_modes.for_list(&chosen.uri).is_some_and(|modes| modes.shuffle);
                             let songs = state.lock().unwrap().playlist_track_cache.get(&chosen.uri).map_or(0, Vec::len);
                             let first = if shuffled && songs > 0 { rand::thread_rng().gen_range(0..songs) } else { 0 };
+                            let source = home_card_source(&state.lock().unwrap(), &chosen);
+                            note_playing_source(&state, source);
                             play_from_list(&ui_weak, &player_runtime, &state, &spotify_api, chosen.uri, first, false)
                         }
                         (Err(error), _) => {
@@ -3117,7 +3147,300 @@ fn bind_callbacks(
         }
     });
 
+    bind_mix_callbacks(ui, Arc::clone(&runtime), Arc::clone(&state), spotify_api.clone());
     bind_playback_callbacks(ui, runtime, state, spotify_api);
+}
+
+/// The library list at `uri` as a list for a mix, with the songs it has loaded.
+fn library_source(guard: &AppState, uri: &str) -> Option<mix::MixSource> {
+    let title = if uri == LIKED_SONGS_PLAYLIST_URI {
+        "Liked Songs".to_string()
+    } else {
+        guard.config.library_snapshot.playlists.iter().find(|playlist| playlist.uri == uri)?.name.clone()
+    };
+    let songs = guard.playlist_track_cache.get(uri).cloned().unwrap_or_default();
+    Some(mix::MixSource { key: uri.to_string(), title, songs })
+}
+
+/// The page open in place of a playlist as a list for a mix, if it can be one.
+fn detail_page_source(guard: &AppState) -> Option<mix::MixSource> {
+    let (generation, key, title) = guard.detail_page.clone()?;
+    if generation != guard.track_view_generation || guard.selected_playlist_uri != SEARCH_RESULTS_URI {
+        return None;
+    }
+    let songs = guard.playlist_track_cache.get(SEARCH_RESULTS_URI).cloned().unwrap_or_default();
+    Some(mix::MixSource { key, title, songs })
+}
+
+/// A Home card as a list for a mix, once its songs have loaded.
+fn home_card_source(guard: &AppState, card: &home::HomeCard) -> Option<mix::MixSource> {
+    let uri = if card.kind == home::CardKind::LikedSongs { LIKED_SONGS_PLAYLIST_URI } else { card.uri.as_str() };
+    if let Some(source) = library_source(guard, uri) {
+        return Some(source);
+    }
+    let songs = guard.playlist_track_cache.get(&card.uri).cloned().unwrap_or_default();
+    Some(mix::MixSource { key: card.uri.clone(), title: card.title.clone(), songs })
+}
+
+/// Notes the list music is starting from, for a mix started while it plays.
+fn note_playing_source(state: &Arc<Mutex<AppState>>, source: Option<mix::MixSource>) {
+    state.lock().unwrap().playing_source = source.filter(|source| !source.songs.is_empty());
+}
+
+fn mixing(guard: &AppState) -> bool {
+    guard.active_queue_playlist_uri == mix::MIX_URI && !guard.mix.is_empty()
+}
+
+fn in_mix(guard: &AppState, key: &str) -> bool {
+    mixing(guard) && guard.mix.iter().any(|source| source.key == key)
+}
+
+/// The key of the playlist at `index` in the library list: 0 is Liked Songs.
+fn library_key(guard: &AppState, index: i32) -> Option<String> {
+    match index {
+        0 => Some(LIKED_SONGS_PLAYLIST_URI.to_string()),
+        index if index > 0 => guard.playlist_uris.get(index as usize - 1).cloned(),
+        _ => None,
+    }
+}
+
+/// Shows the lists in the mix under Next up, and whether the page open is one of them.
+fn show_mix(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let (titles, page_mixable, page_in_mix, library_page_in_mix) = {
+        let guard = state.lock().unwrap();
+        let titles: Vec<SharedString> = if mixing(&guard) { guard.mix.iter().map(|source| source.title.as_str().into()).collect() } else { Vec::new() };
+        let page = detail_page_source(&guard);
+        let page_in_mix = page.as_ref().is_some_and(|page| in_mix(&guard, &page.key));
+        let library_page_in_mix = in_mix(&guard, &guard.selected_playlist_uri);
+        (titles, page.is_some(), page_in_mix, library_page_in_mix)
+    };
+    let shown = ui.get_mix_titles();
+    if shown.row_count() != titles.len() || shown.iter().zip(&titles).any(|(a, b)| a != *b) {
+        ui.set_mix_titles(ModelRc::from(Rc::new(VecModel::from(titles))));
+    }
+    ui.set_detail_mixable(page_mixable);
+    ui.set_detail_in_mix(page_in_mix);
+    ui.set_library_page_in_mix(library_page_in_mix);
+}
+
+/// Puts `source` into the mix, or takes it out, and plays the mix as it now is.
+fn toggle_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, source: mix::MixSource) {
+    if source.songs.is_empty() {
+        show_toast(ui, "That has no songs to mix", true);
+        return;
+    }
+    let title = source.title.clone();
+    let song_playing = ui.get_current_track_uri().to_string();
+    let (added, was_mixing, left) = {
+        let mut guard = state.lock().unwrap();
+        let was_mixing = mixing(&guard);
+        let playing = guard.playing_source.clone();
+        let song_playing = Some(song_playing.as_str()).filter(|uri| !uri.is_empty());
+        let added = mix::toggle(&mut guard.mix, was_mixing, playing.as_ref(), song_playing, source);
+        (added, was_mixing, guard.mix.len())
+    };
+    if left == 0 {
+        // The last list out: the music carries on as it is, with no mix.
+        state.lock().unwrap().active_queue_playlist_uri.clear();
+        show_mix(ui, state);
+        show_toast(ui, "Mix ended", false);
+        return;
+    }
+    // The song playing carries on into the mix, from where it is, when it's part of what's
+    // mixed or a mix was already playing. Anything else, the mix starts afresh.
+    let keep = {
+        let guard = state.lock().unwrap();
+        let from_mix = guard.mix.iter().any(|source| source.has_song(&song_playing));
+        (was_mixing || from_mix).then(|| guard.now_playing.clone()).flatten().filter(|song| song.uri == song_playing)
+    };
+    play_mix(ui, runtime, state, spotify_api, keep);
+    show_mix(ui, state);
+    let message = match (added, left) {
+        (true, 1) => format!("Shuffling {title}. Add more to mix them in"),
+        (true, _) => format!("Added {title} to the mix"),
+        (false, _) => format!("Took {title} out of the mix"),
+    };
+    show_toast(ui, &message, false);
+}
+
+/// Deals the mix's songs anew and plays them, carrying on from `keep` if given.
+fn play_mix(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, keep: Option<FullTrack>) {
+    let position_ms = if keep.is_some() { ui.get_progress_ms().max(0) } else { 0 };
+    let songs = {
+        let mut guard = state.lock().unwrap();
+        let songs = mix::deal(&guard.mix, keep.as_ref());
+        guard.playlist_track_cache.insert(mix::MIX_URI.to_string(), songs.clone());
+        guard.active_queue_playlist_uri = mix::MIX_URI.to_string();
+        guard.queue_override_tracks = songs.iter().skip(1).take(MAX_LOCAL_QUEUE_TRACKS).cloned().collect();
+        guard.queue_override_active = true;
+        guard.queue_edit = None;
+        guard.queue_edited_at = None;
+        songs
+    };
+    let Some(first) = songs.first() else { return };
+    if keep.is_none() {
+        {
+            let mut guard = state.lock().unwrap();
+            guard.track_start_generation = guard.track_start_generation.wrapping_add(1);
+        }
+        set_now_playing_from_track(ui, state, first, NowPlayingUpdate::Optimistic);
+    }
+    repaint_queue(ui, state);
+    // The mix is already shuffled. Spotify's shuffle would deal it again, and could start it
+    // on another song than the one playing.
+    let modes = Modes { shuffle: false, repeat: ui.get_repeat_mode().to_string() };
+    ui.set_shuffle_enabled(false);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.optimistic_shuffle_enabled = Some(false);
+        guard.optimistic_shuffle_until = Some(Instant::now() + Duration::from_secs(5));
+    }
+    file_log(&format!("Mix: {} lists, {} songs", state.lock().unwrap().mix.len(), songs.len()));
+    let uris = track_uris(&songs);
+    {
+        let ui_weak = ui.as_weak();
+        let state = Arc::clone(state);
+        let spotify_api = spotify_api.clone();
+        runtime.spawn(async move {
+            warm_queue_art_and_repaint(ui_weak, state, spotify_api).await;
+        });
+    }
+    spawn_start_command(ui.as_weak(), Arc::clone(runtime), Arc::clone(state), spotify_api.clone(), Some(modes), Start::Songs { uris, position_ms });
+}
+
+fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<Mutex<AppState>>, spotify_api: spotify::SpotifyApi) {
+    // Asked only as a menu opens, never while the window draws.
+    ui.on_playlist_in_mix({
+        let state = Arc::clone(&state);
+        move |index| {
+            let guard = state.lock().unwrap();
+            library_key(&guard, index).is_some_and(|key| in_mix(&guard, &key))
+        }
+    });
+    ui.on_home_card_in_mix({
+        let state = Arc::clone(&state);
+        move |section, card| {
+            let Some((card, _)) = home_card_at(section, card) else { return false };
+            let guard = state.lock().unwrap();
+            let key = if card.kind == home::CardKind::LikedSongs { LIKED_SONGS_PLAYLIST_URI.to_string() } else { card.uri };
+            in_mix(&guard, &key)
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_mix_playlist({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        move |index| {
+            if index < 0 {
+                return;
+            }
+            let session = state.lock().unwrap().session;
+            let ui_weak = ui_weak.clone();
+            let player_runtime = Arc::clone(&runtime);
+            let state = Arc::clone(&state);
+            let spotify_api = spotify_api.clone();
+            runtime.spawn(async move {
+                let loaded = library_playlist_songs(index as usize, &state, &spotify_api).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else { return };
+                    if state.lock().unwrap().session != session {
+                        return;
+                    }
+                    let source = match &loaded {
+                        Ok((uri, _)) => library_source(&state.lock().unwrap(), uri),
+                        Err(_) => None,
+                    };
+                    match (source, loaded) {
+                        (Some(source), _) => toggle_mix_source(&ui, &player_runtime, &state, &spotify_api, source),
+                        (None, Err(error)) => {
+                            append_log(&ui, &format!("Couldn't add that to the mix: {error}"));
+                            show_toast(&ui, "Couldn't add that to the mix", true);
+                        }
+                        (None, Ok(_)) => show_toast(&ui, "Couldn't add that to the mix", true),
+                    }
+                });
+            });
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_mix_home_card({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        move |section, card| {
+            let Some((chosen, _)) = home_card_at(section, card) else { return };
+            let library_index = library_index_of(&chosen, &state);
+            let session = state.lock().unwrap().session;
+            let ui_weak = ui_weak.clone();
+            let player_runtime = Arc::clone(&runtime);
+            let state = Arc::clone(&state);
+            let spotify_api = spotify_api.clone();
+            runtime.spawn(async move {
+                let loaded = match library_index {
+                    Some(index) => library_playlist_songs(index as usize, &state, &spotify_api).await.map(|_| ()),
+                    None => home_card_songs(&chosen, &state, &spotify_api).await.map(|_| ()),
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else { return };
+                    if state.lock().unwrap().session != session {
+                        return;
+                    }
+                    match loaded {
+                        Ok(()) => {
+                            let source = home_card_source(&state.lock().unwrap(), &chosen);
+                            if let Some(source) = source {
+                                toggle_mix_source(&ui, &player_runtime, &state, &spotify_api, source);
+                            }
+                        }
+                        Err(error) => {
+                            append_log(&ui, &format!("Couldn't add {} to the mix: {error}", chosen.title));
+                            show_toast(&ui, "Couldn't add that to the mix", true);
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_mix_page({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let source = {
+                let guard = state.lock().unwrap();
+                if guard.selected_playlist_uri == SEARCH_RESULTS_URI {
+                    detail_page_source(&guard)
+                } else {
+                    let uri = guard.selected_playlist_uri.clone();
+                    library_source(&guard, &uri)
+                }
+            };
+            match source {
+                Some(source) => toggle_mix_source(&ui, &runtime, &state, &spotify_api, source),
+                None => show_toast(&ui, "Wait for the songs to load, then try again", true),
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_remove_mix_source({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        move |index| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let source = state.lock().unwrap().mix.get(index.max(0) as usize).cloned();
+            if let Some(source) = source {
+                toggle_mix_source(&ui, &runtime, &state, &spotify_api, source);
+            }
+        }
+    });
 }
 
 fn bind_playback_callbacks(
@@ -3469,6 +3792,7 @@ fn bind_playback_callbacks(
                 state.lock().unwrap().playlist_uris.get(index as usize - 1).cloned()
             };
               if let Some(context_uri) = uri {
+                  note_playing_source(&state, library_source(&state.lock().unwrap(), &context_uri));
                   if context_uri == LIKED_SONGS_PLAYLIST_URI {
                       {
                           let liked_tracks = state
@@ -3538,6 +3862,11 @@ fn bind_playback_callbacks(
                 return;
             }
             let remember = list_uri != LIKED_SONGS_PLAYLIST_URI && list_uri != SEARCH_RESULTS_URI;
+            let source = {
+                let guard = state.lock().unwrap();
+                if list_uri == SEARCH_RESULTS_URI { detail_page_source(&guard) } else { library_source(&guard, &list_uri) }
+            };
+            note_playing_source(&state, source);
             play_from_list(&ui_weak, &runtime, &state, &spotify_api, list_uri, index as usize, remember);
         }
     });
@@ -5122,6 +5451,8 @@ fn apply_queue_rows(
     state: &Arc<Mutex<AppState>>,
     reorder_enabled: bool,
 ) {
+    // Other music starting ends a mix, which the strip under Next up then stops showing.
+    show_mix(ui, state);
     // Replacing the rows would lose one in motion. It repaints when it lands.
     if ui.get_queue_busy() {
         return;
@@ -6463,6 +6794,7 @@ async fn populate_tracks_for_playlist(
             show_more_to_load(&ui, &state);
             ui.set_track_view_title(playlist_label.clone().into());
             ui.set_selected_liked_song_index(-1);
+            show_mix(&ui, &state);
         }
     });
 
@@ -6701,7 +7033,8 @@ fn remember_play_modes(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
     let modes = Modes { shuffle: ui.get_shuffle_enabled(), repeat: ui.get_repeat_mode().to_string() };
     let mut guard = state.lock().unwrap();
     let list = guard.active_queue_playlist_uri.clone();
-    let list = Some(list.as_str()).filter(|uri| !uri.is_empty() && *uri != SEARCH_RESULTS_URI);
+    // A mix is dealt anew each time, so it has no shuffle of its own to remember.
+    let list = Some(list.as_str()).filter(|uri| !uri.is_empty() && *uri != SEARCH_RESULTS_URI && *uri != mix::MIX_URI);
     if guard.config.play_modes.remember(list, modes) {
         config::save_config_background(&guard.config);
     }
