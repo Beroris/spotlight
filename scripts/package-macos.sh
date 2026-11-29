@@ -16,13 +16,13 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/Spotlight "$app/Contents/MacOS/Spotlight"
 
-# The Dock's icon, from the logo, at every size the Mac asks for.
+# The Dock's icon, drawn for the Mac (a smaller tile, as Apple's own sit), at every size the Mac asks for.
 iconset="$(mktemp -d)/Spotlight.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
     double=$((size * 2))
-    sips -z "$size" "$size" assets/spotlight-logo.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    sips -z "$double" "$double" assets/spotlight-logo.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    sips -z "$size" "$size" assets/spotlight-macos.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z "$double" "$double" assets/spotlight-macos.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Spotlight.icns"
 rm -rf "$(dirname "$iconset")"
