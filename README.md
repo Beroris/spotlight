@@ -6,12 +6,12 @@ disappears: no frames drawn, next to no CPU, and its idle memory handed back to 
 
 ## Install
 
-Download **`Spotlight-1.5.0-Setup.exe`** from the
+Download **`Spotlight-1.6.0-Setup.exe`** from the
 [latest release](https://github.com/Beroris/spotlight/releases/latest) and run it. It installs for
 your account, adds Spotlight to the Start menu and can start it in the tray when you sign in.
 Uninstall it from Settings → Apps.
 
-Rather not install anything? Take **`Spotlight-1.5.0-Portable.exe`** instead. It runs from
+Rather not install anything? Take **`Spotlight-1.6.0-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
 You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
@@ -55,6 +55,8 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
 - **Make playlists** and add songs to them, and save songs to Liked Songs.
 - **Right-click a song** to play it next, queue it, go to its artist or album, start its radio or
   copy its link.
+- **Mix lists together**: right-click a playlist, artist or album and add it to the mix, and
+  Spotlight shuffles all their songs into one list, carrying on from the song playing.
 - **Synced lyrics**, big in the middle of the window, that follow the song. Click a line to
   jump to it.
 - **Picks up where you left off**: open Spotlight and the last song is there, paused at the same
