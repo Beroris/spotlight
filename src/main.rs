@@ -108,7 +108,8 @@ struct AppState {
     home_songs_at: HashMap<String, Instant>,
     selected_playlist_uri: String,
     active_queue_playlist_uri: String,
-    /// The lists shuffled together while `active_queue_playlist_uri` is the mix.
+    /// The lists shuffled together while `active_queue_playlist_uri` is the mix, the one that
+    /// plays most first.
     mix: Vec<mix::MixSource>,
     /// The list the music last started from, which a new mix starts with.
     playing_source: Option<mix::MixSource>,
@@ -3263,6 +3264,25 @@ fn toggle_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<A
     show_toast(ui, &message, false);
 }
 
+/// Moves a list up or down the mix, which changes how much of it each list gets, and deals
+/// the songs anew to match. The song playing carries on from where it is. How much each
+/// place gets (`mix::share`) is never shown: the order is all there is to see.
+fn move_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, from: usize, to: usize) {
+    let song_playing = ui.get_current_track_uri().to_string();
+    let (title, keep) = {
+        let mut guard = state.lock().unwrap();
+        if !mixing(&guard) || !mix::reorder(&mut guard.mix, from, to) {
+            return;
+        }
+        let keep = guard.now_playing.clone().filter(|song| song.uri == song_playing);
+        (guard.mix[to].title.clone(), keep)
+    };
+    play_mix(ui, runtime, state, spotify_api, keep);
+    show_mix(ui, state);
+    let more_or_less = if to < from { "More" } else { "Less" };
+    show_toast(ui, &format!("{more_or_less} of {title} in the mix"), false);
+}
+
 /// Deals the mix's songs anew and plays them, carrying on from `keep` if given.
 fn play_mix(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, keep: Option<FullTrack>) {
     let position_ms = if keep.is_some() { ui.get_progress_ms().max(0) } else { 0 };
@@ -3439,6 +3459,21 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<Mutex<Ap
             if let Some(source) = source {
                 toggle_mix_source(&ui, &runtime, &state, &spotify_api, source);
             }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_move_mix_source({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        move |from, to| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if from >= 0 && to >= 0 {
+                move_mix_source(&ui, &runtime, &state, &spotify_api, from as usize, to as usize);
+            }
+            // The rows are new ones, which don't know the pointer is over them.
+            window_chrome::sync_hover_to_pointer(&ui);
         }
     });
 }

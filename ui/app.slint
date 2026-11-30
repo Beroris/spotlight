@@ -2106,6 +2106,208 @@ component QueueList inherits Rectangle {
     }
 }
 
+// A list in a mix: what it's dragged by, its name and a cross that takes it out. `held` is
+// the copy that follows the pointer, which has nothing to press.
+component MixRow inherits Rectangle {
+    in property <string> title;
+    // With one list there is no order to change.
+    in property <bool> sortable: false;
+    in property <bool> held: false;
+    callback remove();
+    callback lift(length);
+    callback carry(length);
+    callback put-down();
+    callback wheel(length);
+
+    height: 30px;
+    border-radius: 8px;
+    HorizontalLayout {
+        padding-left: root.sortable ? 2px : 10px;
+        padding-right: 2px;
+        spacing: 0px;
+        if root.sortable && !root.held : VerticalLayout {
+            alignment: center;
+            QueueGrip {
+                lift(pointer) => { root.lift(pointer); }
+                carry(pointer) => { root.carry(pointer); }
+                put-down => { root.put-down(); }
+                wheel(delta) => { root.wheel(delta); }
+            }
+        }
+        if root.held : Rectangle {
+            width: 26px;
+            GripDots { fill: AppTheme.text; }
+        }
+        if root.sortable : Rectangle { width: 2px; }
+        Text {
+            text: root.title;
+            color: AppTheme.text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if !root.held : VerticalLayout {
+            alignment: center;
+            QueueGlyph { clicked => { root.remove(); } }
+        }
+        if root.held : Rectangle { width: 26px; }
+    }
+}
+
+// The lists in a mix, the one that plays most on top. A row is dragged by its grip, as a song
+// in the queue is: a copy follows the pointer, the others slide out of its way, and the new
+// order goes to the app once it has landed. How much more the higher lists play isn't shown:
+// the order says it.
+component MixList inherits Rectangle {
+    in property <[string]> titles;
+    // The panel's scroll, which the wheel still turns while a row is held.
+    in property <length> viewport-y;
+    callback wheel(length);
+    callback remove(int);
+    callback reorder(int, int);
+
+    property <length> pitch: 32px;
+    property <int> count: root.titles.length;
+    property <int> lifted: -1;
+    property <int> slot: -1;
+    property <bool> landing: false;
+
+    // Taken when the row is picked up, so what follows stays true as the panel scrolls.
+    property <length> pointer: 0px;
+    property <length> top-at-lift: 0px;
+    property <length> scroll-at-lift: 0px;
+    property <length> grabbed-at: 0px;
+    // Follows the pointer, but stays among the rows.
+    property <length> carried-y: clamp(
+        root.pointer - root.top-at-lift - (root.viewport-y - root.scroll-at-lift) - root.grabbed-at,
+        0px,
+        max(0px, (root.count - 1) * root.pitch));
+
+    height: max(0px, root.count * root.pitch - 2px);
+
+    // A list added or taken out while a row is held: the rows are new ones, so the hold is over.
+    changed count => {
+        settle.running = false;
+        root.lifted = -1;
+        root.landing = false;
+    }
+    changed viewport-y => { root.find-slot(); }
+
+    function find-slot() {
+        if (root.lifted >= 0 && !root.landing) {
+            root.slot = clamp(round(root.carried-y / root.pitch), 0, root.count - 1);
+        }
+    }
+    function pick-up(index: int, pointer: length) {
+        if (root.lifted >= 0) {
+            return;
+        }
+        root.pointer = pointer;
+        root.top-at-lift = self.absolute-position.y;
+        root.scroll-at-lift = root.viewport-y;
+        root.grabbed-at = pointer - root.top-at-lift - index * root.pitch;
+        root.slot = index;
+        root.lifted = index;
+    }
+    function put-down(index: int) {
+        if (index != root.lifted || root.landing) {
+            return;
+        }
+        root.landing = true;
+        if (AppTheme.motion-spring == 0ms) {
+            root.finish();
+        } else {
+            settle.running = true;
+            settle.restart();
+        }
+    }
+    function finish() {
+        settle.running = false;
+        if (root.lifted >= 0) {
+            let from = root.lifted;
+            root.lifted = -1;
+            root.landing = false;
+            root.reorder(from, root.slot);
+        }
+    }
+    // Where the row at `index` is while another is carried past it.
+    pure function place(index: int) -> int {
+        if (root.lifted < 0 || index == root.lifted) {
+            return index;
+        }
+        if (index > root.lifted && index <= root.slot) {
+            return index - 1;
+        }
+        if (index < root.lifted && index >= root.slot) {
+            return index + 1;
+        }
+        return index;
+    }
+
+    settle := Timer {
+        interval: AppTheme.motion-spring;
+        running: false;
+        triggered => { root.finish(); }
+    }
+
+    for title[index] in root.titles : MixRow {
+        y: root.place(index) * root.pitch;
+        // Only moved by a drag: a new order from the app just appears.
+        animate y { duration: root.lifted >= 0 ? AppTheme.motion-spring : 0ms; easing: ease-out; }
+        background: AppTheme.text.with-alpha(0.05);
+        // A copy follows the pointer, so the row itself leaves a gap. It's only clear rather than
+        // hidden: Slint takes a hidden row as the pointer having left, and ends the drag.
+        opacity: root.lifted == index ? 0 : 1;
+        title: title;
+        sortable: root.count > 1;
+        remove => { root.remove(index); }
+        lift(pointer) => { root.pick-up(index, pointer); }
+        carry(pointer) => {
+            if (index == root.lifted && !root.landing) {
+                root.pointer = pointer;
+                root.find-slot();
+            }
+        }
+        put-down => { root.put-down(index); }
+        wheel(delta) => { root.wheel(delta); }
+    }
+
+    // The dragged row. Like the queue's, it darkens to stay readable over the rows it passes.
+    if root.lifted >= 0 : Rectangle {
+        property <bool> up: false;
+        init => { self.up = true; }
+        property <float> raised: self.up && !root.landing ? 1 : 0;
+        animate raised { duration: AppTheme.motion-spring; easing: ease-out; }
+        y: root.landing ? root.slot * root.pitch : root.carried-y;
+        animate y { duration: root.landing ? AppTheme.motion-spring : 0ms; easing: ease-out; }
+        height: 30px;
+
+        Rectangle {
+            border-radius: 8px;
+            background: AppTheme.window-bg.with-alpha(0.82 * parent.raised);
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: 5px;
+            drop-shadow-color: #000000.with-alpha(0.5 * parent.raised);
+        }
+        // Cached, so the words glide with the pointer rather than snapping to whole pixels.
+        Rectangle {
+            cache-rendering-hint: AppTheme.can-cache;
+            CacheAnchor {}
+            GlassPane {
+                radius: 8px;
+                strength: 1.1;
+            }
+            MixRow {
+                title: root.titles[root.lifted];
+                sortable: true;
+                held: true;
+            }
+        }
+    }
+}
+
 component DeviceRow inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
@@ -3006,7 +3208,7 @@ export component AppWindow inherits Window {
     callback play_home_card(int, int);
 
     // ─── Mix: several lists shuffled together ───
-    // The lists in the mix playing, in the order they went in. Empty while no mix plays.
+    // The lists in the mix playing, the one that plays most first. Empty while no mix plays.
     in-out property <[string]> mix_titles: [];
     // Whether the page open in place of a playlist can go in a mix, and is in it.
     in-out property <bool> detail_mixable: false;
@@ -3021,6 +3223,8 @@ export component AppWindow inherits Window {
     callback mix_home_card(int, int);
     callback mix_page();
     callback remove_mix_source(int);
+    // Moves a list in the mix from one place to another, which changes how much each plays.
+    callback move_mix_source(int, int);
     // The menu for a playlist or card: what it's for (0 library, 1 Home) and where it opened.
     property <int> source-menu-kind: 0;
     property <int> source-menu-a: 0;
@@ -5266,40 +5470,27 @@ export component AppWindow inherits Window {
                                     clicked => { root.clear_queue(); }
                                 }
                             }
-                            // The lists shuffled together, each with a cross to take it out.
+                            // The lists shuffled together, the one that plays most on top. Each has
+                            // a grip to move it by and a cross to take it out.
                             if root.mix_titles.length > 0 : VerticalLayout {
                                 padding-bottom: 8px;
                                 spacing: 2px;
                                 Text {
                                     height: 22px;
-                                    text: root.mix_titles.length == 1 ? "Shuffling 1 list. Add more from a playlist's menu" : "Mixing \{root.mix_titles.length} lists";
+                                    text: root.mix_titles.length == 1 ? "Shuffling 1 list. Add more from a playlist's menu" : "Mixing \{root.mix_titles.length} lists. Drag one up to hear it more";
                                     color: AppTheme.subtle-text;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
-                                for title[mi] in root.mix_titles : Rectangle {
-                                    height: 30px;
-                                    border-radius: 8px;
-                                    background: AppTheme.text.with-alpha(0.05);
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 2px;
-                                        spacing: 6px;
-                                        Text {
-                                            text: title;
-                                            color: AppTheme.text;
-                                            font-size: 12px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            QueueGlyph { clicked => { root.remove_mix_source(mi); } }
-                                        }
+                                MixList {
+                                    titles: root.mix_titles;
+                                    viewport-y: np-scroll.viewport-y;
+                                    wheel(delta) => {
+                                        np-scroll.viewport-y = clamp(np-scroll.viewport-y + delta, min(0px, np-scroll.visible-height - np-scroll.viewport-height), 0px);
                                     }
+                                    remove(index) => { root.remove_mix_source(index); }
+                                    reorder(from, to) => { root.move_mix_source(from, to); }
                                 }
                             }
                             QueueList {
