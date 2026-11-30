@@ -360,6 +360,41 @@ mod imp {
         }
     }
 
+    /// Gives the window the app's icon, for Alt+Tab, Win+Tab and the taskbar. Slint's window
+    /// starts with none, so Windows would show its blank one. Each size is loaded from the exe's
+    /// icon at the size asked for, so Windows uses the drawing made for it instead of shrinking
+    /// a big one, and the window class gets the same icons for anything that reads them there.
+    fn set_window_icon(hwnd: HWND) {
+        use windows_sys::Win32::{
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+                WindowsAndMessaging::{
+                    LoadImageW, SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL,
+                    IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+                },
+            },
+        };
+        unsafe {
+            let instance = GetModuleHandleW(ptr::null());
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let load = |metric| {
+                let size = GetSystemMetricsForDpi(metric, dpi).max(16);
+                LoadImageW(instance, 1 as _, IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            };
+            let big = load(SM_CXICON);
+            let small = load(SM_CXSMICON);
+            if !big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+                SetClassLongPtrW(hwnd, GCLP_HICON, big as isize);
+            }
+            if !small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+                SetClassLongPtrW(hwnd, GCLP_HICONSM, small as isize);
+            }
+        }
+    }
+
     /// Call on the UI thread. Returns false if the native window does not exist yet.
     pub fn install(ui: &AppWindow) -> bool {
         UI.with(|slot| *slot.borrow_mut() = Some(ui.as_weak()));
@@ -373,6 +408,7 @@ mod imp {
                 return false;
             }
             WINDOW.store(hwnd as isize, Ordering::Relaxed);
+            set_window_icon(hwnd);
             if SetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, 0) == 0 {
                 return true;
             }

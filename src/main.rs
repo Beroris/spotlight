@@ -594,8 +594,6 @@ fn main() -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     window_chrome::prepare()?;
     let ui = AppWindow::new()?;
-    #[cfg(target_os = "windows")]
-    apply_runtime_window_icon();
     ui.set_is_mac(cfg!(target_os = "macos"));
     ui.set_is_linux(cfg!(target_os = "linux"));
     #[cfg(target_os = "linux")]
@@ -10924,44 +10922,6 @@ fn toggle_spotlight_window_maximized() {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn toggle_spotlight_window_maximized() {}
-
-#[cfg(target_os = "windows")]
-fn apply_runtime_window_icon() {
-    std::thread::spawn(|| {
-        use std::{iter, thread, time::Duration};
-        use windows_sys::Win32::{
-            Foundation::HWND,
-            System::LibraryLoader::GetModuleHandleW,
-            UI::WindowsAndMessaging::{
-                FindWindowW, GetSystemMetrics, LoadIconW, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-                SM_CXSMICON, WM_SETICON,
-            },
-        };
-
-        let title: Vec<u16> = "Spotlight".encode_utf16().chain(iter::once(0)).collect();
-        for _ in 0..40 {
-            thread::sleep(Duration::from_millis(200));
-            let hwnd: HWND = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-            if hwnd.is_null() {
-                continue;
-            }
-            let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
-            let hicon = unsafe { LoadIconW(hinstance, 1 as _) };
-            if !hicon.is_null() {
-                // The title bar's icon is loaded at its own size, so Windows picks the icon's
-                // small drawing instead of shrinking the large one.
-                let small_size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-                let small = unsafe { LoadImageW(hinstance, 1 as _, IMAGE_ICON, small_size, small_size, 0) };
-                let small = if small.is_null() { hicon as _ } else { small };
-                unsafe {
-                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
-                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hicon as isize);
-                }
-                break;
-            }
-        }
-    });
-}
 
 #[cfg(test)]
 mod queue_edit_tests {
