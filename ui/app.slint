@@ -2073,6 +2073,66 @@ component QueueRow inherits Rectangle {
 
 // The songs coming up. A row is dragged by its grip: a copy of it follows the pointer, the
 // others slide out of its way, and only when it has landed does the new order go to the app.
+// One of the right column's two lists, named in its heading with a small icon before the
+// word. Only their colour says which one shows. The icon is drawn like the bar's: `tinted`
+// is outlined over a faint fill, `lines` only outlined and `solid` filled, each in a 24 box.
+component ListTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+    in property <string> tinted: "";
+    in property <string> lines: "";
+    in property <string> solid: "";
+    callback clicked();
+    width: 16px + 6px + label.preferred-width + 16px;
+    property <color> ink: root.chosen ? AppTheme.text : (touch.has-hover ? AppTheme.secondary-text : AppTheme.subtle-text);
+    animate ink { duration: AppTheme.motion-duration; easing: ease-out; }
+    if root.tinted != "" : Path {
+        x: 0px;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.tinted;
+        fill: root.ink.with-alpha(0.2);
+        stroke: root.ink;
+        stroke-width: 1.5px;
+    }
+    if root.lines != "" : Path {
+        x: 0px;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.lines;
+        fill: transparent;
+        stroke: root.ink;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+    }
+    if root.solid != "" : Path {
+        x: 0px;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.solid;
+        fill: root.ink;
+    }
+    label := Text {
+        x: 22px;
+        width: self.preferred-width;
+        text: root.text;
+        color: root.ink;
+        font-size: 14px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        mouse-cursor: root.chosen ? MouseCursor.default : MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component QueueList inherits Rectangle {
     in property <[string]> titles;
     in property <[string]> artists;
@@ -3225,8 +3285,6 @@ export component AppWindow inherits Window {
     in-out property <image> plus_icon;
     in-out property <image> lyrics_icon;
     in-out property <image> mini_player_icon;
-    // Recently played's cover, drawn like Liked Songs'.
-    in-out property <image> history_art;
 
     // Updates, from Spotlight's releases on GitHub.
     in-out property <string> app_version;
@@ -3424,6 +3482,9 @@ export component AppWindow inherits Window {
         if (root.lyrics_open) {
             root.lyrics_wanted();
         }
+        if (root.recent_shown) {
+            root.recent_wanted();
+        }
     }
     // For Windows' media controls and the taskbar's buttons.
     callback now_playing_changed();
@@ -3445,7 +3506,6 @@ export component AppWindow inherits Window {
     callback track_menu_opened(int);
     // artist, album, radio, copy-link, like or unlike, for a row in the list shown.
     callback track_menu_action(string, int);
-    callback open_history();
     // A name, and a song to put in it or "".
     callback create_playlist(string, string);
     in-out property <bool> picker_open: false;
@@ -3588,7 +3648,8 @@ export component AppWindow inherits Window {
     // Windows treats the empty parts of the top bar as the real title bar, so
     // it needs to know where the interactive parts are.
     callback caption_layout(length, length, bool, bool);
-    property <length> caption-search-left: search-box.absolute-position.x;
+    // Home sits just before the search box, and counts as part of it.
+    property <length> caption-search-left: home-button.absolute-position.x;
     // The settings button sits straight after the search box.
     property <length> caption-search-right: search-box.absolute-position.x + search-box.width + 48px;
     property <bool> caption-back: root.in-search && !root.onboarding-shown;
@@ -4000,12 +4061,22 @@ export component AppWindow inherits Window {
         root.open_album();
     }
 
-    // The listening history, a page like an album's. The Rust side names it this way.
-    property <bool> history-open: root.in-search && root.track_view_kicker == "History";
-    function show-history() {
-        root.leave-for-detail();
-        root.track_filter = "";
-        root.open_history();
+    // Recently played, in the right column in the queue's place. It is asked for each time it
+    // shows, and starts with 20 songs; "Show more" at its end adds 20 at a time.
+    in-out property <[string]> recent_titles;
+    in-out property <[string]> recent_artists;
+    in-out property <[image]> recent_images;
+    in-out property <bool> recent_shown: false;
+    callback recent_wanted();
+    callback play_recent_item(int);
+    in-out property <int> recent_limit: 20;
+    in-out property <bool> recent_has_more: false;
+    callback recent_more_wanted();
+    changed recent_shown => {
+        if (root.recent_shown) {
+            root.recent_limit = 20;
+            root.recent_wanted();
+        }
     }
 
     // Naming a new playlist, with a song to put in it or "".
@@ -4350,6 +4421,34 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    home-button := Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 20px;
+                        property <bool> bright: root.show_home || home-touch.has-hover;
+                        background: home-touch.pressed ? AppTheme.pressed-bg : (home-touch.has-hover ? AppTheme.hover-bg : transparent);
+                        animate background { duration: AppTheme.motion-duration; easing: ease-out; }
+                        Path {
+                            width: 18px;
+                            height: 18px;
+                            commands: "M4 11 L12 4.5 L20 11 L20 19 A1.5 1.5 0 0 1 18.5 20.5 L5.5 20.5 A1.5 1.5 0 0 1 4 19 Z";
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            property <color> ink: home-button.bright ? AppTheme.text : AppTheme.secondary-text;
+                            animate ink { duration: AppTheme.motion-duration; easing: ease-out; }
+                            fill: self.ink.with-alpha(root.show_home ? 0.32 : 0.2);
+                            stroke: self.ink;
+                            stroke-width: 1.5px;
+                        }
+                        home-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.open-home();
+                                keys.focus();
+                            }
+                        }
+                    }
+
                     search-box := Rectangle {
                         horizontal-stretch: 3;
                         max-width: 520px;
@@ -4556,106 +4655,6 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         padding-top: 14px;
                         spacing: 6px;
-
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            home-nav := Rectangle {
-                                height: 40px;
-                                border-radius: 8px;
-                                property <bool> bright: root.show_home || home-nav-touch.has-hover;
-                                GlassHover { chosen: root.show_home; lit: home-nav-touch.has-hover; pressed: home-nav-touch.pressed; }
-                                Path {
-                                    x: 17px;
-                                    width: 18px;
-                                    height: 18px;
-                                    commands: "M4 11 L12 4.5 L20 11 L20 19 A1.5 1.5 0 0 1 18.5 20.5 L5.5 20.5 A1.5 1.5 0 0 1 4 19 Z";
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    property <color> ink: home-nav.bright ? AppTheme.text : AppTheme.secondary-text;
-                                    animate ink { duration: AppTheme.motion-duration; easing: ease-out; }
-                                    fill: self.ink.with-alpha(root.show_home ? 0.32 : 0.2);
-                                    stroke: self.ink;
-                                    stroke-width: 1.5px;
-                                }
-                                Text {
-                                    x: 47px;
-                                    width: 80px;
-                                    opacity: root.library-words > 0.01 ? root.library-words : 1;
-                                    visible: root.library-words > 0.01;
-                                    text: "Home";
-                                    color: home-nav.bright ? AppTheme.text : AppTheme.secondary-text;
-                                    animate color { duration: AppTheme.motion-duration; easing: ease-out; }
-                                    font-size: 14px;
-                                    font-weight: 500;
-                                    vertical-alignment: center;
-                                }
-                                home-nav-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.open-home();
-                                        keys.focus();
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            history-nav := Rectangle {
-                                height: 40px;
-                                border-radius: 8px;
-                                property <bool> open: root.history-open;
-                                property <bool> bright: self.open || history-nav-touch.has-hover;
-                                GlassHover { chosen: parent.open; lit: history-nav-touch.has-hover; pressed: history-nav-touch.pressed; }
-                                // A clock.
-                                Path {
-                                    x: 17px;
-                                    width: 18px;
-                                    height: 18px;
-                                    commands: "M3.4 12 A8.6 8.6 0 1 0 20.6 12 A8.6 8.6 0 1 0 3.4 12 Z";
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    property <color> ink: history-nav.bright ? AppTheme.text : AppTheme.secondary-text;
-                                    animate ink { duration: AppTheme.motion-duration; easing: ease-out; }
-                                    fill: self.ink.with-alpha(parent.open ? 0.32 : 0.2);
-                                    stroke: self.ink;
-                                    stroke-width: 1.5px;
-                                }
-                                Path {
-                                    x: 17px;
-                                    width: 18px;
-                                    height: 18px;
-                                    commands: "M12 7.4 L12 12 L15 13.9";
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    fill: transparent;
-                                    stroke: history-nav.bright ? AppTheme.text : AppTheme.secondary-text;
-                                    animate stroke { duration: AppTheme.motion-duration; easing: ease-out; }
-                                    stroke-width: 1.5px;
-                                }
-                                Text {
-                                    x: 47px;
-                                    width: 160px;
-                                    opacity: root.library-words > 0.01 ? root.library-words : 1;
-                                    visible: root.library-words > 0.01;
-                                    text: "Recently played";
-                                    color: history-nav.bright ? AppTheme.text : AppTheme.secondary-text;
-                                    animate color { duration: AppTheme.motion-duration; easing: ease-out; }
-                                    font-size: 14px;
-                                    font-weight: 500;
-                                    vertical-alignment: center;
-                                }
-                                history-nav-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.show-history();
-                                        keys.focus();
-                                    }
-                                }
-                            }
-                        }
 
                         Rectangle {
                             height: 30px;
@@ -5150,11 +5149,6 @@ export component AppWindow inherits Window {
                                             artwork-size: 120px;
                                             radius: root.track_view_kicker == "Artist" ? 60px : 10px;
                                         }
-                                        if root.track_view_kicker == "History" : CrossfadeArt {
-                                            source: root.history_art;
-                                            artwork-size: 120px;
-                                            radius: 10px;
-                                        }
                                     }
                                 }
 
@@ -5484,14 +5478,14 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 spacing: 6px;
                                 Text {
-                                    text: root.track_filter != "" ? "No matches for “" + root.track_filter + "”" : (root.history-open ? "Nothing played yet" : (root.in-search ? "No results" : "Nothing here yet"));
+                                    text: root.track_filter != "" ? "No matches for “" + root.track_filter + "”" : (root.in-search ? "No results" : "Nothing here yet");
                                     color: AppTheme.text;
                                     font-size: 16px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                 }
                                 Text {
-                                    text: root.track_filter != "" ? "Press Esc to clear the filter." : (root.track_view_more ? "The rest of the list isn't loaded yet." : (root.history-open ? "Songs you play show up here." : (root.in-search ? "Try a different search." : "Refresh your library from the sidebar.")));
+                                    text: root.track_filter != "" ? "Press Esc to clear the filter." : (root.track_view_more ? "The rest of the list isn't loaded yet." : (root.in-search ? "Try a different search." : "Refresh your library from the sidebar."));
                                     color: AppTheme.muted-text;
                                     font-size: 13px;
                                     horizontal-alignment: center;
@@ -5714,7 +5708,13 @@ export component AppWindow inherits Window {
                         property <length> thumb: 56px;
                         property <length> small-h: round(np-small-title.preferred-height / 1px) * 1px + np-small-names.height;
                         property <length> shut-body: self.small-h + (self.thumb - self.small-h) * (1 - self.stage-gone);
-                        property <length> queue-h: root.queue_titles.length * 54px + (root.mix_titles.length > 0 ? root.mix_titles.length * 32px + 34px : 0px);
+                        property <length> queue-h: root.recent_shown
+                            ? (root.recent_titles.length > 0 ? root.recent_titles.length * 54px + (root.recent_has_more ? 40px : 0px) : 40px)
+                            : (root.queue_titles.length > 0 ? root.queue_titles.length * 54px : 40px) + (root.mix_titles.length > 0 ? root.mix_titles.length * 32px + 34px : 0px);
+                        // The other list starts at its top.
+                        property <bool> recent: root.recent_shown;
+                        changed recent => { np-scroll.viewport-y = 0; }
+                        property <bool> recent-busy: false;
                         // It folds whenever the open queue can scroll. Folding gives the queue more
                         // room, and with nowhere left to scroll it would be pulled back to its top,
                         // which unfolds: so a queue that would fit gets room at its end to stay
@@ -5806,7 +5806,7 @@ export component AppWindow inherits Window {
 
                                 // The lists shuffled together, the one that plays most on top. Each has
                                 // a grip to move it by and a cross to take it out.
-                                if root.mix_titles.length > 0 : VerticalLayout {
+                                if !root.recent_shown && root.mix_titles.length > 0 : VerticalLayout {
                                     padding-bottom: 8px;
                                     spacing: 2px;
                                     Text {
@@ -5829,7 +5829,14 @@ export component AppWindow inherits Window {
                                         reorder(from, to) => { root.move_mix_source(from, to); }
                                     }
                                 }
-                                QueueList {
+                                if !root.recent_shown && root.queue_titles.length == 0 : Text {
+                                    height: 40px;
+                                    text: "Nothing queued";
+                                    color: AppTheme.subtle-text;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                if !root.recent_shown : QueueList {
                                     titles: root.queue_titles;
                                     artists: root.queue_artists;
                                     images: root.queue_images;
@@ -5846,6 +5853,51 @@ export component AppWindow inherits Window {
                                     play(index) => { root.play_queue_item(index); }
                                     remove(index) => { root.remove_queue_item(index); }
                                     reorder(from, to) => { root.move_queue_item(from, to); }
+                                }
+                                if root.recent_shown && root.recent_titles.length == 0 : Text {
+                                    height: 40px;
+                                    text: "Songs you play show up here.";
+                                    color: AppTheme.subtle-text;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                if root.recent_shown : QueueList {
+                                    titles: root.recent_titles;
+                                    artists: root.recent_artists;
+                                    images: root.recent_images;
+                                    editable: false;
+                                    viewport-y: np-scroll.viewport-y;
+                                    view-top: np.head;
+                                    visible-height: np-scroll.visible-height;
+                                    content-height: np-scroll.viewport-height;
+                                    busy <=> np.recent-busy;
+                                    advances: 0;
+                                    sliding: false;
+                                    scroll-to(y) => { np-scroll.viewport-y = y; }
+                                    play(index) => { root.play_recent_item(index); }
+                                }
+                                // Twenty more songs. Quiet words, like Clear.
+                                if root.recent_shown && root.recent_has_more : Rectangle {
+                                    height: 36px;
+                                    all-label := Text {
+                                        x: 12px;
+                                        width: self.preferred-width;
+                                        text: "Show more";
+                                        color: all-touch.has-hover ? AppTheme.text : AppTheme.subtle-text;
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                        animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                    }
+                                    all-touch := TouchArea {
+                                        x: 0px;
+                                        width: all-label.preferred-width + 24px;
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.recent_limit += 20;
+                                            root.recent_more_wanted();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6023,17 +6075,26 @@ export component AppWindow inherits Window {
                                 y: np.head - 32px;
                                 width: np.inner;
                                 height: 28px;
-                                Text {
-                                    text: root.queue_titles.length > 0 ? "Next up" : "Nothing queued";
-                                    color: AppTheme.text;
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
+                                ListTab {
+                                    text: "Next up";
+                                    // The bar's queue icon: three lines, each after a dot.
+                                    lines: "M9 6.5 L20 6.5 M9 12 L20 12 M9 17.5 L20 17.5";
+                                    solid: "M3.4 6.5 A1.4 1.4 0 1 0 6.2 6.5 A1.4 1.4 0 1 0 3.4 6.5 Z M3.4 12 A1.4 1.4 0 1 0 6.2 12 A1.4 1.4 0 1 0 3.4 12 Z M3.4 17.5 A1.4 1.4 0 1 0 6.2 17.5 A1.4 1.4 0 1 0 3.4 17.5 Z";
+                                    chosen: !root.recent_shown;
+                                    clicked => { root.recent_shown = false; }
                                 }
+                                ListTab {
+                                    text: "Recently played";
+                                    // A clock.
+                                    tinted: "M3.5 12 A8.5 8.5 0 1 0 20.5 12 A8.5 8.5 0 1 0 3.5 12 Z";
+                                    lines: "M12 7.5 L12 12 L15 14";
+                                    chosen: root.recent_shown;
+                                    clicked => { root.recent_shown = true; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
                                 // Seldom wanted, so quiet words rather than a button. The whole
                                 // height of the heading takes the click.
-                                if root.queue_reorder_enabled && root.queue_titles.length > 0 : Rectangle {
+                                if !root.recent_shown && root.queue_reorder_enabled && root.queue_titles.length > 0 : Rectangle {
                                     width: max(48px, clear-label.preferred-width + 12px);
                                     clear-label := Text {
                                         x: parent.width - self.width;
