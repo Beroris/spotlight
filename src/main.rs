@@ -31,7 +31,7 @@ mod updates;
 mod wasapi;
 mod window_chrome;
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::HashMap, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 use anyhow::{anyhow, Context, Result};
 use media_keys::{MediaCommand, MediaKeyGuard};
@@ -44,9 +44,19 @@ use tokio::{runtime::Runtime, sync::mpsc};
 slint::include_modules!();
 
 const SEARCH_RESULTS_URI: &str = "spotlight:search-results";
-/// The listening history page, which the sidebar marks as open by these.
-const HISTORY_TITLE: &str = "Recently played";
-const HISTORY_KICKER: &str = "History";
+/// Recently played as the right column shows it.
+const RECENT_URI: &str = "spotlight:recent";
+/// The whole of Recently played, of which the right column shows the first `recent_limit`.
+const RECENT_ALL_URI: &str = "spotlight:recent-all";
+/// Counts the times the right column has asked for Recently played, so only the newest answer
+/// is shown.
+static RECENT_ASKS: AtomicU64 = AtomicU64::new(0);
+
+/// A song from search, or from the right column's Recently played, starts that song, not the
+/// rest of its list.
+fn plays_alone(list_uri: &str) -> bool {
+    list_uri == SEARCH_RESULTS_URI || list_uri == RECENT_URI
+}
 const MAX_EAGER_PLAYLIST_ARTWORK_ROWS: usize = 500;
 const PLAYLIST_ARTWORK_WARM_LIMIT: usize = 100;
 const QUEUE_ARTWORK_WARM_LIMIT: usize = 40;
@@ -594,8 +604,6 @@ fn main() -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     window_chrome::prepare()?;
     let ui = AppWindow::new()?;
-    #[cfg(target_os = "windows")]
-    apply_runtime_window_icon();
     ui.set_is_mac(cfg!(target_os = "macos"));
     ui.set_is_linux(cfg!(target_os = "linux"));
     #[cfg(target_os = "linux")]
@@ -677,7 +685,6 @@ fn main() -> Result<()> {
         ui.set_plus_icon(load_icon("plus.svg"));
         ui.set_lyrics_icon(load_icon("lyrics.svg"));
         ui.set_mini_player_icon(load_icon("mini-player.svg"));
-        ui.set_history_art(load_icon("recently-played.svg"));
         apply_theme_to_ui(&ui);
         ui.set_signed_in(guard.token.is_some());
         // Nobody signed in yet: the setup guide opens, at the start or, with a Client ID
@@ -2496,7 +2503,6 @@ fn bind_callbacks(
                 DetailSource::Artist(artist) => (artist.name.as_str().into(), "Artist"),
                 DetailSource::Album(album) => (album.name.as_str().into(), "Album"),
                 DetailSource::Radio(song) => (format!("{} Radio", song.name).into(), "Radio"),
-                DetailSource::History => (HISTORY_TITLE.into(), HISTORY_KICKER),
             };
             ui.set_track_view_title(title);
             ui.set_track_view_kicker(kicker.into());
@@ -2507,7 +2513,6 @@ fn bind_callbacks(
             // A Home card is known by its link. Pages from the song playing or a song's menu
             // are known by what they are and their title, once it has come.
             let mix_key = match &source {
-                DetailSource::History => None,
                 DetailSource::Card { card, .. } => Some(card.uri.clone()),
                 _ => Some(String::new()),
             };
@@ -2562,9 +2567,61 @@ fn bind_callbacks(
         let open_detail = open_detail.clone();
         move |name| open_detail(DetailSource::PlayingArtist(name.to_string()))
     });
-    ui.on_open_history({
-        let open_detail = open_detail.clone();
-        move || open_detail(DetailSource::History)
+    ui.on_recent_wanted({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        let ui_weak = ui.as_weak();
+        move || {
+            let turn = RECENT_ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let ui_weak = ui_weak.clone();
+            let state = Arc::clone(&state);
+            let spotify_api = spotify_api.clone();
+            runtime.spawn(async move {
+                let result = recently_played_songs(&state, &spotify_api).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else { return };
+                    if RECENT_ASKS.load(Ordering::Relaxed) != turn {
+                        return;
+                    }
+                    match result {
+                        Ok(songs) => {
+                            state.lock().unwrap().playlist_track_cache.insert(RECENT_ALL_URI.to_string(), songs);
+                            paint_recent_rows(&ui, &state);
+                        }
+                        // What was shown stays.
+                        Err(error) => file_log(&format!("Couldn't load Recently played for the right column: {error}")),
+                    }
+                });
+            });
+        }
+    });
+    ui.on_recent_more_wanted({
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                paint_recent_rows(&ui, &state);
+            }
+        }
+    });
+    // Like a song from search: it plays ahead of what is playing, which then carries on.
+    ui.on_play_recent_item({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        let ui_weak = ui.as_weak();
+        move |index| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let song = state.lock().unwrap().playlist_track_cache.get(RECENT_URI).and_then(|songs| songs.get(index)).cloned();
+            let Some(song) = song else { return };
+            if play_song_next(&ui, &runtime, &state, &spotify_api, song) {
+                return;
+            }
+            note_playing_source(&state, None);
+            play_from_list(&ui_weak, &runtime, &state, &spotify_api, RECENT_URI.to_string(), index, false);
+        }
     });
     ui.on_now_playing_changed({
         let state = Arc::clone(&state);
@@ -3144,6 +3201,16 @@ fn bind_callbacks(
         move || {
             if let Some(ui) = ui_weak.upgrade() {
                 edit_queue(&ui, &state, |tracks, _| tracks.clear());
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_queue_advanced({
+        let state = Arc::clone(&state);
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                end_queue_slide(&ui, &state);
             }
         }
     });
@@ -4259,7 +4326,6 @@ enum DetailSource {
     Artist(models::Artist),
     Album(models::Album),
     Radio(FullTrack),
-    History,
 }
 
 type DetailPage = (String, &'static str, Vec<FullTrack>, Option<PathBuf>);
@@ -4335,6 +4401,92 @@ async fn artist_page(
     Ok((artist.name, "Artist", songs, photo))
 }
 
+/// Recently played: Spotify's list and this PC's own, newest first.
+async fn recently_played_songs(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Result<Vec<FullTrack>> {
+    let from_spotify = match current_token(state).await {
+        Ok(token) => match spotify_api.recently_played(&token).await {
+            Ok(songs) => Ok(songs),
+            // A login from before history came didn't ask Spotify for it. The player's own
+            // login can, without signing in again.
+            Err(error) if error.to_string().contains("Reconnect Spotify") => {
+                recently_played_through_player(state, spotify_api).await.map_err(|_| error)
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    // Spotify leaves out what this PC's player plays, so those come from Spotlight's own list.
+    let account = state.lock().unwrap().config.account_id.clone();
+    let played_here = tokio::task::spawn_blocking(move || history::load(account.as_deref())).await.unwrap_or_default();
+    let from_spotify = match from_spotify {
+        Ok(songs) => songs,
+        Err(_) if !played_here.is_empty() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(history::merge(from_spotify, played_here))
+}
+
+/// The right column's Recently played: the first `recent_limit` songs of the whole list, kept
+/// under `RECENT_URI` too so a row's number finds its song. Covers not on disk yet are
+/// fetched, and the rows painted again once they are.
+fn paint_recent_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let limit = usize::try_from(ui.get_recent_limit()).unwrap_or(0);
+    let songs = {
+        let mut guard = state.lock().unwrap();
+        let all = guard.playlist_track_cache.get(RECENT_ALL_URI).cloned().unwrap_or_default();
+        ui.set_recent_has_more(all.len() > limit);
+        let shown = all.into_iter().take(limit).collect::<Vec<_>>();
+        guard.playlist_track_cache.insert(RECENT_URI.to_string(), shown.clone());
+        shown
+    };
+    let mut missing = Vec::new();
+    let images = songs
+        .iter()
+        .map(|song| match row_art_url(song) {
+            Some(url) => cached_album_art_path(url).map_or_else(
+                || {
+                    missing.push(url.to_string());
+                    slint::Image::default()
+                },
+                |path| load_image_from_path(&path),
+            ),
+            None => slint::Image::default(),
+        })
+        .collect::<Vec<_>>();
+    let titles = songs.iter().map(|song| SharedString::from(song.name.clone())).collect::<Vec<_>>();
+    let artists = songs
+        .iter()
+        .map(|song| SharedString::from(song.artists.iter().map(|artist| artist.name.clone()).collect::<Vec<_>>().join(", ")))
+        .collect::<Vec<_>>();
+    ui.set_recent_titles(ModelRc::from(Rc::new(VecModel::from(titles))));
+    ui.set_recent_artists(ModelRc::from(Rc::new(VecModel::from(artists))));
+    ui.set_recent_images(ModelRc::from(Rc::new(VecModel::from(images))));
+    let Some(handle) = RUNTIME_HANDLE.get().filter(|_| !missing.is_empty()) else {
+        return;
+    };
+    let ui_weak = ui.as_weak();
+    let state = Arc::clone(state);
+    handle.spawn(async move {
+        let mut downloads = tokio::task::JoinSet::new();
+        for url in missing {
+            downloads.spawn(async move { load_album_art(&url).await.is_ok() });
+        }
+        let mut fetched_any = false;
+        while let Some(result) = downloads.join_next().await {
+            fetched_any |= result.unwrap_or(false);
+        }
+        // Each pass fetches only what is still missing, and paints again only if it got
+        // something, so a cover that never comes ends it.
+        if fetched_any {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    paint_recent_rows(&ui, &state);
+                }
+            });
+        }
+    });
+}
+
 async fn load_detail_page(
     source: DetailSource,
     playing_uri: &str,
@@ -4378,27 +4530,6 @@ async fn load_detail_page(
                 None => None,
             };
             Ok((format!("{} Radio", song.name), "Radio", songs, cover))
-        }
-        DetailSource::History => {
-            let from_spotify = match spotify_api.recently_played(&token).await {
-                Ok(songs) => Ok(songs),
-                // A login from before history came didn't ask Spotify for it. The player's own
-                // login can, without signing in again.
-                Err(error) if error.to_string().contains("Reconnect Spotify") => {
-                    recently_played_through_player(state, spotify_api).await.map_err(|_| error)
-                }
-                Err(error) => Err(error),
-            };
-            // Spotify leaves out what this PC's player plays, so those come from Spotlight's
-            // own list.
-            let account = state.lock().unwrap().config.account_id.clone();
-            let played_here = tokio::task::spawn_blocking(move || history::load(account.as_deref())).await.unwrap_or_default();
-            let from_spotify = match from_spotify {
-                Ok(songs) => songs,
-                Err(_) if !played_here.is_empty() => Vec::new(),
-                Err(error) => return Err(error),
-            };
-            Ok((HISTORY_TITLE.to_string(), HISTORY_KICKER, history::merge(from_spotify, played_here), None))
         }
         DetailSource::Card { card, cover_shown } => {
             let songs = home_card_songs(&card, state, spotify_api).await?;
@@ -5479,6 +5610,9 @@ fn apply_device_rows(
 thread_local! {
     /// What the queue shows: its songs, which have covers, and whether it can be edited.
     static QUEUE_PAINTED: RefCell<Option<(Vec<String>, Vec<bool>, bool)>> = const { RefCell::new(None) };
+    /// Counts the times the queue has been asked to slide up, so a timer that fires late
+    /// can tell its own slide from a newer one.
+    static QUEUE_SLIDES: Cell<u32> = const { Cell::new(0) };
 }
 
 fn apply_queue_rows(
@@ -5486,14 +5620,34 @@ fn apply_queue_rows(
     state: &Arc<Mutex<AppState>>,
     reorder_enabled: bool,
 ) {
+    paint_queue_rows(ui, state, reorder_enabled, true);
+}
+
+/// `may_slide` is off where the list has already shown the change itself, as when a row
+/// was taken out of it by hand.
+fn paint_queue_rows(
+    ui: &AppWindow,
+    state: &Arc<Mutex<AppState>>,
+    reorder_enabled: bool,
+    may_slide: bool,
+) {
     // Other music starting ends a mix, which the strip under Next up then stops showing.
     show_mix(ui, state);
     // Replacing the rows would lose one in motion. It repaints when it lands.
-    if ui.get_queue_busy() {
+    if ui.get_queue_busy() || ui.get_queue_sliding() {
         return;
     }
     let tracks = current_queue_tracks(state);
     let uris: Vec<String> = tracks.iter().map(|track| track.uri.clone()).collect();
+    // A song ending takes the first row away. The list shows that itself: the row fades and
+    // the others slide up, and only then are the rows replaced.
+    if may_slide
+        && queue_slide_shows(ui)
+        && QUEUE_PAINTED.with(|last| last.borrow().as_ref().is_some_and(|(shown, _, _)| queue_moved_up(shown, &uris)))
+    {
+        start_queue_slide(ui, state);
+        return;
+    }
     state.lock().unwrap().queue_painted_uris = uris.clone();
     let mut missing = Vec::new();
     let art_paths = tracks
@@ -5528,6 +5682,57 @@ fn apply_queue_rows(
     ui.set_queue_images(ModelRc::from(Rc::new(VecModel::from(images))));
     ui.set_queue_reorder_enabled(reorder_enabled);
     fetch_missing_queue_art(ui, state, missing);
+}
+
+/// Whether `now` is `shown` with its first song gone, which is what a song ending does to
+/// the queue. Spotify may add one at the end as it goes.
+fn queue_moved_up(shown: &[String], now: &[String]) -> bool {
+    // The same list again is a repaint, for a cover that has arrived, say. A list of one
+    // song over and over would otherwise pass for itself moved up.
+    if shown == now {
+        return false;
+    }
+    match shown.split_first() {
+        None => false,
+        Some((_, [])) => now.is_empty(),
+        Some((_, rest)) => now.len() <= shown.len() && now.starts_with(rest),
+    }
+}
+
+/// The slide is only worth waiting for where the list is there to show it.
+fn queue_slide_shows(ui: &AppWindow) -> bool {
+    ui.get_has_track() && ui.get_inspector_tab() == 1 && !ui.get_recent_shown() && !ui.get_mini_mode() && !ui.get_reduce_animations()
+}
+
+/// From here until `end_queue_slide`, `queue_sliding` is set: the rows on screen are a
+/// song behind the queue, so they aren't replaced and the list takes no clicks.
+fn start_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let turn = QUEUE_SLIDES.get().wrapping_add(1);
+    QUEUE_SLIDES.set(turn);
+    ui.set_queue_sliding(true);
+    ui.set_queue_advances(ui.get_queue_advances().wrapping_add(1));
+    // The list answers when its rows have moved. It isn't always there to answer, so the
+    // rows are set after a while whatever happens.
+    let ui_weak = ui.as_weak();
+    let state = Arc::clone(state);
+    slint::Timer::single_shot(Duration::from_millis(600), move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        if QUEUE_SLIDES.get() == turn && ui.get_queue_sliding() {
+            // The list never answered, so it has gone, perhaps part way through the slide.
+            // What it was doing went with it, and nothing new starts in it while it slides.
+            ui.set_queue_busy(false);
+            end_queue_slide(&ui, &state);
+        }
+    });
+}
+
+/// The rows have slid up, or nothing will slide them, so the new ones can take their places.
+fn end_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    ui.set_queue_sliding(false);
+    // If the music has gone meanwhile, the rows went with it and stay gone.
+    if ui.get_has_track() {
+        repaint_queue_rows(ui, state, false);
+    }
 }
 
 /// However the queue changed, any thumbnail it lacks gets fetched, then the
@@ -6065,7 +6270,7 @@ async fn build_startup_queue_from_playlist(
     playlist_uri: &str,
     track_uri: &str,
 ) -> Option<Vec<String>> {
-    if playlist_uri == SEARCH_RESULTS_URI {
+    if plays_alone(playlist_uri) {
         return None;
     }
 
@@ -6335,7 +6540,8 @@ fn edit_queue(
         // Only while this PC is playing: another device's session isn't ours to change.
         (before, after, guard.local_is_active())
     };
-    repaint_queue(ui, state);
+    // An edit is never a song ending, though taking out the first row looks like one.
+    repaint_queue_rows(ui, state, false);
     note_left_off(ui, state);
     if send_to_player && run_local_player_command(Arc::clone(state), |engine| engine.set_upcoming(before, after)).is_err() {
         show_toast(ui, "Couldn't update the queue", true);
@@ -6347,12 +6553,16 @@ fn track_uris(tracks: &[FullTrack]) -> Vec<String> {
 }
 
 fn repaint_queue(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    repaint_queue_rows(ui, state, true);
+}
+
+fn repaint_queue_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>, may_slide: bool) {
     ui.set_queue_summary(queue_summary_text(current_queue_tracks(state).len()).into());
     let editable = {
         let guard = state.lock().unwrap();
         guard.local_is_selected()
     };
-    apply_queue_rows(ui, state, editable);
+    paint_queue_rows(ui, state, editable, may_slide);
 }
 
 fn device_type_badge(kind: &str) -> &'static str {
@@ -6438,19 +6648,29 @@ fn play_search_result_next(
     spotify_api: &spotify::SpotifyApi,
     index: usize,
 ) -> bool {
+    let track = state.lock().unwrap().playlist_track_cache.get(SEARCH_RESULTS_URI).and_then(|tracks| tracks.get(index)).cloned();
+    track.is_some_and(|track| play_song_next(ui, runtime, state, spotify_api, track))
+}
+
+/// What `play_search_result_next` does, for any song.
+fn play_song_next(
+    ui: &AppWindow,
+    runtime: &Arc<Runtime>,
+    state: &Arc<Mutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    track: FullTrack,
+) -> bool {
     let was_paused = !ui.get_is_playing();
-    let (track, has_song, here, elsewhere) = {
+    let (has_song, here, elsewhere) = {
         let guard = state.lock().unwrap();
-        let track = guard.playlist_track_cache.get(SEARCH_RESULTS_URI).and_then(|tracks| tracks.get(index)).cloned();
         // A song only on show, like the last one from before a restart, isn't playing or
         // paused part way, so there's nothing to go back to.
         let has_song = guard.current_track_uri.is_some() && (!was_paused || guard.playback_clock.displayed_progress_ms() > 0);
         // Spotify can name this PC as the active device when its player isn't. The song then
         // starts here by itself, below.
         let elsewhere = guard.active_device_id.is_some() && guard.active_device_id != guard.local_device_id;
-        (track, has_song, guard.local_is_active(), elsewhere)
+        (has_song, guard.local_is_active(), elsewhere)
     };
-    let Some(track) = track else { return false };
     if !has_song {
         return false;
     }
@@ -6580,7 +6800,7 @@ fn play_from_list(
         if remember {
             remember_last_playlist_uri(state, current_session(state), &list_uri);
         }
-        let rest_follows = list_uri != SEARCH_RESULTS_URI && state.lock().unwrap().config.autoplay_similar;
+        let rest_follows = !plays_alone(&list_uri) && state.lock().unwrap().config.autoplay_similar;
         {
             let mut guard = state.lock().unwrap();
             let override_tracks = if rest_follows {
@@ -7069,7 +7289,7 @@ fn remember_play_modes(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
     let mut guard = state.lock().unwrap();
     let list = guard.active_queue_playlist_uri.clone();
     // A mix is dealt anew each time, so it has no shuffle of its own to remember.
-    let list = Some(list.as_str()).filter(|uri| !uri.is_empty() && *uri != SEARCH_RESULTS_URI && *uri != mix::MIX_URI);
+    let list = Some(list.as_str()).filter(|uri| !uri.is_empty() && !plays_alone(uri) && *uri != mix::MIX_URI);
     if guard.config.play_modes.remember(list, modes) {
         config::save_config_background(&guard.config);
     }
@@ -7078,7 +7298,7 @@ fn remember_play_modes(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 /// The shuffle and repeat `list_uri` starts with: as it was last left, or as the last list
 /// was. The player bar shows them at once, while the music starts.
 fn start_play_modes(ui_weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<AppState>>, list_uri: &str) -> Option<Modes> {
-    if list_uri.is_empty() || list_uri == SEARCH_RESULTS_URI {
+    if list_uri.is_empty() || plays_alone(list_uri) {
         return None;
     }
     let modes = state.lock().unwrap().config.play_modes.for_list(list_uri).cloned()?;
@@ -8914,7 +9134,7 @@ macro_rules! embedded_icon {
 /// The installer ships only the exe, so assets live inside it and are unpacked
 /// to the app data folder for Slint to load by path.
 fn embedded_asset_path(name: &str) -> Option<PathBuf> {
-    let assets: [(&str, &[u8]); 28] = [
+    let assets: [(&str, &[u8]); 27] = [
         ("spotlight-mark.svg", include_bytes!("../assets/spotlight-mark.svg").as_slice()),
         embedded_icon!("computer.svg"),
         embedded_icon!("device.svg"),
@@ -8942,7 +9162,6 @@ fn embedded_asset_path(name: &str) -> Option<PathBuf> {
         embedded_icon!("plus.svg"),
         embedded_icon!("lyrics.svg"),
         embedded_icon!("mini-player.svg"),
-        embedded_icon!("recently-played.svg"),
     ];
     let bytes = assets.iter().find(|(asset, _)| *asset == name)?.1;
     let dir = config::config_dir().ok()?.join("assets");
@@ -10354,7 +10573,7 @@ fn left_off_now(state: &Arc<Mutex<AppState>>) -> Option<left_off::LeftOff> {
     let list_uri = guard.active_queue_playlist_uri.clone();
     let rest = match guard.playlist_track_cache.get(&list_uri) {
         // Search results and pages like an album's start one song, not their list.
-        Some(list) if list_uri != SEARCH_RESULTS_URI => left_off::rest_of_list(list, &track.uri, &upcoming, shuffle),
+        Some(list) if !plays_alone(&list_uri) => left_off::rest_of_list(list, &track.uri, &upcoming, shuffle),
         _ => Vec::new(),
     };
     Some(left_off::LeftOff { track, position_ms, upcoming, rest, list_uri, shuffle, repeat })
@@ -10924,44 +11143,6 @@ fn toggle_spotlight_window_maximized() {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn toggle_spotlight_window_maximized() {}
-
-#[cfg(target_os = "windows")]
-fn apply_runtime_window_icon() {
-    std::thread::spawn(|| {
-        use std::{iter, thread, time::Duration};
-        use windows_sys::Win32::{
-            Foundation::HWND,
-            System::LibraryLoader::GetModuleHandleW,
-            UI::WindowsAndMessaging::{
-                FindWindowW, GetSystemMetrics, LoadIconW, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-                SM_CXSMICON, WM_SETICON,
-            },
-        };
-
-        let title: Vec<u16> = "Spotlight".encode_utf16().chain(iter::once(0)).collect();
-        for _ in 0..40 {
-            thread::sleep(Duration::from_millis(200));
-            let hwnd: HWND = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-            if hwnd.is_null() {
-                continue;
-            }
-            let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
-            let hicon = unsafe { LoadIconW(hinstance, 1 as _) };
-            if !hicon.is_null() {
-                // The title bar's icon is loaded at its own size, so Windows picks the icon's
-                // small drawing instead of shrinking the large one.
-                let small_size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-                let small = unsafe { LoadImageW(hinstance, 1 as _, IMAGE_ICON, small_size, small_size, 0) };
-                let small = if small.is_null() { hicon as _ } else { small };
-                unsafe {
-                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
-                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hicon as isize);
-                }
-                break;
-            }
-        }
-    });
-}
 
 #[cfg(test)]
 mod queue_edit_tests {

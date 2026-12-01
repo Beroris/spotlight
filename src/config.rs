@@ -121,7 +121,7 @@ pub fn new_config() -> AppConfig {
         reduce_animations: false,
         disable_background_effects: true,
         album_colors: true,
-        bar_shape: "Bar".into(),
+        bar_shape: "Docked".into(),
         bar_look: "Glass".into(),
         bar_blur: true,
         log_level: "Info".into(),
@@ -144,8 +144,8 @@ fn tidy_config(cfg: &mut AppConfig) {
     if !matches!(cfg.theme_mode.as_str(), "Dark" | "Light" | "System") {
         cfg.theme_mode = "Dark".into();
     }
-    if !matches!(cfg.bar_shape.as_str(), "Bar" | "Islands") {
-        cfg.bar_shape = "Bar".into();
+    if !matches!(cfg.bar_shape.as_str(), "Bar" | "Islands" | "Docked") {
+        cfg.bar_shape = "Docked".into();
     }
     // "Tinted" was an earlier look that the glass one replaced.
     if !matches!(cfg.bar_look.as_str(), "Glass" | "Frosted" | "Smoked") {
