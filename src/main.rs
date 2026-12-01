@@ -31,7 +31,7 @@ mod updates;
 mod wasapi;
 mod window_chrome;
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::HashMap, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 use anyhow::{anyhow, Context, Result};
 use media_keys::{MediaCommand, MediaKeyGuard};
@@ -3146,6 +3146,16 @@ fn bind_callbacks(
         }
     });
 
+    let ui_weak = ui.as_weak();
+    ui.on_queue_advanced({
+        let state = Arc::clone(&state);
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                end_queue_slide(&ui, &state);
+            }
+        }
+    });
+
     bind_mix_callbacks(ui, Arc::clone(&runtime), Arc::clone(&state), spotify_api.clone());
     bind_playback_callbacks(ui, runtime, state, spotify_api);
 }
@@ -5477,6 +5487,9 @@ fn apply_device_rows(
 thread_local! {
     /// What the queue shows: its songs, which have covers, and whether it can be edited.
     static QUEUE_PAINTED: RefCell<Option<(Vec<String>, Vec<bool>, bool)>> = const { RefCell::new(None) };
+    /// Counts the times the queue has been asked to slide up, so a timer that fires late
+    /// can tell its own slide from a newer one.
+    static QUEUE_SLIDES: Cell<u32> = const { Cell::new(0) };
 }
 
 fn apply_queue_rows(
@@ -5484,14 +5497,34 @@ fn apply_queue_rows(
     state: &Arc<Mutex<AppState>>,
     reorder_enabled: bool,
 ) {
+    paint_queue_rows(ui, state, reorder_enabled, true);
+}
+
+/// `may_slide` is off where the list has already shown the change itself, as when a row
+/// was taken out of it by hand.
+fn paint_queue_rows(
+    ui: &AppWindow,
+    state: &Arc<Mutex<AppState>>,
+    reorder_enabled: bool,
+    may_slide: bool,
+) {
     // Other music starting ends a mix, which the strip under Next up then stops showing.
     show_mix(ui, state);
     // Replacing the rows would lose one in motion. It repaints when it lands.
-    if ui.get_queue_busy() {
+    if ui.get_queue_busy() || ui.get_queue_sliding() {
         return;
     }
     let tracks = current_queue_tracks(state);
     let uris: Vec<String> = tracks.iter().map(|track| track.uri.clone()).collect();
+    // A song ending takes the first row away. The list shows that itself: the row fades and
+    // the others slide up, and only then are the rows replaced.
+    if may_slide
+        && queue_slide_shows(ui)
+        && QUEUE_PAINTED.with(|last| last.borrow().as_ref().is_some_and(|(shown, _, _)| queue_moved_up(shown, &uris)))
+    {
+        start_queue_slide(ui, state);
+        return;
+    }
     state.lock().unwrap().queue_painted_uris = uris.clone();
     let mut missing = Vec::new();
     let art_paths = tracks
@@ -5526,6 +5559,57 @@ fn apply_queue_rows(
     ui.set_queue_images(ModelRc::from(Rc::new(VecModel::from(images))));
     ui.set_queue_reorder_enabled(reorder_enabled);
     fetch_missing_queue_art(ui, state, missing);
+}
+
+/// Whether `now` is `shown` with its first song gone, which is what a song ending does to
+/// the queue. Spotify may add one at the end as it goes.
+fn queue_moved_up(shown: &[String], now: &[String]) -> bool {
+    // The same list again is a repaint, for a cover that has arrived, say. A list of one
+    // song over and over would otherwise pass for itself moved up.
+    if shown == now {
+        return false;
+    }
+    match shown.split_first() {
+        None => false,
+        Some((_, [])) => now.is_empty(),
+        Some((_, rest)) => now.len() <= shown.len() && now.starts_with(rest),
+    }
+}
+
+/// The slide is only worth waiting for where the list is there to show it.
+fn queue_slide_shows(ui: &AppWindow) -> bool {
+    ui.get_has_track() && ui.get_inspector_tab() == 1 && !ui.get_mini_mode() && !ui.get_reduce_animations()
+}
+
+/// From here until `end_queue_slide`, `queue_sliding` is set: the rows on screen are a
+/// song behind the queue, so they aren't replaced and the list takes no clicks.
+fn start_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let turn = QUEUE_SLIDES.get().wrapping_add(1);
+    QUEUE_SLIDES.set(turn);
+    ui.set_queue_sliding(true);
+    ui.set_queue_advances(ui.get_queue_advances().wrapping_add(1));
+    // The list answers when its rows have moved. It isn't always there to answer, so the
+    // rows are set after a while whatever happens.
+    let ui_weak = ui.as_weak();
+    let state = Arc::clone(state);
+    slint::Timer::single_shot(Duration::from_millis(600), move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        if QUEUE_SLIDES.get() == turn && ui.get_queue_sliding() {
+            // The list never answered, so it has gone, perhaps part way through the slide.
+            // What it was doing went with it, and nothing new starts in it while it slides.
+            ui.set_queue_busy(false);
+            end_queue_slide(&ui, &state);
+        }
+    });
+}
+
+/// The rows have slid up, or nothing will slide them, so the new ones can take their places.
+fn end_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    ui.set_queue_sliding(false);
+    // If the music has gone meanwhile, the rows went with it and stay gone.
+    if ui.get_has_track() {
+        repaint_queue_rows(ui, state, false);
+    }
 }
 
 /// However the queue changed, any thumbnail it lacks gets fetched, then the
@@ -6333,7 +6417,8 @@ fn edit_queue(
         // Only while this PC is playing: another device's session isn't ours to change.
         (before, after, guard.local_is_active())
     };
-    repaint_queue(ui, state);
+    // An edit is never a song ending, though taking out the first row looks like one.
+    repaint_queue_rows(ui, state, false);
     note_left_off(ui, state);
     if send_to_player && run_local_player_command(Arc::clone(state), |engine| engine.set_upcoming(before, after)).is_err() {
         show_toast(ui, "Couldn't update the queue", true);
@@ -6345,12 +6430,16 @@ fn track_uris(tracks: &[FullTrack]) -> Vec<String> {
 }
 
 fn repaint_queue(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    repaint_queue_rows(ui, state, true);
+}
+
+fn repaint_queue_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>, may_slide: bool) {
     ui.set_queue_summary(queue_summary_text(current_queue_tracks(state).len()).into());
     let editable = {
         let guard = state.lock().unwrap();
         guard.local_is_selected()
     };
-    apply_queue_rows(ui, state, editable);
+    paint_queue_rows(ui, state, editable, may_slide);
 }
 
 fn device_type_badge(kind: &str) -> &'static str {

@@ -88,7 +88,8 @@ pub struct AppConfig {
     /// Tint the header and Now Playing panel with the current album's color.
     #[serde(default = "default_true")]
     pub album_colors: bool,
-    /// The player bar's shape: "Bar" for one rounded bar, "Islands" for three.
+    /// The player bar's shape: "Docked" for one fixed to the window's bottom edge, "Bar" for
+    /// one rounded bar that floats over the page, "Islands" for three.
     #[serde(default = "default_bar_shape")]
     pub bar_shape: String,
     /// What the player bar is made of: "Glass", "Frosted" or "Smoked".
@@ -199,7 +200,7 @@ pub struct QueueResponse {
 }
 
 fn default_bar_shape() -> String {
-    "Bar".to_string()
+    "Docked".to_string()
 }
 
 fn default_bar_look() -> String {
