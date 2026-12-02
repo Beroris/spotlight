@@ -1,8 +1,8 @@
 # Spotlight
 
-A Spotify player for Windows that feels instant. It's native Rust and Slint with no browser
-inside, it animates at your monitor's full refresh rate, and when you leave it alone it all but
-disappears: no frames drawn, next to no CPU, and its idle memory handed back to Windows.
+A Spotify player for Windows, the Mac and Linux that feels instant. It's native Rust and Slint
+with no browser inside, it animates at your monitor's full refresh rate, and when you leave it
+alone it all but disappears: no frames drawn, next to no CPU, and its idle memory handed back.
 
 ## Install
 
@@ -15,6 +15,30 @@ Rather not install anything? Take **`Spotlight-1.8.0-Portable.exe`** instead. It
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
 You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
+
+### On a Mac
+
+Download **`Spotlight-1.8.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
+Macs with Apple silicon (M1 or later) on macOS 11 or later. The app isn't signed by Apple, so the
+first time, macOS refuses to open it: go to System Settings → Privacy & Security and press
+**Open Anyway** beside Spotlight.
+
+### On Linux
+
+Download **`Spotlight-1.8.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
+
+```sh
+tar -xzf Spotlight-1.8.0-Linux-x86_64.tar.gz
+Spotlight-1.8.0/install.sh
+```
+
+It installs for your user, without root, and adds Spotlight to your app launcher. Settings live in
+`~/.local/share/spotlight`. `install.sh --uninstall` takes it away again and keeps them. It runs
+on 64-bit Intel and AMD PCs with Ubuntu 22.04, Debian 12, Fedora 36 or anything newer (glibc 2.35
+or later), on X11 or Wayland.
+
+On the Mac and Linux, the tray, global shortcuts and the update check are Windows only for now:
+to update, install the new download over the old one.
 
 ## Updating
 
@@ -84,20 +108,23 @@ To build both release files into `dist/`, install [Inno Setup 6](https://jrsoftw
 pwsh scripts/package-windows.ps1
 ```
 
+### On a Mac
+
+`sh scripts/package-macos.sh` builds `dist/Spotlight.app` and the zipped download beside it.
+
 ### On Linux
 
-Spotlight also builds and runs on Linux, on X11 and Wayland, with the desktop's media controls
-(MPRIS) and sound through PipeWire, PulseAudio or ALSA. The tray, global shortcuts and the
-update check are Windows only for now. You need a Rust toolchain, a C compiler and the
-development files for ALSA, OpenSSL, fontconfig, Wayland and xkbcommon. Then, to build it and
-install it for your user, with a launcher entry and icon and without root:
+Spotlight runs on X11 and Wayland, with the desktop's media controls (MPRIS) and sound through
+PipeWire, PulseAudio or ALSA. You need a Rust toolchain, a C compiler and the development files
+for ALSA, OpenSSL, fontconfig, Wayland and xkbcommon. Then, to build it and install it for your
+user, with a launcher entry and icon and without root:
 
 ```sh
 scripts/package-linux.sh --install
 ```
 
-Settings live in `~/.local/share/spotlight`. `scripts/package-linux.sh --uninstall` takes the
-install away again.
+Leave out `--install` to only build, into `dist/linux` and the download beside it.
+`scripts/package-linux.sh --uninstall` takes the install away again.
 
 ## Notes
 

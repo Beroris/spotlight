@@ -1,4 +1,5 @@
 target/
+target-zig/
 bin/
 obj/
 .idea/

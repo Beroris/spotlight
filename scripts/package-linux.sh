@@ -23,12 +23,30 @@ id="com.beroris.spotlight"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 sizes="48 64 128 256 512"
 
-cargo build --release
+# A program built the plain way needs the glibc of the machine that built it. With Zig and
+# cargo-zigbuild (cargo install --locked cargo-zigbuild) on the PATH, it's built against
+# glibc 2.35 instead, so the download runs on Ubuntu 22.04 and other systems that old or newer.
+# It still links this machine's own ALSA, OpenSSL and fontconfig, which every one of those has.
+glibc="2.35"
+if command -v zig >/dev/null 2>&1 && command -v cargo-zigbuild >/dev/null 2>&1; then
+    triple="$(uname -m)-unknown-linux-gnu"
+    multiarch="/usr/lib/$(uname -m)-linux-gnu"
+    CARGO_TARGET_DIR=target-zig \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    RUSTFLAGS="-L native=$multiarch -C link-arg=-Wl,--allow-shlib-undefined" \
+    env "CFLAGS_$(echo "$triple" | tr - _)=-idirafter /usr/include/$(uname -m)-linux-gnu" \
+        cargo zigbuild --release --locked --target "$triple.$glibc"
+    built="target-zig/$triple/release/Spotlight"
+else
+    echo "Zig or cargo-zigbuild isn't installed, so this build needs glibc $(ldd --version | head -n 1 | awk '{print $NF}') or newer."
+    cargo build --release
+    built="target/release/Spotlight"
+fi
 
 stage="dist/linux"
 rm -rf "$stage"
 mkdir -p "$stage/icons"
-cp target/release/Spotlight "$stage/spotlight"
+cp "$built" "$stage/spotlight"
 
 # The launcher's icon, from the logo, at the sizes desktops ask for. Whichever of these tools
 # is there does the resizing. With none, the logo is installed whole, which works as well.
