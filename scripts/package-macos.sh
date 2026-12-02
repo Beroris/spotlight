@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds Spotlight for the Mac and puts Spotlight.app in dist/. Run it on a Mac.
+# Builds Spotlight for the Mac into dist/Spotlight.app, and the release download
+# dist/Spotlight-<version>-macOS.zip from it. Run it on a Mac.
 #
 # The app is signed only for the Mac that builds it, which is enough to run it there. Handing
 # it to other people needs an Apple developer signature and notarization, which this doesn't do.
@@ -71,4 +72,9 @@ EOF
 
 codesign --force --sign - "$app"
 
-echo "Built $app ($version)"
+# The download: the app zipped the way Finder does, which keeps its signature.
+zip="dist/Spotlight-$version-macOS.zip"
+rm -f "$zip"
+ditto -c -k --keepParent "$app" "$zip"
+
+echo "Built $app and $zip ($version)"

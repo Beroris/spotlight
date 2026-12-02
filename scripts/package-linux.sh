@@ -1,14 +1,12 @@
 #!/bin/sh
-# Builds Spotlight for Linux and puts it in dist/linux/. Run it on Linux.
+# Builds Spotlight for Linux into dist/linux/, and the release download
+# dist/Spotlight-<version>-Linux-<arch>.tar.gz from it. Run it on Linux.
 #
 #   scripts/package-linux.sh              build only
 #   scripts/package-linux.sh --install    build, then install for this user, without root
 #   scripts/package-linux.sh --uninstall  take that install away again (settings stay)
 #
-# Installing puts the program in ~/.local/bin, its launcher entry in
-# ~/.local/share/applications and its icon in ~/.local/share/icons. The entry's file name is
-# the app id the window gives the desktop, in src/window_chrome_linux.rs, which is how the
-# desktop matches the window to its launcher and icon.
+# Installing is scripts/install-linux.sh, which also goes into the download as install.sh.
 #
 # Building needs a C compiler and the development files for ALSA, OpenSSL, fontconfig,
 # Wayland and xkbcommon. On Debian or Ubuntu:
@@ -17,28 +15,13 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-id="com.beroris.spotlight"
-data="${XDG_DATA_HOME:-$HOME/.local/share}"
-bin="$HOME/.local/bin"
-program="$bin/spotlight"
-entry="$data/applications/$id.desktop"
-sizes="48 64 128 256 512"
-
-refresh() {
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data/applications" 2>/dev/null || true
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$data/icons/hicolor" 2>/dev/null || true
-}
-
 if [ "${1:-}" = "--uninstall" ]; then
-    [ -x "$program" ] && "$program" --quit || true
-    rm -f "$program" "$entry" "$data/icons/$id.png" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.desktop"
-    for size in $sizes; do
-        rm -f "$data/icons/hicolor/${size}x${size}/apps/$id.png"
-    done
-    refresh
-    echo "Spotlight is uninstalled. Its settings are still in $data/spotlight."
-    exit 0
+    exec sh scripts/install-linux.sh --uninstall
 fi
+
+id="com.beroris.spotlight"
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+sizes="48 64 128 256 512"
 
 cargo build --release
 
@@ -63,49 +46,30 @@ for size in $sizes; do
 done
 cp assets/spotlight-logo.png "$stage/icons/whole.png"
 
-# The launcher entry. $1 is what it runs.
-entry_for() {
-    cat <<ENTRY
+# The launcher entry. install.sh puts the program's full path in Exec.
+cat > "$stage/$id.desktop" <<ENTRY
 [Desktop Entry]
 Type=Application
 Name=Spotlight
 GenericName=Music Player
 Comment=Play your Spotify music
-Exec=$1
+Exec=spotlight
 Icon=$id
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 StartupWMClass=$id
 StartupNotify=true
 ENTRY
-}
-entry_for spotlight > "$stage/$id.desktop"
 
-echo "Built $stage/spotlight"
+cp scripts/install-linux.sh "$stage/install.sh"
+chmod 755 "$stage/install.sh" "$stage/spotlight"
+
+# The download: the same folder, named for the version, packed.
+archive="dist/Spotlight-$version-Linux-$(uname -m).tar.gz"
+rm -f "$archive"
+tar -czf "$archive" -C dist --transform "s|^linux|Spotlight-$version|" linux
+
+echo "Built $stage/spotlight and $archive"
 [ "${1:-}" = "--install" ] || exit 0
 
-# A copy that's running quits first, so the file can be replaced.
-[ -x "$program" ] && "$program" --quit || true
-
-mkdir -p "$bin" "$data/applications" "$data/icons"
-install -m 755 "$stage/spotlight" "$program"
-if [ -f "$stage/icons/512.png" ]; then
-    for size in $sizes; do
-        mkdir -p "$data/icons/hicolor/${size}x${size}/apps"
-        install -m 644 "$stage/icons/$size.png" "$data/icons/hicolor/${size}x${size}/apps/$id.png"
-    done
-    rm -f "$data/icons/$id.png"
-else
-    install -m 644 "$stage/icons/whole.png" "$data/icons/$id.png"
-fi
-# The full path, as ~/.local/bin isn't on every PATH. Quoted, as a path may have spaces in
-# it, with two backslashes before what the quotes don't cover.
-quoted=$(printf '%s' "$program" | sed 's/\\/\\\\\\\\/g; s/["$`]/\\\\&/g')
-entry_for "\"$quoted\"" > "$entry"
-refresh
-
-echo "Installed Spotlight for $(id -un): $program"
-case ":$PATH:" in
-    *":$bin:"*) ;;
-    *) echo "$bin isn't on your PATH, so start Spotlight from the launcher, or by its full path." ;;
-esac
+sh "$stage/install.sh"
