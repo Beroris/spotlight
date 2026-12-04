@@ -10756,6 +10756,7 @@ fn watch_play(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, tr
     }
     if let Some((wait, generation)) = scrobbling {
         let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+        file_log(&format!("Scrobbling this song in {} s, if it plays on.", wait.as_secs()));
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             let (track, accounts) = {
@@ -10763,6 +10764,7 @@ fn watch_play(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, tr
                 let Some(track) = guard.play_watch.scrobbles(generation) else { return };
                 (track, scrobble_accounts(&guard.config))
             };
+            file_log(&format!("Scrobbling \"{}\".", track.name));
             // It counts from when it began, which is as far back as it has played.
             let played_s = history::scrobbles_at_ms(track.duration_ms).unwrap_or(0) as i64 / 1000;
             let listen = scrobble::Listen::of(&track, history::now_ms() / 1000 - played_s);

@@ -292,10 +292,21 @@ async fn listenbrainz_submit(user: &ListenBrainzUser, kind: &str, payload: Vec<s
         .send()
         .await
         .map_err(|error| ListenBrainzFailure::Other(error.into()))?;
-    match response.status() {
-        status if status.is_success() => Ok(()),
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    // Taken only when ListenBrainz itself says so: a page in front of it, like a browser
+    // check, can answer 200 too.
+    let said_ok = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|body| body.get("status").and_then(|status| status.as_str()).map(|status| status == "ok"))
+        .unwrap_or(false);
+    match status {
+        status if status.is_success() && said_ok => Ok(()),
         reqwest::StatusCode::UNAUTHORIZED => Err(ListenBrainzFailure::TokenTurnedDown),
-        status => Err(ListenBrainzFailure::Other(anyhow!("ListenBrainz answered {status}"))),
+        status => {
+            let said: String = text.chars().take(160).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+            Err(ListenBrainzFailure::Other(anyhow!("ListenBrainz answered {status}: {said}")))
+        }
     }
 }
 
@@ -388,7 +399,7 @@ pub async fn send(accounts: &Accounts, listen: Option<Listen>) -> Sent {
                         waiting.lastfm.drain(..batch);
                         continue;
                     }
-                    log::info!("Scrobbling to Last.fm failed, kept for later: {error}");
+                    crate::file_log(&format!("Scrobbling to Last.fm failed, kept for later: {error}"));
                     break;
                 }
             }
@@ -402,15 +413,19 @@ pub async fn send(accounts: &Accounts, listen: Option<Listen>) -> Sent {
             let payload = waiting.listenbrainz[..batch].iter().map(|listen| listenbrainz_payload(listen, true)).collect();
             match listenbrainz_submit(user, kind, payload).await {
                 Ok(()) => {
+                    let first = &waiting.listenbrainz[0];
+                    let what = if batch == 1 { format!("\"{}\"", first.track) } else { format!("{batch} listens") };
+                    crate::file_log(&format!("ListenBrainz took {what}."));
                     waiting.listenbrainz.drain(..batch);
                     outcome.sent += batch;
                 }
                 Err(ListenBrainzFailure::TokenTurnedDown) => {
+                    crate::file_log("ListenBrainz turned the token down, so it needs connecting again.");
                     outcome.lost.push(Lost::ListenBrainz);
                     break;
                 }
                 Err(ListenBrainzFailure::Other(error)) => {
-                    log::info!("Sending a listen to ListenBrainz failed, kept for later: {error}");
+                    crate::file_log(&format!("Sending to ListenBrainz failed, {} kept for later: {error}", waiting.listenbrainz.len()));
                     break;
                 }
             }
