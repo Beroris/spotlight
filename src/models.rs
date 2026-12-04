@@ -50,6 +50,16 @@ pub struct AppConfig {
     /// "Spotlight" on another device, or "None". Anything else is read as "Any".
     #[serde(default = "default_volume_from")]
     pub volume_from: String,
+    /// How many GB of played songs the player keeps on disk, so replays start at once and use
+    /// no data. Zero keeps none.
+    #[serde(default = "default_song_cache_gb")]
+    pub song_cache_gb: u32,
+    /// Signed in to Last.fm, to count plays there.
+    #[serde(default)]
+    pub lastfm: Option<crate::scrobble::LastfmSession>,
+    /// Signed in to ListenBrainz, to count plays there.
+    #[serde(default)]
+    pub listenbrainz: Option<crate::scrobble::ListenBrainzUser>,
     /// Resume the last session on this PC when Spotlight opens. Off by default
     /// so launching the app never takes over playback from another device.
     #[serde(default)]
@@ -217,6 +227,10 @@ fn default_accent_color() -> String {
 
 fn default_volume_from() -> String {
     "Any".to_string()
+}
+
+pub fn default_song_cache_gb() -> u32 {
+    10
 }
 
 fn default_audio_quality() -> String {

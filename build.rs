@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/app.slint");
     println!("cargo:rerun-if-changed=assets/spotlight.ico");
     println!("cargo:rerun-if-changed=assets/fonts/GeistVariable.ttf");
+    build_in_lastfm_key();
     // The Slint compiler recurses deeply on nested layouts; Windows' default
     // 1 MB main-thread stack is not enough, so compile on a bigger thread.
     std::thread::Builder::new()
@@ -15,6 +16,24 @@ fn main() {
     #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_icon().expect("embed windows icon");
+    }
+}
+
+/// Last.fm's API key and secret, from `SPOTLIGHT_LASTFM_KEY` and `SPOTLIGHT_LASTFM_SECRET`, or
+/// else from `lastfm.local` beside this file: the key on the first line, the secret on the
+/// second. Neither is ever committed. Without them the app offers ListenBrainz only.
+fn build_in_lastfm_key() {
+    println!("cargo:rerun-if-changed=lastfm.local");
+    println!("cargo:rerun-if-env-changed=SPOTLIGHT_LASTFM_KEY");
+    println!("cargo:rerun-if-env-changed=SPOTLIGHT_LASTFM_SECRET");
+    if std::env::var("SPOTLIGHT_LASTFM_KEY").is_ok() && std::env::var("SPOTLIGHT_LASTFM_SECRET").is_ok() {
+        return; // Seen by option_env! as they are.
+    }
+    let Ok(text) = std::fs::read_to_string("lastfm.local") else { return };
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    if let (Some(key), Some(secret)) = (lines.next(), lines.next()) {
+        println!("cargo:rustc-env=SPOTLIGHT_LASTFM_KEY={key}");
+        println!("cargo:rustc-env=SPOTLIGHT_LASTFM_SECRET={secret}");
     }
 }
 

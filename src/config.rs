@@ -105,6 +105,7 @@ pub fn new_config() -> AppConfig {
         autoplay_similar: true,
         remember_volume: true,
         volume_from: "Any".into(),
+        song_cache_gb: crate::models::default_song_cache_gb(),
         last_volume_percent: 100,
         global_hotkeys: true,
         media_keys_enabled: true,

@@ -3307,6 +3307,22 @@ export component AppWindow inherits Window {
     in-out property <bool> cover_cache_clearable: false;
     callback measure_cover_cache();
     callback clear_cover_cache();
+    // The same for the songs the player keeps.
+    in-out property <string> song_cache_note: "";
+    in-out property <bool> song_cache_clearable: false;
+    callback measure_song_cache();
+    callback clear_song_cache();
+    // Counting plays on Last.fm and ListenBrainz. A user name is empty while not connected.
+    in-out property <bool> lastfm_offered: false;
+    in-out property <string> lastfm_user: "";
+    in-out property <bool> lastfm_waiting: false;
+    in-out property <string> listenbrainz_user: "";
+    in-out property <string> listenbrainz_entry: "";
+    in-out property <bool> listenbrainz_checking: false;
+    callback connect_lastfm();
+    callback disconnect_lastfm();
+    callback connect_listenbrainz(string);
+    callback disconnect_listenbrainz();
     callback check_for_update();
     callback install_update();
     callback open_update_notes();
@@ -3329,6 +3345,8 @@ export component AppWindow inherits Window {
     in-out property <bool> remember_volume: true;
     // Who else may set this computer's volume: "Any", "Spotlight" or "None".
     in-out property <string> volume_from: "Any";
+    // GB of played songs kept on this computer. Zero keeps none.
+    in-out property <int> song_cache_gb: 10;
     in-out property <bool> resume_on_startup: false;
     in-out property <bool> global_hotkeys: true;
     in-out property <bool> media_keys_enabled: true;
@@ -4186,6 +4204,7 @@ export component AppWindow inherits Window {
         if (root.show_settings) {
             root.refresh_output_devices();
             root.measure_cover_cache();
+            root.measure_song_cache();
         }
         keys.focus();
     }
@@ -7265,6 +7284,32 @@ export component AppWindow inherits Window {
                                                 }
 
                                                 SettingsGroup {
+                                                    title: "Saved songs";
+                                                    SettingSegments {
+                                                        label: "Keep played songs";
+                                                        description: "Songs you've played before start at once and use no data. They play only in Spotlight.";
+                                                        options: ["Off", "2 GB", "5 GB", "10 GB", "20 GB"];
+                                                        segment-width: 58px;
+                                                        selected: root.song_cache_gb <= 0 ? 0 : (root.song_cache_gb <= 2 ? 1 : (root.song_cache_gb <= 5 ? 2 : (root.song_cache_gb <= 10 ? 3 : 4)));
+                                                        chosen(index) => {
+                                                            root.song_cache_gb = [0, 2, 5, 10, 20][index];
+                                                            root.save_settings();
+                                                        }
+                                                    }
+                                                    SettingRow {
+                                                        label: "Saved songs";
+                                                        description: root.song_cache_note != "" ? root.song_cache_note : "Songs kept on " + root.this-computer + ".";
+                                                        control-width: 80px;
+                                                        TextButton {
+                                                            text: "Clear";
+                                                            button-width: 80px;
+                                                            enabled: root.song_cache_clearable;
+                                                            clicked => { root.clear_song_cache(); }
+                                                        }
+                                                    }
+                                                }
+
+                                                SettingsGroup {
                                                     title: "Volume";
                                                     SettingToggle { label: "Remember volume"; description: "Start at the volume you last used."; checked <=> root.remember_volume; toggled => { root.save_settings(); } }
                                                     SettingSegments {
@@ -7589,6 +7634,56 @@ export component AppWindow inherits Window {
                                                                 root.show_settings = false;
                                                                 root.onboarding_step = 1;
                                                             }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Spotify never counts what Spotlight plays, so these can.
+                                                SettingsGroup {
+                                                    title: "Count your plays";
+                                                    // Last.fm hands out API keys only with Pro, so a build may have none.
+                                                    if root.lastfm_offered : SettingRow {
+                                                        label: "Last.fm";
+                                                        description: root.lastfm_user != "" ? "Songs played on " + root.this-computer + " go to " + root.lastfm_user + "'s profile."
+                                                            : root.lastfm_waiting ? "Press Yes, allow access in your browser…"
+                                                            : "Scrobble the songs played on " + root.this-computer + ".";
+                                                        control-width: 104px;
+                                                        TextButton {
+                                                            text: root.lastfm_user != "" ? "Disconnect" : (root.lastfm_waiting ? "Cancel" : "Connect");
+                                                            primary: root.lastfm_user == "" && !root.lastfm_waiting;
+                                                            button-width: 104px;
+                                                            clicked => {
+                                                                if (root.lastfm_user != "") {
+                                                                    root.disconnect_lastfm();
+                                                                } else {
+                                                                    root.connect_lastfm();
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    SettingRow {
+                                                        label: "ListenBrainz";
+                                                        description: root.listenbrainz_user != "" ? "Songs played on " + root.this-computer + " go to " + root.listenbrainz_user + "'s profile."
+                                                            : root.listenbrainz_checking ? "Checking the token…"
+                                                            : "Paste the user token from your ListenBrainz settings.";
+                                                        control-width: root.listenbrainz_user != "" ? 104px : 300px;
+                                                        if root.listenbrainz_user != "" : TextButton {
+                                                            text: "Disconnect";
+                                                            button-width: 104px;
+                                                            clicked => { root.disconnect_listenbrainz(); }
+                                                        }
+                                                        if root.listenbrainz_user == "" : GlassField {
+                                                            x: 0px;
+                                                            width: 196px;
+                                                            text <=> root.listenbrainz_entry;
+                                                            placeholder: "User token";
+                                                            committed => { root.connect_listenbrainz(root.listenbrainz_entry); }
+                                                        }
+                                                        if root.listenbrainz_user == "" : TextButton {
+                                                            x: 204px;
+                                                            text: "Get token";
+                                                            button-width: 96px;
+                                                            clicked => { root.open_link("https://listenbrainz.org/settings/"); }
                                                         }
                                                     }
                                                 }

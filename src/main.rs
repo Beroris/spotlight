@@ -22,6 +22,7 @@ mod memory_trim;
 mod mix;
 mod models;
 mod playback;
+mod scrobble;
 mod spotify;
 mod startup_entry;
 mod taskbar;
@@ -640,6 +641,7 @@ fn main() -> Result<()> {
         set_crossfade(guard.config.crossfade_seconds);
         ui.set_remember_volume(guard.config.remember_volume);
         ui.set_volume_from(guard.config.volume_from.clone().into());
+        ui.set_song_cache_gb(guard.config.song_cache_gb.min(i32::MAX as u32) as i32);
         ui.set_global_hotkeys(guard.config.global_hotkeys);
         ui.set_media_keys_enabled(guard.config.media_keys_enabled);
         ui.set_play_pause_hotkey(guard.config.play_pause_hotkey.clone().into());
@@ -1437,14 +1439,19 @@ fn bind_callbacks(
         let runtime = Arc::clone(&runtime);
         move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let (audio_settings_changed, settings_before, playlists, liked_count, artwork_enabled, selected_playlist_uri, settings_now) = {
+                let (audio_settings_changed, settings_before, playlists, liked_count, artwork_enabled, selected_playlist_uri, settings_now, song_cache_clear_now) = {
                     let mut guard = state.lock().unwrap();
                     // Decided under the same lock the settings are written under. A player
                     // being started checks them under it too as it is taken on, so either it
                     // sees the new ones or this sees it and starts it again.
                     let audio_settings_changed = guard.playback_engine.is_some()
                         && (guard.config.audio_quality != ui.get_audio_quality().as_str()
-                            || guard.config.normalize_volume != ui.get_normalize_volume());
+                            || guard.config.normalize_volume != ui.get_normalize_volume()
+                            || guard.config.song_cache_gb != ui.get_song_cache_gb().max(0) as u32);
+                    // Off keeps nothing, so what was saved goes too: now when no player is
+                    // keeping songs, or else once it has made way for one that doesn't.
+                    let song_cache_clear_now = guard.config.song_cache_gb > 0 && ui.get_song_cache_gb() <= 0 && !audio_settings_changed;
+                    guard.config.song_cache_gb = ui.get_song_cache_gb().max(0) as u32;
                     // Who else may set the volume needs no new player: the running one is
                     // told and goes by it from then on, with the music playing on. One still
                     // being started isn't here yet, and is checked as it is taken on.
@@ -1514,8 +1521,12 @@ fn bind_callbacks(
                         guard.config.artwork_enabled,
                         guard.selected_playlist_uri.clone(),
                         settings_now,
+                        song_cache_clear_now,
                     )
                 };
+                if song_cache_clear_now {
+                    show_song_cache_size(ui_weak.clone(), true, true);
+                }
                 if audio_settings_changed {
                     // Clicking through the options should cause one restart, so
                     // only the last change after a short pause goes ahead.
@@ -1528,7 +1539,10 @@ fn bind_callbacks(
                         if LATEST_CHANGE.load(Ordering::SeqCst) != change {
                             return;
                         }
-                        let result = restart_local_player(ui_weak.clone(), state).await;
+                        let result = restart_local_player(ui_weak.clone(), Arc::clone(&state)).await;
+                        if state.lock().unwrap().config.song_cache_gb == 0 {
+                            show_song_cache_size(ui_weak.clone(), true, true);
+                        }
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
                                 match result {
@@ -1598,6 +1612,43 @@ fn bind_callbacks(
             ui.set_cover_cache_clearable(false);
         }
         show_cover_cache_size(ui_weak.clone(), true);
+    });
+    let ui_weak = ui.as_weak();
+    ui.on_measure_song_cache(move || show_song_cache_size(ui_weak.clone(), false, false));
+    let ui_weak = ui.as_weak();
+    ui.on_clear_song_cache(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_song_cache_clearable(false);
+        }
+        show_song_cache_size(ui_weak.clone(), true, false);
+    });
+
+    // Last.fm and ListenBrainz.
+    show_scrobblers(ui, &state.lock().unwrap().config);
+    send_waiting_scrobbles(&runtime, &state, &ui.as_weak());
+    ui.on_connect_lastfm({
+        let (runtime, state, ui_weak) = (Arc::clone(&runtime), Arc::clone(&state), ui.as_weak());
+        move || connect_lastfm(&runtime, &state, &ui_weak)
+    });
+    ui.on_connect_listenbrainz({
+        let (runtime, state, ui_weak) = (Arc::clone(&runtime), Arc::clone(&state), ui.as_weak());
+        move |token| connect_listenbrainz(&runtime, &state, &ui_weak, token.to_string())
+    });
+    ui.on_disconnect_lastfm({
+        let (state, ui_weak) = (Arc::clone(&state), ui.as_weak());
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                disconnect_scrobbler(&state, &ui, scrobble::Lost::Lastfm);
+            }
+        }
+    });
+    ui.on_disconnect_listenbrainz({
+        let (state, ui_weak) = (Arc::clone(&state), ui.as_weak());
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                disconnect_scrobbler(&state, &ui, scrobble::Lost::ListenBrainz);
+            }
+        }
     });
 
     let ui_weak = ui.as_weak();
@@ -8923,6 +8974,74 @@ fn cover_cache_note(bytes: u64) -> String {
     }
 }
 
+/// Where the player keeps the songs played, one file each, in folders librespot makes itself.
+fn song_cache_dir() -> Result<PathBuf> {
+    Ok(config::config_dir()?.join("saved-songs"))
+}
+
+/// The songs kept on disk: how many and how much they take.
+fn song_cache_usage(folder: &std::path::Path) -> (u64, u64) {
+    let mut count = 0;
+    let mut bytes = 0;
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else { continue };
+            if metadata.is_dir() {
+                folders.push(entry.path());
+            } else if metadata.is_file() {
+                count += 1;
+                bytes += metadata.len();
+            }
+        }
+    }
+    (count, bytes)
+}
+
+/// Works out, off the UI thread, how many songs are kept and how much they take, first
+/// deleting them if asked, and shows it in Settings. `quiet` leaves out the toast, for when
+/// turning the setting off clears them.
+fn show_song_cache_size(ui_weak: slint::Weak<AppWindow>, clear_first: bool, quiet: bool) {
+    let _ = std::thread::Builder::new().name("spotlight-song-cache".to_string()).spawn(move || {
+        let Ok(folder) = song_cache_dir() else { return };
+        let mut cleared = false;
+        if clear_first && folder.exists() {
+            // The song playing may be read from here. Windows lets it go all the same, and
+            // the player keeps reading what it opened.
+            cleared = song_cache_usage(&folder).0 > 0;
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+        let (count, bytes) = song_cache_usage(&folder);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_song_cache_note(song_cache_note(count, bytes, ui.get_song_cache_gb().max(0) as u64).into());
+                ui.set_song_cache_clearable(count > 0);
+                if cleared && !quiet {
+                    show_toast(&ui, "Saved songs cleared", false);
+                }
+            }
+        });
+    });
+}
+
+fn song_cache_note(count: u64, bytes: u64, limit_gb: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    let songs = if count == 1 { "1 song".to_string() } else { format!("{count} songs") };
+    let size = if bytes < GB {
+        format!("{} MB", ((bytes + MB / 2) / MB).max(1))
+    } else {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    };
+    match (count, limit_gb) {
+        (0, 0) => "Nothing saved. Each song is fetched from Spotify as it plays.".to_string(),
+        (0, _) => "None saved yet. Songs are kept as you play them.".to_string(),
+        (_, 0) => format!("{songs} ({size}) still saved."),
+        _ => format!("{songs}, {size} of {limit_gb} GB. The ones played longest ago make room."),
+    }
+}
+
 /// Keeps the covers on disk from growing for ever: past 250 MB, the ones fetched longest ago
 /// go until it's 200 MB. One still in use is simply fetched again.
 fn trim_album_art_cache() {
@@ -10116,8 +10235,12 @@ async fn start_local_playback(
     let startup_volume = state.lock().unwrap().local_volume_percent.clamp(0, 100);
     let (events, finished, engine_generation) = loop {
         // The settings a player is made with and keeps for as long as it runs.
-        let made_with = |config: &AppConfig| (config.audio_quality.clone(), config.normalize_volume, config.volume_from.clone());
-        let (audio_quality, normalize_volume, volume_from) = made_with(&state.lock().unwrap().config);
+        let made_with = |config: &AppConfig| (config.audio_quality.clone(), config.normalize_volume, config.volume_from.clone(), config.song_cache_gb);
+        let (audio_quality, normalize_volume, volume_from, song_cache_gb) = made_with(&state.lock().unwrap().config);
+        let song_cache = (song_cache_gb > 0)
+            .then(|| song_cache_dir().ok())
+            .flatten()
+            .map(|folder| (folder, u64::from(song_cache_gb) * 1024 * 1024 * 1024));
         let mut engine = match playback::PlaybackEngine::start(
             local_playback_token.access_token.clone(),
             local_client_id.clone(),
@@ -10126,6 +10249,7 @@ async fn start_local_playback(
             normalize_volume,
             startup_volume as u16,
             &volume_from,
+            song_cache,
         )
         .await {
             Ok(engine) => engine,
@@ -10155,7 +10279,7 @@ async fn start_local_playback(
             // set its volume, say, after that was turned off. Checked under the lock the
             // player is taken on under: Settings writes under it too, and either this sees
             // its change or it sees this player and starts it again.
-            if made_with(&guard.config) != (audio_quality, normalize_volume, volume_from) {
+            if made_with(&guard.config) != (audio_quality, normalize_volume, volume_from, song_cache_gb) {
                 Err(engine)
             } else {
                 guard.playback_engine_generation = guard.playback_engine_generation.wrapping_add(1);
@@ -10330,7 +10454,7 @@ async fn run_local_player_event_loop(
             PlayerEvent::Playing { track_id, position_ms, .. } => {
                 let track_uri = track_id.to_string();
                 note_local_start_played();
-                watch_play(&state, &track_uri, position_ms);
+                watch_play(&state, &ui_weak, &track_uri, position_ms);
                 apply_local_player_position_event(&ui_weak, &state, track_uri, position_ms as i32, Some(true), engine_generation);
             }
             // Only sent while the song plays.
@@ -10425,10 +10549,228 @@ fn show_local_volume(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
     }
 }
 
+fn scrobble_accounts(config: &AppConfig) -> scrobble::Accounts {
+    scrobble::Accounts {
+        lastfm: config.lastfm.clone().filter(|_| scrobble::lastfm_offered()),
+        listenbrainz: config.listenbrainz.clone(),
+    }
+}
+
+/// Shows in Settings who plays are counted for.
+fn show_scrobblers(ui: &AppWindow, config: &AppConfig) {
+    ui.set_lastfm_offered(scrobble::lastfm_offered());
+    ui.set_lastfm_user(config.lastfm.as_ref().map(|session| session.name.clone()).unwrap_or_default().into());
+    ui.set_listenbrainz_user(config.listenbrainz.as_ref().map(|user| user.name.clone()).unwrap_or_default().into());
+}
+
+/// A service turned the sign-in down, as when access was taken back on its website: it's
+/// dropped, and Settings asks for it again.
+fn scrobble_sign_ins_lost(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, lost: &[scrobble::Lost]) {
+    if lost.is_empty() {
+        return;
+    }
+    let config = {
+        let mut guard = state.lock().unwrap();
+        for service in lost {
+            match service {
+                scrobble::Lost::Lastfm => guard.config.lastfm = None,
+                scrobble::Lost::ListenBrainz => guard.config.listenbrainz = None,
+            }
+        }
+        config::save_config_background(&guard.config);
+        guard.config.clone()
+    };
+    let names = lost
+        .iter()
+        .map(|service| match service {
+            scrobble::Lost::Lastfm => "Last.fm",
+            scrobble::Lost::ListenBrainz => "ListenBrainz",
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            show_scrobblers(&ui, &config);
+            show_toast(&ui, &format!("{names} needs connecting again in Settings"), true);
+        }
+    });
+}
+
+/// Sends the plays that waited, as when the last ones went while offline.
+fn send_waiting_scrobbles(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+    let accounts = scrobble_accounts(&state.lock().unwrap().config);
+    if !accounts.any() {
+        return;
+    }
+    let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+    runtime.spawn(async move {
+        let sent = scrobble::send(&accounts, None).await;
+        scrobble_sign_ins_lost(&state, &ui_weak, &sent.lost);
+    });
+}
+
+/// Connecting Last.fm: approved in the browser, which Spotlight then waits for. Pressed again
+/// while it waits, it stops waiting.
+fn connect_lastfm(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+    static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+    let attempt = ATTEMPT.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(ui) = ui_weak.upgrade() else { return };
+    if ui.get_lastfm_waiting() {
+        ui.set_lastfm_waiting(false);
+        return;
+    }
+    ui.set_lastfm_waiting(true);
+    let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+    runtime.spawn(async move {
+        let still_wanted = || ATTEMPT.load(Ordering::SeqCst) == attempt;
+        let result: Result<Option<scrobble::LastfmSession>> = async {
+            let token = scrobble::lastfm_token().await?;
+            let _ = webbrowser::open(&scrobble::lastfm_approve_url(&token));
+            // Last.fm's tokens last an hour; ten minutes is plenty to press Allow.
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if !still_wanted() {
+                    return Ok(None);
+                }
+                if let Some(session) = scrobble::lastfm_session(&token).await? {
+                    return Ok(Some(session));
+                }
+            }
+            Err(anyhow!("Spotlight wasn't approved in time"))
+        }
+        .await;
+        if !still_wanted() {
+            return;
+        }
+        let config = match &result {
+            Ok(Some(session)) => {
+                let mut guard = state.lock().unwrap();
+                guard.config.lastfm = Some(session.clone());
+                config::save_config_background(&guard.config);
+                Some(guard.config.clone())
+            }
+            _ => None,
+        };
+        if config.is_some() {
+            send_waiting_scrobbles_now(&state, &ui_weak).await;
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_lastfm_waiting(false);
+            match (config, result) {
+                (Some(config), _) => {
+                    show_scrobblers(&ui, &config);
+                    show_toast(&ui, "Last.fm connected", false);
+                }
+                (None, Err(error)) => {
+                    append_log(&ui, &format!("Connecting Last.fm failed: {error}"));
+                    show_toast(&ui, "Couldn't connect Last.fm", true);
+                }
+                (None, Ok(_)) => {}
+            }
+        });
+    });
+}
+
+async fn send_waiting_scrobbles_now(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+    let accounts = scrobble_accounts(&state.lock().unwrap().config);
+    let sent = scrobble::send(&accounts, None).await;
+    scrobble_sign_ins_lost(state, ui_weak, &sent.lost);
+}
+
+/// Connecting ListenBrainz with the user token pasted in, checked with ListenBrainz first.
+fn connect_listenbrainz(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, token: String) {
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return;
+    }
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_listenbrainz_checking(true);
+    }
+    let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+    runtime.spawn(async move {
+        let result = scrobble::listenbrainz_user(&token).await;
+        let config = result.as_ref().ok().map(|name| {
+            let mut guard = state.lock().unwrap();
+            guard.config.listenbrainz = Some(scrobble::ListenBrainzUser { name: name.clone(), token: token.clone() });
+            config::save_config_background(&guard.config);
+            guard.config.clone()
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_listenbrainz_checking(false);
+            match config {
+                Some(config) => {
+                    ui.set_listenbrainz_entry("".into());
+                    show_scrobblers(&ui, &config);
+                    show_toast(&ui, "ListenBrainz connected", false);
+                }
+                None => show_toast(&ui, "ListenBrainz doesn't know that token", true),
+            }
+        });
+    });
+}
+
+fn disconnect_scrobbler(state: &Arc<Mutex<AppState>>, ui: &AppWindow, service: scrobble::Lost) {
+    let config = {
+        let mut guard = state.lock().unwrap();
+        match service {
+            scrobble::Lost::Lastfm => guard.config.lastfm = None,
+            scrobble::Lost::ListenBrainz => guard.config.listenbrainz = None,
+        }
+        config::save_config_background(&guard.config);
+        guard.config.clone()
+    };
+    let _ = std::thread::Builder::new().name("spotlight-scrobble-forget".into()).spawn(move || scrobble::forget_waiting(service));
+    show_scrobblers(ui, &config);
+}
+
 /// Adds the song this PC is playing to Recently played once it has played long enough.
 /// Spotify doesn't count what librespot plays, so Spotlight keeps that list itself.
-fn watch_play(state: &Arc<Mutex<AppState>>, track_uri: &str, position_ms: u32) {
-    let Some((wait, generation)) = state.lock().unwrap().play_watch.playing(track_uri, position_ms) else { return };
+/// Last.fm and ListenBrainz hear of it too: as it starts, and again once it has played half
+/// way, or four minutes.
+fn watch_play(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, track_uri: &str, position_ms: u32) {
+    let (counting, scrobbling, announcing, accounts) = {
+        let mut guard = state.lock().unwrap();
+        let counting = guard.play_watch.playing(track_uri, position_ms);
+        let generation = guard.play_watch.generation();
+        let accounts = scrobble_accounts(&guard.config);
+        let (scrobbling, announcing) = if accounts.any() {
+            (
+                guard.play_watch.scrobble_wait(track_uri, position_ms).map(|wait| (wait, generation)),
+                guard.play_watch.announce(track_uri),
+            )
+        } else {
+            (None, None)
+        };
+        (counting, scrobbling, announcing, accounts)
+    };
+    if let Some(track) = announcing {
+        let listen = scrobble::Listen::of(&track, history::now_ms() / 1000);
+        let (state, ui_weak, accounts) = (Arc::clone(state), ui_weak.clone(), accounts.clone());
+        tokio::spawn(async move {
+            let lost = scrobble::now_playing(&accounts, listen).await;
+            scrobble_sign_ins_lost(&state, &ui_weak, &lost);
+        });
+    }
+    if let Some((wait, generation)) = scrobbling {
+        let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let (track, accounts) = {
+                let mut guard = state.lock().unwrap();
+                let Some(track) = guard.play_watch.scrobbles(generation) else { return };
+                (track, scrobble_accounts(&guard.config))
+            };
+            // It counts from when it began, which is as far back as it has played.
+            let played_s = history::scrobbles_at_ms(track.duration_ms).unwrap_or(0) as i64 / 1000;
+            let listen = scrobble::Listen::of(&track, history::now_ms() / 1000 - played_s);
+            let sent = scrobble::send(&accounts, Some(listen)).await;
+            scrobble_sign_ins_lost(&state, &ui_weak, &sent.lost);
+        });
+    }
+    let Some((wait, generation)) = counting else { return };
     let state = Arc::clone(state);
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
@@ -11635,6 +11977,25 @@ mod this_pc_as_a_device_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_songs_are_counted_and_described() {
+        let folder = std::env::temp_dir().join(format!("spotlight-song-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("ab")).unwrap();
+        std::fs::create_dir_all(folder.join("cd")).unwrap();
+        std::fs::write(folder.join("ab").join("one"), vec![0u8; 3000]).unwrap();
+        std::fs::write(folder.join("cd").join("two"), vec![0u8; 2000]).unwrap();
+        assert_eq!(song_cache_usage(&folder), (2, 5000));
+        assert_eq!(song_cache_usage(&folder.join("missing")), (0, 0));
+        let _ = std::fs::remove_dir_all(&folder);
+
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(song_cache_note(0, 0, 5), "None saved yet. Songs are kept as you play them.");
+        assert_eq!(song_cache_note(1, 9 * MB, 5), "1 song, 9 MB of 5 GB. The ones played longest ago make room.");
+        assert_eq!(song_cache_note(300, 2560 * MB, 5), "300 songs, 2.5 GB of 5 GB. The ones played longest ago make room.");
+        assert_eq!(song_cache_note(4, 30 * MB, 0), "4 songs (30 MB) still saved.");
+    }
 
     #[test]
     fn the_guide_only_questions_a_client_id_that_cant_be_one() {

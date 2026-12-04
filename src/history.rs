@@ -130,7 +130,18 @@ pub fn record(whose: impl FnOnce() -> Option<Option<String>>, play: Play) -> Res
 pub struct Watch {
     song: Option<FullTrack>,
     counted: bool,
+    /// Sent to Last.fm and ListenBrainz, which count a play later than Spotify does.
+    scrobbled: bool,
+    /// Told to them as the song playing now.
+    announced: bool,
     generation: u64,
+}
+
+/// How far into a song it is scrobbled, by Last.fm's rule, which ListenBrainz follows too:
+/// half of it, or four minutes of a long one. Songs of 30 seconds or less never are.
+pub fn scrobbles_at_ms(duration_ms: i32) -> Option<u32> {
+    let duration = duration_ms.max(0) as u32;
+    (duration > 30_000).then(|| (duration / 2).min(240_000))
 }
 
 impl Watch {
@@ -138,7 +149,39 @@ impl Watch {
     pub fn song_changed(&mut self, song: FullTrack) {
         self.song = Some(song);
         self.counted = false;
+        self.scrobbled = false;
+        self.announced = false;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Which start of the clock it is now, for a wait begun by `playing`, even one for a song
+    /// that has counted already.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Asked just after `playing`, with the generation it gave: how long until the song is
+    /// scrobbled, unless it has been already or never will be.
+    pub fn scrobble_wait(&self, uri: &str, position_ms: u32) -> Option<Duration> {
+        let song = self.song.as_ref().filter(|song| song.uri == uri && !self.scrobbled)?;
+        let needed = scrobbles_at_ms(song.duration_ms)?;
+        Some(Duration::from_millis(needed.saturating_sub(position_ms) as u64))
+    }
+
+    /// The song, if it is still playing as it was when the wait began. Sent only once.
+    pub fn scrobbles(&mut self, generation: u64) -> Option<FullTrack> {
+        if generation != self.generation || self.scrobbled {
+            return None;
+        }
+        self.scrobbled = true;
+        self.song.clone()
+    }
+
+    /// The song playing, the first time it plays, to tell the scrobblers about.
+    pub fn announce(&mut self, uri: &str) -> Option<FullTrack> {
+        let song = self.song.as_ref().filter(|song| song.uri == uri && !self.announced)?.clone();
+        self.announced = true;
+        Some(song)
     }
 
     pub fn stopped(&mut self) {
@@ -340,5 +383,31 @@ mod tests {
         watch.song_changed(song("a", 12_000));
         let (wait, _) = watch.playing("a", 0).unwrap();
         assert_eq!(wait, Duration::from_secs(11));
+    }
+
+    #[test]
+    fn a_song_is_scrobbled_halfway_or_after_four_minutes_once() {
+        assert_eq!(scrobbles_at_ms(30_000), None);
+        assert_eq!(scrobbles_at_ms(200_000), Some(100_000));
+        assert_eq!(scrobbles_at_ms(600_000), Some(240_000));
+
+        let mut watch = Watch::default();
+        watch.song_changed(song("a", 200_000));
+        let _ = watch.playing("a", 40_000);
+        let generation = watch.generation();
+        assert_eq!(watch.scrobble_wait("a", 40_000), Some(Duration::from_secs(60)));
+        assert!(watch.announce("a").is_some());
+        assert!(watch.announce("a").is_none());
+        assert!(watch.scrobbles(generation).is_some());
+        assert!(watch.scrobbles(generation).is_none());
+        assert_eq!(watch.scrobble_wait("a", 150_000), None);
+
+        // A pause cancels it, and playing on waits only for what's left.
+        watch.song_changed(song("b", 200_000));
+        let (_, generation) = watch.playing("b", 0).unwrap();
+        watch.stopped();
+        assert!(watch.scrobbles(generation).is_none());
+        let _ = watch.playing("b", 90_000);
+        assert_eq!(watch.scrobble_wait("b", 90_000), Some(Duration::from_secs(10)));
     }
 }

@@ -58,6 +58,7 @@ impl PlaybackEngine {
         normalize_volume: bool,
         initial_volume_percent: u16,
         volume_from: &str,
+        song_cache: Option<(std::path::PathBuf, u64)>,
     ) -> Result<Self> {
         let credentials = Credentials::with_access_token(access_token);
         let mut session_config = SessionConfig::default();
@@ -69,7 +70,18 @@ impl PlaybackEngine {
         .name(device_name.clone())
         .device_type(DeviceType::Computer)
         .launch()?;
-        let session = Session::new(session_config, None);
+        // Songs played before are kept on disk, still as Spotify's encrypted files, so a replay
+        // starts at once and uses no data. Past the limit, the ones played longest ago go.
+        let cache = song_cache.and_then(|(folder, limit_bytes)| {
+            match librespot_core::cache::Cache::new(None, None, Some(folder.as_path()), Some(limit_bytes)) {
+                Ok(cache) => Some(cache),
+                Err(error) => {
+                    log::warn!("Couldn't use the saved songs folder {folder:?}, so songs aren't kept this time: {error}");
+                    None
+                }
+            }
+        });
+        let session = Session::new(session_config, cache);
 
         let mixer = OutputMixer::open(MixerConfig::default())?;
         mixer.set_volume(percent_to_spotify_volume(initial_volume_percent));

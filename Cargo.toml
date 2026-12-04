@@ -30,6 +30,8 @@ rubato = "0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Last.fm signs its calls with MD5. The same family as sha2.
+md5 = { package = "md-5", version = "0.10" }
 single-instance = "0.3"
 slint = { version = "1.7", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg"] }
 # Slint's own window backend, patched below, for opening in the tray with the window kept hidden.
