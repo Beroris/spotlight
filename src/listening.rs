@@ -377,6 +377,14 @@ fn hub_copy(account: &str) -> Result<PathBuf> {
     Ok(beside(&path(Some(account))?, ".hub"))
 }
 
+/// Whether a hub device's plays are all this computer's own: its log under the name it had
+/// before the hub was connected again, which gives it a new one. Shown as a device of its
+/// own, this computer would be counted twice.
+fn is_an_old_copy_of(theirs: &[(i64, u32)], here: &[(i64, u32)]) -> bool {
+    let here: std::collections::HashSet<&(i64, u32)> = here.iter().collect();
+    !theirs.is_empty() && theirs.iter().all(|play| here.contains(play))
+}
+
 /// Everything `account` played here, and on its other devices if a hub joins them.
 /// `own_device` is what the hub knows this computer by: its plays there are replaced by the
 /// ones here, which are newer.
@@ -388,11 +396,13 @@ pub fn load(account: Option<&str>, own_device: Option<&str>) -> Log {
     let mut log = path(account).map(|path| read(&path)).unwrap_or_default();
     let everywhere = account.and_then(|account| hub_copy(account).ok()).and_then(|path| fs::read(path).ok()).and_then(|bytes| unpack(&bytes));
     if let Some(mut everywhere) = everywhere {
+        let here: Vec<(i64, u32)> = log.plays.iter().map(|play| (play.0, play.2)).collect();
         let mut devices: Vec<DevicePlays> = std::mem::take(&mut everywhere.devices)
             .into_iter()
             .filter(|device| !device.name.is_empty() && Some(device.name.as_str()) != own_device)
+            .filter(|device| !is_an_old_copy_of(&device.plays, &here))
             .collect();
-        devices.push(DevicePlays { name: String::new(), plays: log.plays.iter().map(|play| (play.0, play.2)).collect() });
+        devices.push(DevicePlays { name: String::new(), plays: here });
         log.take_in(everywhere);
         log.devices = devices;
     }
@@ -507,6 +517,16 @@ mod tests {
         here.take_in(unpack(&packed).unwrap());
         assert_eq!(here, before);
         assert!(unpack(b"not a log").is_none());
+    }
+
+    #[test]
+    fn this_computers_log_under_an_old_name_isnt_another_device() {
+        let here = [(10, 30), (50, 200), (300, 45)];
+        assert!(is_an_old_copy_of(&[(10, 30), (50, 200)], &here), "from before more was played");
+        assert!(is_an_old_copy_of(&here, &here));
+        assert!(!is_an_old_copy_of(&[(10, 30), (60, 200)], &here), "a play that isn't from here");
+        assert!(!is_an_old_copy_of(&[(10, 31)], &here), "heard for longer there");
+        assert!(!is_an_old_copy_of(&[], &here), "nothing to tell by");
     }
 
     #[test]
