@@ -27,6 +27,7 @@ mod playback;
 mod scrobble;
 mod spotify;
 mod startup_entry;
+mod state_lock;
 mod taskbar;
 mod tray;
 mod updates;
@@ -40,6 +41,7 @@ use anyhow::{anyhow, Context, Result};
 use media_keys::{MediaCommand, MediaKeyGuard};
 use models::{AppConfig, CachedLikedSong, CachedPlaylist, FullTrack, LIKED_SONGS_PLAYLIST_URI, Modes, PlaybackState, QueueResponse, TokenStore};
 use rand::Rng;
+use state_lock::StateMutex;
 use single_instance::SingleInstance;
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::{runtime::Runtime, sync::mpsc};
@@ -541,7 +543,7 @@ fn main() -> Result<()> {
             stamp: 0,
         })
     };
-    let state = Arc::new(Mutex::new(AppState {
+    let state = Arc::new(StateMutex::new(AppState {
         token: config.token.clone(),
         local_playback_token: config.local_playback_token.clone(),
         config,
@@ -1337,7 +1339,7 @@ fn retry_chrome_install(ui_weak: slint::Weak<AppWindow>, attempts_left: u32, the
 
 fn bind_debounced_slider_callbacks(
     ui: &AppWindow,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     volume_tx: mpsc::UnboundedSender<i32>,
     seek_tx: mpsc::UnboundedSender<i32>,
 ) {
@@ -1472,7 +1474,7 @@ fn rgb(red: u8, green: u8, blue: u8) -> Color {
 fn bind_callbacks(
     ui: &AppWindow,
     runtime: Arc<Runtime>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     media_tx: mpsc::UnboundedSender<MediaCommand>,
     hotkeys_guard: Arc<Mutex<Option<MediaKeyGuard>>>,
@@ -3433,7 +3435,7 @@ fn home_card_source(guard: &AppState, card: &home::HomeCard) -> Option<mix::MixS
 }
 
 /// Notes the list music is starting from, for a mix started while it plays.
-fn note_playing_source(state: &Arc<Mutex<AppState>>, source: Option<mix::MixSource>) {
+fn note_playing_source(state: &Arc<StateMutex<AppState>>, source: Option<mix::MixSource>) {
     state.lock().unwrap().playing_source = source.filter(|source| !source.songs.is_empty());
 }
 
@@ -3455,7 +3457,7 @@ fn library_key(guard: &AppState, index: i32) -> Option<String> {
 }
 
 /// Shows the lists in the mix under Next up, and whether the page open is one of them.
-fn show_mix(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn show_mix(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let (titles, page_mixable, page_in_mix, library_page_in_mix) = {
         let guard = state.lock().unwrap();
         let titles: Vec<SharedString> = if mixing(&guard) { guard.mix.iter().map(|source| source.title.as_str().into()).collect() } else { Vec::new() };
@@ -3474,7 +3476,7 @@ fn show_mix(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 }
 
 /// Puts `source` into the mix, or takes it out, and plays the mix as it now is.
-fn toggle_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, source: mix::MixSource) {
+fn toggle_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi, source: mix::MixSource) {
     if source.songs.is_empty() {
         show_toast(ui, "That has no songs to mix", true);
         return;
@@ -3516,7 +3518,7 @@ fn toggle_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<A
 /// Moves a list up or down the mix, which changes how much of it each list gets, and deals
 /// the songs anew to match. The song playing carries on from where it is. How much each
 /// place gets (`mix::share`) is never shown: the order is all there is to see.
-fn move_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, from: usize, to: usize) {
+fn move_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi, from: usize, to: usize) {
     let song_playing = ui.get_current_track_uri().to_string();
     let (title, keep) = {
         let mut guard = state.lock().unwrap();
@@ -3533,7 +3535,7 @@ fn move_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<App
 }
 
 /// Deals the mix's songs anew and plays them, carrying on from `keep` if given.
-fn play_mix(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, keep: Option<FullTrack>) {
+fn play_mix(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi, keep: Option<FullTrack>) {
     let position_ms = if keep.is_some() { ui.get_progress_ms().max(0) } else { 0 };
     let songs = {
         let mut guard = state.lock().unwrap();
@@ -3577,7 +3579,7 @@ fn play_mix(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>
     spawn_start_command(ui.as_weak(), Arc::clone(runtime), Arc::clone(state), spotify_api.clone(), Some(modes), Start::Songs { uris, position_ms });
 }
 
-fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<Mutex<AppState>>, spotify_api: spotify::SpotifyApi) {
+fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMutex<AppState>>, spotify_api: spotify::SpotifyApi) {
     // Asked only as a menu opens, never while the window draws.
     ui.on_playlist_in_mix({
         let state = Arc::clone(&state);
@@ -3730,7 +3732,7 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<Mutex<Ap
 fn bind_playback_callbacks(
     ui: &AppWindow,
     runtime: Arc<Runtime>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) {
     let ui_weak = ui.as_weak();
@@ -4076,7 +4078,10 @@ fn bind_playback_callbacks(
                 state.lock().unwrap().playlist_uris.get(index as usize - 1).cloned()
             };
               if let Some(context_uri) = uri {
-                  note_playing_source(&state, library_source(&state.lock().unwrap(), &context_uri));
+                  // The source is worked out in its own statement, so the lock is let go
+                  // before `note_playing_source` takes it.
+                  let source = library_source(&state.lock().unwrap(), &context_uri);
+                  note_playing_source(&state, source);
                   if context_uri == LIKED_SONGS_PLAYLIST_URI {
                       {
                           let liked_tracks = state
@@ -4306,7 +4311,7 @@ fn forget_liked_songs_list(guard: &mut AppState) {
 }
 
 /// A playlist just made, at the top of the library.
-fn add_new_playlist_to_library(ui: &AppWindow, state: &Mutex<AppState>, playlist: models::PlaylistItem, has_song: bool) {
+fn add_new_playlist_to_library(ui: &AppWindow, state: &StateMutex<AppState>, playlist: models::PlaylistItem, has_song: bool) {
     let (playlists, liked_count, artwork_enabled, selected_uri) = {
         let mut guard = state.lock().unwrap();
         let count = Some(u32::from(has_song));
@@ -4353,7 +4358,7 @@ fn picker_matches<'a>(titles: impl Iterator<Item = &'a str>, query: &str) -> Vec
         .collect()
 }
 
-fn apply_cached_library_to_ui(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn apply_cached_library_to_ui(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let guard = state.lock().unwrap();
     apply_playlist_rows(
         ui,
@@ -4514,7 +4519,7 @@ type DetailPage = (String, &'static str, Vec<FullTrack>, Option<PathBuf>);
 
 /// The connection Home reads through. It comes up with the player, a moment after launch.
 /// Recently played songs, read with a token from the player's own login.
-async fn recently_played_through_player(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Result<Vec<(i64, FullTrack)>> {
+async fn recently_played_through_player(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Result<Vec<(i64, FullTrack)>> {
     let session = spotify_session(state).await?;
     let token = session
         .token_provider()
@@ -4525,7 +4530,7 @@ async fn recently_played_through_player(state: &Arc<Mutex<AppState>>, spotify_ap
     spotify_api.recently_played(&token).await
 }
 
-async fn spotify_session(state: &Arc<Mutex<AppState>>) -> Result<librespot_core::Session> {
+async fn spotify_session(state: &Arc<StateMutex<AppState>>) -> Result<librespot_core::Session> {
     for attempt in 0..40 {
         let session = state.lock().unwrap().playback_engine.as_ref().map(|engine| engine.session());
         if let Some(session) = session.filter(|session| !session.is_invalid()) {
@@ -4540,7 +4545,7 @@ async fn spotify_session(state: &Arc<Mutex<AppState>>) -> Result<librespot_core:
 
 /// An artist's most played songs, then more from search.
 async fn artist_page(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     token: &TokenStore,
     artist: models::Artist,
@@ -4584,7 +4589,7 @@ async fn artist_page(
 }
 
 /// Recently played: Spotify's list and this PC's own, newest first.
-async fn recently_played_songs(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Result<Vec<FullTrack>> {
+async fn recently_played_songs(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Result<Vec<FullTrack>> {
     let from_spotify = match current_token(state).await {
         Ok(token) => match spotify_api.recently_played(&token).await {
             Ok(songs) => Ok(songs),
@@ -4755,7 +4760,7 @@ fn paint_year(ui: &AppWindow) {
     });
 }
 
-fn paint_recent_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn paint_recent_rows(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let limit = usize::try_from(ui.get_recent_limit()).unwrap_or(0);
     let songs = {
         let mut guard = state.lock().unwrap();
@@ -4816,7 +4821,7 @@ fn paint_recent_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 async fn load_detail_page(
     source: DetailSource,
     playing_uri: &str,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
 ) -> Result<DetailPage> {
     let token = current_token(state).await?;
@@ -4873,7 +4878,7 @@ async fn load_detail_page(
 /// is where playing them looks.
 async fn home_card_songs(
     card: &home::HomeCard,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
 ) -> Result<Vec<FullTrack>> {
     let (known, session) = {
@@ -4979,7 +4984,7 @@ fn home_card_at(section: i32, card: i32) -> Option<(home::HomeCard, Option<slint
 
 /// Where a Home card is in the library list, when it's Liked Songs (0) or one of the owner's
 /// playlists, which have their own pages.
-fn library_index_of(card: &home::HomeCard, state: &Mutex<AppState>) -> Option<i32> {
+fn library_index_of(card: &home::HomeCard, state: &StateMutex<AppState>) -> Option<i32> {
     match card.kind {
         home::CardKind::LikedSongs => Some(0),
         home::CardKind::Playlist => state.lock().unwrap().playlist_uris.iter().position(|uri| *uri == card.uri).map(|index| index as i32 + 1),
@@ -5069,7 +5074,7 @@ fn forget_home(ui: &AppWindow) {
     ui.set_home_sections(ModelRc::default());
 }
 
-fn refresh_home(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex<AppState>>, spotify_api: spotify::SpotifyApi) {
+fn refresh_home(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>, spotify_api: spotify::SpotifyApi) {
     let (already, account) = HOME_VIEW.with(|view| {
         let mut view = view.borrow_mut();
         (std::mem::replace(&mut view.loading, true), view.account)
@@ -5329,7 +5334,7 @@ fn show_track_meta(ui: &AppWindow) {
 }
 
 /// Offers the rest of the library list shown, if only part of it is loaded.
-fn show_more_to_load(ui: &AppWindow, state: &Mutex<AppState>) {
+fn show_more_to_load(ui: &AppWindow, state: &StateMutex<AppState>) {
     let in_spotify = {
         let guard = state.lock().unwrap();
         guard
@@ -5351,7 +5356,7 @@ fn more_playlists(snapshot: &models::LibrarySnapshot) -> bool {
 /// A library list's songs from the start, as far as was asked for, fetched and kept with how
 /// much more there is. Liked Songs too.
 async fn fetch_list_songs(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     token: &TokenStore,
     session: u64,
@@ -5368,7 +5373,7 @@ async fn fetch_list_songs(
 
 /// About `count` of a library list's songs from `from` on.
 async fn fetch_songs(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     token: &TokenStore,
     list_uri: &str,
@@ -5398,7 +5403,7 @@ async fn fetch_songs(
 /// The next part of a long list, added to what's kept of it. Gives the whole list as it now
 /// stands, or `None` if the list changed meanwhile, as a library refresh can.
 async fn load_more_songs(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     session: u64,
     list_uri: &str,
@@ -5906,7 +5911,7 @@ fn liked_tracks_from_snapshot(config: &AppConfig) -> Vec<FullTrack> {
         .collect()
 }
 
-fn build_queue_items(state: &Arc<Mutex<AppState>>) -> Vec<String> {
+fn build_queue_items(state: &Arc<StateMutex<AppState>>) -> Vec<String> {
     current_queue_tracks(state)
         .iter()
         .map(|track| {
@@ -5984,7 +5989,7 @@ thread_local! {
 
 fn apply_queue_rows(
     ui: &AppWindow,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     reorder_enabled: bool,
 ) {
     paint_queue_rows(ui, state, reorder_enabled, true);
@@ -5994,7 +5999,7 @@ fn apply_queue_rows(
 /// was taken out of it by hand.
 fn paint_queue_rows(
     ui: &AppWindow,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     reorder_enabled: bool,
     may_slide: bool,
 ) {
@@ -6073,7 +6078,7 @@ fn queue_slide_shows(ui: &AppWindow) -> bool {
 
 /// From here until `end_queue_slide`, `queue_sliding` is set: the rows on screen are a
 /// song behind the queue, so they aren't replaced and the list takes no clicks.
-fn start_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn start_queue_slide(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let turn = QUEUE_SLIDES.get().wrapping_add(1);
     QUEUE_SLIDES.set(turn);
     ui.set_queue_sliding(true);
@@ -6094,7 +6099,7 @@ fn start_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 }
 
 /// The rows have slid up, or nothing will slide them, so the new ones can take their places.
-fn end_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn end_queue_slide(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     ui.set_queue_sliding(false);
     // If the music has gone meanwhile, the rows went with it and stay gone.
     if ui.get_has_track() {
@@ -6104,7 +6109,7 @@ fn end_queue_slide(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 
 /// However the queue changed, any thumbnail it lacks gets fetched, then the
 /// queue repaints. Each URL is tried once so a failed download can't loop.
-fn fetch_missing_queue_art(ui: &AppWindow, state: &Arc<Mutex<AppState>>, missing: Vec<String>) {
+fn fetch_missing_queue_art(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, missing: Vec<String>) {
     thread_local! {
         static ATTEMPTED: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
     }
@@ -6132,7 +6137,7 @@ fn fetch_missing_queue_art(ui: &AppWindow, state: &Arc<Mutex<AppState>>, missing
     });
 }
 
-fn optimistic_advance_queue(ui: &AppWindow, state: &Arc<Mutex<AppState>>) -> bool {
+fn optimistic_advance_queue(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> bool {
     let shuffled = ui.get_shuffle_enabled();
     let next_track = {
         let mut guard = state.lock().unwrap();
@@ -6184,7 +6189,7 @@ fn optimistic_advance_queue(ui: &AppWindow, state: &Arc<Mutex<AppState>>) -> boo
     true
 }
 
-fn optimistic_previous(ui: &AppWindow, state: &Arc<Mutex<AppState>>) -> bool {
+fn optimistic_previous(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> bool {
     let previous_track = {
         let mut guard = state.lock().unwrap();
         if guard.playback_clock.displayed_progress_ms() > 3_000 {
@@ -6259,7 +6264,7 @@ fn show_sync_trouble(ui_weak: &slint::Weak<AppWindow>, shown: &mut &'static str,
     });
 }
 
-fn begin_fast_playback_refresh(state: &Arc<Mutex<AppState>>, duration: Duration) {
+fn begin_fast_playback_refresh(state: &Arc<StateMutex<AppState>>, duration: Duration) {
     let mut guard = state.lock().unwrap();
     guard.fast_playback_refresh_until = Some(Instant::now() + duration);
 }
@@ -6277,7 +6282,7 @@ fn pending_track_blocks_observation(
 /// While this PC is playing, librespot knows what is really coming out of the
 /// speakers. Spotify's Web API can lag behind or keep reporting an old session,
 /// so it never overrides the local player's track.
-fn local_player_disagrees(state: &Arc<Mutex<AppState>>, track_uri: &str) -> bool {
+fn local_player_disagrees(state: &Arc<StateMutex<AppState>>, track_uri: &str) -> bool {
     let guard = state.lock().unwrap();
     local_track_conflict(guard.local_is_active(), guard.latest_local_track_uri.as_deref(), track_uri)
 }
@@ -6286,7 +6291,7 @@ fn local_track_conflict(local_active: bool, local_track: Option<&str>, reported:
     local_active && local_track.is_some_and(|local| local != reported)
 }
 
-fn should_ignore_stale_playback_track(state: &Arc<Mutex<AppState>>, track_uri: &str) -> bool {
+fn should_ignore_stale_playback_track(state: &Arc<StateMutex<AppState>>, track_uri: &str) -> bool {
     if local_player_disagrees(state, track_uri) {
         return true;
     }
@@ -6309,7 +6314,7 @@ fn should_ignore_stale_playback_track(state: &Arc<Mutex<AppState>>, track_uri: &
 
 async fn warm_queue_art_and_repaint(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) {
     let enriched_any = enrich_visible_queue_metadata(
@@ -6329,7 +6334,7 @@ async fn warm_queue_art_and_repaint(
     repaint_queue_on_event_loop(ui_weak, state);
 }
 
-fn repaint_queue_on_event_loop(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex<AppState>>) {
+fn repaint_queue_on_event_loop(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
             let reorder_enabled = {
@@ -6343,7 +6348,7 @@ fn repaint_queue_on_event_loop(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex
 
 async fn warm_playlist_art_and_repaint(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
 ) {
     let image_urls = {
         let guard = state.lock().unwrap();
@@ -6401,7 +6406,7 @@ async fn warm_playlist_art_and_repaint(
 }
 
 async fn backfill_missing_playlist_image_urls(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     token: &TokenStore,
     limit: usize,
@@ -6450,7 +6455,7 @@ async fn backfill_missing_playlist_image_urls(
 }
 
 async fn enrich_visible_queue_metadata(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     limit: usize,
 ) -> bool {
@@ -6499,7 +6504,7 @@ fn update_track_metadata_in_state(guard: &mut AppState, enriched: FullTrack) {
     }
 }
 
-async fn warm_queue_album_art_cache(state: Arc<Mutex<AppState>>, limit: usize) -> bool {
+async fn warm_queue_album_art_cache(state: Arc<StateMutex<AppState>>, limit: usize) -> bool {
     let image_urls = {
         current_queue_tracks(&state)
             .into_iter()
@@ -6533,7 +6538,7 @@ fn clear_queue_rows(ui: &AppWindow) {
 
 fn set_now_playing_from_track(
     ui: &AppWindow,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     track: &FullTrack,
     update: NowPlayingUpdate,
 ) {
@@ -6601,7 +6606,7 @@ fn set_now_playing_from_track(
     );
 }
 
-fn reset_album_art_to_logo(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn reset_album_art_to_logo(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     {
         let mut guard = state.lock().unwrap();
         guard.current_album_art_url = None;
@@ -6613,7 +6618,7 @@ fn reset_album_art_to_logo(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 }
 
 fn build_track_queue_from_playlist(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     playlist_uri: &str,
     start_index: usize,
 ) -> Vec<String> {
@@ -6631,7 +6636,7 @@ fn build_track_queue_from_playlist(
 }
 
 async fn build_startup_queue_from_playlist(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     token: &TokenStore,
     playlist_uri: &str,
@@ -6675,7 +6680,7 @@ async fn build_startup_queue_from_playlist(
     Some(queue)
 }
 
-fn current_queue_tracks(state: &Arc<Mutex<AppState>>) -> Vec<FullTrack> {
+fn current_queue_tracks(state: &Arc<StateMutex<AppState>>) -> Vec<FullTrack> {
     let guard = state.lock().unwrap();
     if guard.queue_override_active {
         return guard.queue_override_tracks.clone();
@@ -6719,7 +6724,7 @@ fn queue_tail_start<'a>(mut queue: impl Iterator<Item = &'a str>, current: &str)
     queue.position(|uri| uri == current).map(|at| at + 1)
 }
 
-fn reserve_spotify_queue_refresh(state: &Arc<Mutex<AppState>>) -> bool {
+fn reserve_spotify_queue_refresh(state: &Arc<StateMutex<AppState>>) -> bool {
     if spotify::rate_limit_wait().is_some() {
         return false;
     }
@@ -6747,7 +6752,7 @@ fn reserve_spotify_queue_refresh(state: &Arc<Mutex<AppState>>) -> bool {
 }
 
 fn update_spotify_queue(
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     session: u64,
     playback: Option<&PlaybackState>,
     queue: crate::models::QueueResponse,
@@ -6880,7 +6885,7 @@ impl QueueEdit {
 /// player, whose list changes without the song being touched.
 fn edit_queue(
     ui: &AppWindow,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     edit: impl FnOnce(&mut Vec<FullTrack>, &[String]),
 ) {
     let shown = current_queue_tracks(state);
@@ -6919,11 +6924,11 @@ fn track_uris(tracks: &[FullTrack]) -> Vec<String> {
     tracks.iter().map(|track| track.uri.clone()).collect()
 }
 
-fn repaint_queue(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn repaint_queue(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     repaint_queue_rows(ui, state, true);
 }
 
-fn repaint_queue_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>, may_slide: bool) {
+fn repaint_queue_rows(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, may_slide: bool) {
     ui.set_queue_summary(queue_summary_text(current_queue_tracks(state).len()).into());
     let editable = {
         let guard = state.lock().unwrap();
@@ -6966,7 +6971,7 @@ fn spotify_playlist_id_from_uri(uri: &str) -> Option<String> {
         .map(|id| id.to_string())
 }
 
-fn should_refresh_library_at_startup(state: &Arc<Mutex<AppState>>) -> bool {
+fn should_refresh_library_at_startup(state: &Arc<StateMutex<AppState>>) -> bool {
     let guard = state.lock().unwrap();
     let snapshot = &guard.config.library_snapshot;
     let now = config::now_epoch();
@@ -6988,11 +6993,11 @@ fn should_refresh_library_at_startup(state: &Arc<Mutex<AppState>>) -> bool {
 }
 
 /// The session now, for work done straight away rather than after a wait.
-fn current_session(state: &Mutex<AppState>) -> u64 {
+fn current_session(state: &StateMutex<AppState>) -> u64 {
     state.lock().unwrap().session
 }
 
-fn remember_last_track_uri(state: &Arc<Mutex<AppState>>, session: u64, track_uri: &str) {
+fn remember_last_track_uri(state: &Arc<StateMutex<AppState>>, session: u64, track_uri: &str) {
     let mut guard = state.lock().unwrap();
     if ensure_same_session(&guard, session).is_err() {
         return;
@@ -7011,7 +7016,7 @@ fn remember_last_track_uri(state: &Arc<Mutex<AppState>>, session: u64, track_uri
 fn play_search_result_next(
     ui: &AppWindow,
     runtime: &Arc<Runtime>,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     index: usize,
 ) -> bool {
@@ -7023,7 +7028,7 @@ fn play_search_result_next(
 fn play_song_next(
     ui: &AppWindow,
     runtime: &Arc<Runtime>,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     track: FullTrack,
 ) -> bool {
@@ -7105,7 +7110,7 @@ fn play_song_next(
 fn skip_here(
     ui_weak: &slint::Weak<AppWindow>,
     runtime: &Arc<Runtime>,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     action: LocalPlayerAction,
 ) {
@@ -7137,7 +7142,7 @@ fn skip_here(
 fn play_from_list(
     ui_weak: &slint::Weak<AppWindow>,
     runtime: &Arc<Runtime>,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
     list_uri: String,
     index: usize,
@@ -7304,7 +7309,7 @@ fn set_crossfade(seconds: u32) {
     librespot_playback::player::set_crossfade(Duration::from_secs(seconds.min(MAX_CROSSFADE_SECONDS).into()));
 }
 
-fn remember_last_playlist_uri(state: &Arc<Mutex<AppState>>, session: u64, playlist_uri: &str) {
+fn remember_last_playlist_uri(state: &Arc<StateMutex<AppState>>, session: u64, playlist_uri: &str) {
     let mut guard = state.lock().unwrap();
     if ensure_same_session(&guard, session).is_err() {
         return;
@@ -7321,7 +7326,7 @@ fn remember_last_playlist_uri(state: &Arc<Mutex<AppState>>, session: u64, playli
 /// kept there. Index 0 is Liked Songs. Returns the playlist's link with them.
 async fn library_playlist_songs(
     playlist_index: usize,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
 ) -> Result<(String, Vec<FullTrack>)> {
     let session = state.lock().unwrap().session;
@@ -7379,7 +7384,7 @@ async fn populate_tracks_for_playlist(
     playlist_index: usize,
     generation: u64,
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) -> Result<()> {
     let (playlist_uri, tracks) = library_playlist_songs(playlist_index, &state, &spotify_api).await?;
@@ -7426,7 +7431,7 @@ async fn populate_tracks_for_playlist(
 fn spawn_device_command<F, Fut>(
     ui_weak: slint::Weak<AppWindow>,
     runtime: Arc<Runtime>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     f: F,
 )
@@ -7466,7 +7471,7 @@ where
 fn spawn_track_start_command(
     ui_weak: slint::Weak<AppWindow>,
     runtime: Arc<Runtime>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     expected_track_uri: String,
     track_uris: Vec<String>,
@@ -7606,7 +7611,7 @@ fn note_local_start_played() {
 /// player takes it directly. It used to go to Spotify and come back, which took a request
 /// there and back before the song began to load, and couldn't be done at all until Spotify
 /// listed this PC as a device, some seconds after Spotlight opens.
-async fn start_here(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex<AppState>>, start: &Start) -> Result<()> {
+async fn start_here(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>, start: &Start) -> Result<()> {
     /// Long enough for a song to load on a slow connection.
     const SHOULD_PLAY_WITHIN: Duration = Duration::from_secs(10);
     let mut retried = false;
@@ -7651,7 +7656,7 @@ async fn start_here(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex<AppState>>
 }
 
 /// Notes the player bar's shuffle and repeat as the last used, and as the playing list's.
-fn remember_play_modes(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn remember_play_modes(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let modes = Modes { shuffle: ui.get_shuffle_enabled(), repeat: ui.get_repeat_mode().to_string() };
     let mut guard = state.lock().unwrap();
     let list = guard.active_queue_playlist_uri.clone();
@@ -7664,7 +7669,7 @@ fn remember_play_modes(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 
 /// The shuffle and repeat `list_uri` starts with: as it was last left, or as the last list
 /// was. The player bar shows them at once, while the music starts.
-fn start_play_modes(ui_weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<AppState>>, list_uri: &str) -> Option<Modes> {
+fn start_play_modes(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>, list_uri: &str) -> Option<Modes> {
     if list_uri.is_empty() || plays_alone(list_uri) {
         return None;
     }
@@ -7684,7 +7689,7 @@ fn start_play_modes(ui_weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<AppState
 
 /// Sets shuffle and repeat as `modes` has them, once a list has started. Only what differs is
 /// sent: turning shuffle on again would shuffle the order anew.
-async fn apply_play_modes(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, modes: &Modes) {
+async fn apply_play_modes(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi, modes: &Modes) {
     let Ok(token) = current_token(state).await else { return };
     // Music started on this PC in its first seconds as a device plays before Spotify can say
     // so. Giving up at the first empty answer left the list without its shuffle and repeat.
@@ -7716,7 +7721,7 @@ async fn apply_play_modes(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::S
 /// starts here instead, rather than not at all.
 async fn start_on_best_device(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     start: &Start,
 ) -> Result<()> {
@@ -7814,7 +7819,7 @@ fn remote_start_shows(before: Option<&PlaybackState>, now: &PlaybackState, devic
 }
 
 /// Leaves `device_id` out of new music for a while, and gives its name.
-fn forget_unanswered_device(state: &Arc<Mutex<AppState>>, device_id: &str, had_on: Option<Option<String>>) -> String {
+fn forget_unanswered_device(state: &Arc<StateMutex<AppState>>, device_id: &str, had_on: Option<Option<String>>) -> String {
     let mut guard = state.lock().unwrap();
     let name = guard
         .available_device_ids
@@ -7850,7 +7855,7 @@ fn tell_playing_here(ui_weak: slint::Weak<AppWindow>, name: String, error: Strin
 /// carries on here from where it was, with Next up after it.
 async fn play_current_here(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     tried: Option<String>,
     // Where Spotify has the song, when it was just asked. The player bar's own clock has been
@@ -7930,7 +7935,7 @@ const PLAYBACK_REPORT_FRESH: Duration = Duration::from_secs(5);
 
 /// The other device new music goes to, or `None` when it plays on this PC. Only clicking a
 /// device changes where music plays: every way of starting a song goes to the current device.
-async fn other_device_to_start_on(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Option<String> {
+async fn other_device_to_start_on(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Option<String> {
     let (mut target, local, own, just_asked) = {
         let guard = state.lock().unwrap();
         // This PC's own player has the music, by its own word, which is newer than anything
@@ -7963,7 +7968,7 @@ async fn other_device_to_start_on(state: &Arc<Mutex<AppState>>, spotify_api: &sp
 fn spawn_start_command(
     ui_weak: slint::Weak<AppWindow>,
     runtime: Arc<Runtime>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     modes: Option<Modes>,
     start: Start,
@@ -7990,7 +7995,7 @@ fn spawn_start_command(
 
 async fn refresh_until_local_device_ready(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     resume_on_local_device: bool,
 ) -> Result<()> {
@@ -8021,7 +8026,7 @@ async fn refresh_until_local_device_ready(
     Ok(())
 }
 
-async fn current_token(state: &Arc<Mutex<AppState>>) -> Result<TokenStore> {
+async fn current_token(state: &Arc<StateMutex<AppState>>) -> Result<TokenStore> {
     let read_token = || {
         let guard = state.lock().unwrap();
         guard
@@ -8058,7 +8063,7 @@ async fn current_token(state: &Arc<Mutex<AppState>>) -> Result<TokenStore> {
     Ok(refreshed)
 }
 
-fn clear_expired_optimistic_state(state: &Arc<Mutex<AppState>>) {
+fn clear_expired_optimistic_state(state: &Arc<StateMutex<AppState>>) {
     let mut guard = state.lock().unwrap();
     if guard
         .optimistic_track_until
@@ -8096,7 +8101,7 @@ fn clear_expired_optimistic_state(state: &Arc<Mutex<AppState>>) {
     }
 }
 
-fn should_preserve_missing_playback(state: &Arc<Mutex<AppState>>) -> bool {
+fn should_preserve_missing_playback(state: &Arc<StateMutex<AppState>>) -> bool {
     let mut guard = state.lock().unwrap();
     if guard
         .optimistic_track_until
@@ -8112,7 +8117,7 @@ fn should_preserve_missing_playback(state: &Arc<Mutex<AppState>>) -> bool {
     missing_since.elapsed() < MISSING_PLAYBACK_GRACE
 }
 
-fn clear_now_playing(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn clear_now_playing(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let had_track = {
         let mut guard = state.lock().unwrap();
         let had_track = guard.current_track_uri.is_some();
@@ -8162,7 +8167,7 @@ fn own_player_is_reported(local_active: bool, own_id: Option<&str>, reported_on:
 
 fn apply_playback_to_ui(
     ui: &AppWindow,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     playback: Option<PlaybackState>,
     album_art: Option<std::path::PathBuf>,
 ) {
@@ -8386,7 +8391,7 @@ fn apply_playback_to_ui(
 
 fn set_album_art_if_changed(
     ui: &AppWindow,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     album_art_path: Option<PathBuf>,
 ) {
     let should_update = {
@@ -8420,7 +8425,7 @@ fn set_album_art_if_changed(
 
 /// Learns which account is signed in, once per sign-in, and gives it the plays recorded here
 /// before it was known. A failed try is retried a minute later.
-async fn learn_account(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::SpotifyApi, token: &TokenStore, session: u64) {
+async fn learn_account(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi, token: &TokenStore, session: u64) {
     {
         let mut guard = state.lock().unwrap();
         if guard.config.account_id.is_some() || guard.account_asked_at.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
@@ -8442,7 +8447,7 @@ async fn learn_account(state: &Arc<Mutex<AppState>>, spotify_api: &spotify::Spot
 
 async fn refresh_playback_only(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) -> Result<()> {
     let refresh_lock = state.lock().unwrap().playback_refresh_lock.clone();
@@ -8681,7 +8686,7 @@ fn without_this_pcs_old_players(mut devices: Vec<models::Device>, local_id: Opti
 
 async fn refresh_everything(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     include_library: bool,
     log_refresh: bool,
@@ -9164,7 +9169,8 @@ async fn refresh_everything(
                     artwork_enabled,
                     Some(selected_playlist_uri.as_str()),
                 );
-                ui.set_more_playlists(more_playlists(&state.lock().unwrap().config.library_snapshot));
+                let more = more_playlists(&state.lock().unwrap().config.library_snapshot);
+                ui.set_more_playlists(more);
             }
             if state.lock().unwrap().selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI && !ui.get_show_home() {
                 if let Some(liked_tracks) = liked_table_columns {
@@ -9666,7 +9672,7 @@ fn embedded_asset_path(name: &str) -> Option<PathBuf> {
 /// a song that had only just started when play was pressed.
 async fn set_playing(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     want_playing: bool,
 ) -> Result<()> {
@@ -9771,7 +9777,7 @@ async fn remote_resumed(spotify_api: &spotify::SpotifyApi, token: &TokenStore, d
 }
 
 /// A device's name for the log, or its id when the list doesn't have it.
-fn device_label(state: &Arc<Mutex<AppState>>, device_id: &str) -> String {
+fn device_label(state: &Arc<StateMutex<AppState>>, device_id: &str) -> String {
     device_label_in(&state.lock().unwrap(), device_id)
 }
 
@@ -9788,7 +9794,7 @@ fn device_label_in(guard: &AppState, device_id: &str) -> String {
 }
 
 async fn start_current_visible_tracks(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) -> Result<()> {
     let (token, device_id, selected_playlist_uri, queue_tracks, first_track) = {
@@ -9832,7 +9838,7 @@ async fn start_current_visible_tracks(
 
 async fn switch_playback_device(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     token: TokenStore,
     mut device_id: String,
@@ -9936,7 +9942,7 @@ struct DeviceMove {
 }
 
 impl DeviceMove {
-    fn starting(state: &Arc<Mutex<AppState>>) -> Self {
+    fn starting(state: &Arc<StateMutex<AppState>>) -> Self {
         let guard = state.lock().unwrap();
         Self {
             switch_generation: guard.device_switch_generation,
@@ -9949,7 +9955,7 @@ impl DeviceMove {
     /// Whether the music is still what this pick moved. Another device picked, other music
     /// started, play or pause pressed or the queue changed by hand since: the music from
     /// before the pick is then no longer the music to put back.
-    fn still_stands(&self, state: &Arc<Mutex<AppState>>) -> bool {
+    fn still_stands(&self, state: &Arc<StateMutex<AppState>>) -> bool {
         let guard = state.lock().unwrap();
         self.nothing_pressed(&guard) && guard.queue_edited_at.is_none_or(|at| at <= self.picked_at)
     }
@@ -9957,12 +9963,12 @@ impl DeviceMove {
     /// Whether the music is still meant to play as it did when the device was picked: no
     /// other device picked, no other music started and none of play, pause, next and
     /// previous pressed since.
-    fn nothing_pressed_since(&self, state: &Arc<Mutex<AppState>>) -> bool {
+    fn nothing_pressed_since(&self, state: &Arc<StateMutex<AppState>>) -> bool {
         self.nothing_pressed(&state.lock().unwrap())
     }
 
     /// Whether the songs coming up were changed by hand since the device was picked.
-    fn queue_changed_since(&self, state: &Arc<Mutex<AppState>>) -> bool {
+    fn queue_changed_since(&self, state: &Arc<StateMutex<AppState>>) -> bool {
         state.lock().unwrap().queue_edited_at.is_some_and(|at| at > self.picked_at)
     }
 
@@ -9990,7 +9996,7 @@ struct MovingList {
 
 /// What `playback` is playing and what follows it. `played_here` is whether this PC's own
 /// player had the music when the device was picked.
-fn moving_list(state: &Arc<Mutex<AppState>>, playback: &PlaybackState, queue: Option<QueueResponse>, played_here: bool) -> Option<MovingList> {
+fn moving_list(state: &Arc<StateMutex<AppState>>, playback: &PlaybackState, queue: Option<QueueResponse>, played_here: bool) -> Option<MovingList> {
     let song = playback.item.as_ref()?.uri.clone();
     let reported = queue
         .filter(|queue| queue.currently_playing.as_ref().is_some_and(|playing| playing.uri == song))
@@ -10156,7 +10162,7 @@ fn list_after_switch(list: &[String], playback: &PlaybackState, queue: &QueueRes
 /// over with only the song playing: an older Spotlight on a phone or Mac does. The song then
 /// starts again there from where it is, with the songs that followed it.
 async fn keep_list_after_switch(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     device_id: String,
     list: MovingList,
@@ -10206,7 +10212,7 @@ async fn keep_list_after_switch(
 /// to another device is a mark and a volume, and two changes mixed together would mark
 /// nothing: the device would keep its volume while this window showed the new one.
 async fn apply_volume_change(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     volume_percent: i32,
 ) -> Result<()> {
@@ -10296,7 +10302,7 @@ fn wait_to_ask_again(since_mark: Duration, told_to_wait_secs: Option<u64>) -> Op
 }
 
 async fn apply_seek_change(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
     position_ms: i32,
 ) -> Result<()> {
@@ -10328,7 +10334,7 @@ async fn apply_seek_change(
     spotify_api.seek(&token, Some(device_id.as_str()), position_ms).await
 }
 
-fn run_local_player_command<F>(state: Arc<Mutex<AppState>>, f: F) -> Result<()>
+fn run_local_player_command<F>(state: Arc<StateMutex<AppState>>, f: F) -> Result<()>
 where
     F: FnOnce(&playback::PlaybackEngine) -> Result<()>,
 {
@@ -10341,7 +10347,7 @@ where
 }
 
 async fn run_local_player_action_with_recovery(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     ui_weak: slint::Weak<AppWindow>,
     spotify_api: spotify::SpotifyApi,
     action: LocalPlayerAction,
@@ -10363,7 +10369,7 @@ async fn run_local_player_action_with_recovery(
     run_local_player_command(state, |engine| action.run(engine))
 }
 
-fn local_player_is_running(state: &Arc<Mutex<AppState>>) -> bool {
+fn local_player_is_running(state: &Arc<StateMutex<AppState>>) -> bool {
     state
         .lock()
         .unwrap()
@@ -10398,7 +10404,7 @@ fn stream_quality_label(available: &[String], audio_quality: &str) -> String {
 /// the same spot and queue.
 async fn restart_local_player(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
 ) -> Result<()> {
     let (was_active, current_track, queue_uris, progress_ms, was_playing) = {
         let queue_uris = current_queue_tracks(&state).into_iter().map(|track| track.uri).collect::<Vec<_>>();
@@ -10426,7 +10432,7 @@ async fn restart_local_player(
     run_local_player_command(state, |engine| engine.start_songs(uris, position_ms, was_playing))
 }
 
-fn clear_local_playback_engine(state: &Arc<Mutex<AppState>>) {
+fn clear_local_playback_engine(state: &Arc<StateMutex<AppState>>) {
     let mut guard = state.lock().unwrap();
     let old_local_device_id = guard.local_device_id.clone();
     if let Some(engine) = guard.playback_engine.as_ref() {
@@ -10457,7 +10463,7 @@ fn is_stale_local_player_error(result: &Result<()>) -> bool {
 
 async fn wait_for_local_device_refresh(
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) {
     tokio::time::sleep(Duration::from_millis(900)).await;
@@ -10473,7 +10479,7 @@ fn ensure_same_session(guard: &AppState, session: u64) -> Result<()> {
 }
 
 /// Keeps the player's sign-in, unless the account signed out while it was being fetched.
-fn keep_local_playback_token(state: &Arc<Mutex<AppState>>, session: u64, token: TokenStore) -> Result<TokenStore> {
+fn keep_local_playback_token(state: &Arc<StateMutex<AppState>>, session: u64, token: TokenStore) -> Result<TokenStore> {
     let mut guard = state.lock().unwrap();
     ensure_same_session(&guard, session)?;
     guard.local_playback_token = Some(token.clone());
@@ -10483,7 +10489,7 @@ fn keep_local_playback_token(state: &Arc<Mutex<AppState>>, session: u64, token: 
 }
 
 async fn ensure_local_playback(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     ui_weak: slint::Weak<AppWindow>,
 ) -> Result<()> {
     start_local_playback(state, ui_weak, true).await
@@ -10495,7 +10501,7 @@ async fn ensure_local_playback(
 /// browser sign-in, which never pops up unasked.
 fn restart_local_player_when_it_stops(
     finished: tokio::sync::oneshot::Receiver<()>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     ui_weak: slint::Weak<AppWindow>,
     engine_generation: u64,
     session: u64,
@@ -10506,7 +10512,7 @@ fn restart_local_player_when_it_stops(
         if state.lock().unwrap().playback_engine_generation != engine_generation {
             return; // Stopped on purpose, by a restart or a sign-out.
         }
-        let still_needed = |state: &Arc<Mutex<AppState>>| {
+        let still_needed = |state: &Arc<StateMutex<AppState>>| {
             let guard = state.lock().unwrap();
             ensure_same_session(&guard, session).is_ok()
                 && !guard.playback_engine.as_ref().is_some_and(|engine| !engine.is_finished())
@@ -10543,7 +10549,7 @@ fn restart_local_player_when_it_stops(
 }
 
 async fn start_local_playback(
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     ui_weak: slint::Weak<AppWindow>,
     allow_browser_sign_in: bool,
 ) -> Result<()> {
@@ -10732,7 +10738,7 @@ fn full_track_from_audio_item(audio_item: &librespot::metadata::audio::AudioItem
 async fn run_local_player_event_loop(
     mut events: librespot_playback::player::PlayerEventChannel,
     ui_weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<AppState>>,
+    state: Arc<StateMutex<AppState>>,
     engine_generation: u64,
 ) {
     use librespot_playback::player::PlayerEvent;
@@ -10904,7 +10910,7 @@ fn volume_to_remember(config: &AppConfig, percent: i32) -> bool {
 
 /// Puts this PC's own volume on the slider while it's the one the slider controls,
 /// unless the user moved the slider a moment ago and the player hasn't caught up.
-fn show_local_volume(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn show_local_volume(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let volume = {
         let guard = state.lock().unwrap();
         let recently_changed = guard.last_volume_change.is_some_and(|at| at.elapsed() < Duration::from_secs(3));
@@ -10935,7 +10941,7 @@ fn show_scrobblers(ui: &AppWindow, config: &AppConfig) {
 
 /// A service turned the sign-in down, as when access was taken back on its website: it's
 /// dropped, and Settings asks for it again.
-fn scrobble_sign_ins_lost(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, lost: &[scrobble::Lost]) {
+fn scrobble_sign_ins_lost(state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, lost: &[scrobble::Lost]) {
     if lost.is_empty() {
         return;
     }
@@ -10996,7 +11002,7 @@ fn show_hub(ui: &AppWindow, config: &AppConfig, state: HubState) {
 }
 
 /// One exchange with the hub: this computer's log goes, everyone's comes back.
-async fn hub_exchange(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, was: HubState) -> HubState {
+async fn hub_exchange(state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, was: HubState) -> HubState {
     let (link, account) = {
         let guard = state.lock().unwrap();
         (guard.config.hub.clone(), guard.config.account_id.clone())
@@ -11038,7 +11044,7 @@ const HUB_ASK_ANYWAY: Duration = Duration::from_secs(60 * 60);
 
 /// Sends the listening log to the hub soon after Spotlight opens, and then whenever it has
 /// changed.
-fn keep_hub_in_step(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+fn keep_hub_in_step(runtime: &tokio::runtime::Runtime, state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
     let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
     runtime.spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -11065,7 +11071,7 @@ fn keep_hub_in_step(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppStat
 }
 
 /// Connecting the hub with the link pasted in, once the hub has answered to it.
-fn connect_hub(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, link: String) {
+fn connect_hub(runtime: &tokio::runtime::Runtime, state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, link: String) {
     if link.trim().is_empty() {
         return;
     }
@@ -11116,7 +11122,7 @@ fn connect_hub(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, 
 }
 
 /// Sends the plays that waited, as when the last ones went while offline.
-fn send_waiting_scrobbles(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+fn send_waiting_scrobbles(runtime: &tokio::runtime::Runtime, state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
     let accounts = scrobble_accounts(&state.lock().unwrap().config);
     if !accounts.any() {
         return;
@@ -11130,7 +11136,7 @@ fn send_waiting_scrobbles(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<A
 
 /// Connecting Last.fm: approved in the browser, which Spotlight then waits for. Pressed again
 /// while it waits, it stops waiting.
-fn connect_lastfm(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+fn connect_lastfm(runtime: &tokio::runtime::Runtime, state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
     static ATTEMPT: AtomicU64 = AtomicU64::new(0);
     let attempt = ATTEMPT.fetch_add(1, Ordering::SeqCst) + 1;
     let Some(ui) = ui_weak.upgrade() else { return };
@@ -11191,14 +11197,14 @@ fn connect_lastfm(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>
     });
 }
 
-async fn send_waiting_scrobbles_now(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+async fn send_waiting_scrobbles_now(state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
     let accounts = scrobble_accounts(&state.lock().unwrap().config);
     let sent = scrobble::send(&accounts, None).await;
     scrobble_sign_ins_lost(state, ui_weak, &sent.lost);
 }
 
 /// Connecting ListenBrainz with the user token pasted in, checked with ListenBrainz first.
-fn connect_listenbrainz(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, token: String) {
+fn connect_listenbrainz(runtime: &tokio::runtime::Runtime, state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, token: String) {
     let token = token.trim().to_string();
     if token.is_empty() {
         return;
@@ -11230,7 +11236,7 @@ fn connect_listenbrainz(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<App
     });
 }
 
-fn disconnect_scrobbler(state: &Arc<Mutex<AppState>>, ui: &AppWindow, service: scrobble::Lost) {
+fn disconnect_scrobbler(state: &Arc<StateMutex<AppState>>, ui: &AppWindow, service: scrobble::Lost) {
     let config = {
         let mut guard = state.lock().unwrap();
         match service {
@@ -11248,7 +11254,7 @@ fn disconnect_scrobbler(state: &Arc<Mutex<AppState>>, ui: &AppWindow, service: s
 /// Spotify doesn't count what librespot plays, so Spotlight keeps that list itself.
 /// Last.fm and ListenBrainz hear of it too: as it starts, and again once it has played half
 /// way, or four minutes.
-fn watch_play(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, track_uri: &str, position_ms: u32) {
+fn watch_play(state: &Arc<StateMutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, track_uri: &str, position_ms: u32) {
     let (counting, scrobbling, announcing, accounts) = {
         let mut guard = state.lock().unwrap();
         let counting = guard.play_watch.playing(track_uri, position_ms);
@@ -11338,7 +11344,7 @@ fn note_audio_dropouts(ui_weak: &slint::Weak<AppWindow>) {
 
 fn apply_local_player_position_event(
     ui_weak: &slint::Weak<AppWindow>,
-    state: &Arc<Mutex<AppState>>,
+    state: &Arc<StateMutex<AppState>>,
     track_uri: String,
     position_ms: i32,
     // `None` leaves playing or paused as it was.
@@ -11401,7 +11407,7 @@ thread_local! {
 
 /// Tells Windows' media controls and the taskbar's buttons about the song. Changes come in
 /// bursts, such as the title, the artists and the cover, so this waits for the last of them.
-fn now_playing_changed(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn now_playing_changed(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let ui_weak = ui.as_weak();
     let state = Arc::clone(state);
     NOW_PLAYING_TIMER.with(|timer| {
@@ -11429,7 +11435,7 @@ fn now_playing_changed(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 
 /// Where the music is now, to pick up from next time. Nothing while nothing is in the player bar,
 /// so the last place stays.
-fn left_off_now(state: &Arc<Mutex<AppState>>) -> Option<left_off::LeftOff> {
+fn left_off_now(state: &Arc<StateMutex<AppState>>) -> Option<left_off::LeftOff> {
     let upcoming = current_queue_tracks(state);
     let guard = state.lock().ok()?;
     let (shuffle, repeat) = guard.left_off_modes.clone();
@@ -11450,7 +11456,7 @@ fn left_off_now(state: &Arc<Mutex<AppState>>) -> Option<left_off::LeftOff> {
 }
 
 /// Saves where the music is, as the player bar shows it.
-fn note_left_off(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+fn note_left_off(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     state.lock().unwrap().left_off_modes = (ui.get_shuffle_enabled(), ui.get_repeat_mode().to_string());
     if let Some(left_off) = left_off_now(state) {
         left_off::save_in_background(left_off);
@@ -11459,7 +11465,7 @@ fn note_left_off(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
 
 /// Puts the song from when Spotlight last closed back in the player bar, paused where it was,
 /// with Next up, shuffle and repeat as they were. Playing it carries on from there.
-fn show_left_off(ui: &AppWindow, state: &Arc<Mutex<AppState>>, left_off: left_off::LeftOff) {
+fn show_left_off(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, left_off: left_off::LeftOff) {
     let track = left_off.track.clone();
     let position = left_off.position_ms.clamp(0, track.duration_ms.max(0));
     let repeat = if left_off.repeat.is_empty() { "off".to_string() } else { left_off.repeat.clone() };
@@ -11504,7 +11510,7 @@ enum PickUp {
 }
 
 /// Plays the music that was left when Spotlight last closed, on this PC.
-fn pick_up_left_off(ui_weak: &slint::Weak<AppWindow>, runtime: &Arc<Runtime>, state: &Arc<Mutex<AppState>>, from: PickUp) {
+fn pick_up_left_off(ui_weak: &slint::Weak<AppWindow>, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, from: PickUp) {
     /// Long enough for the player to start and sign in, short enough that the bar doesn't claim
     /// to play for long when it can't.
     const GIVE_UP_AFTER: Duration = Duration::from_secs(15);
@@ -11563,7 +11569,7 @@ fn pick_up_left_off(ui_weak: &slint::Weak<AppWindow>, runtime: &Arc<Runtime>, st
 }
 
 /// Shows the song paused where it was again, after pressing play on it didn't play it.
-fn put_back_left_off(ui: &AppWindow, state: &Arc<Mutex<AppState>>, started: Instant) {
+fn put_back_left_off(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, started: Instant) {
     let mut guard = state.lock().unwrap();
     if guard.picking_up_since != Some(started) {
         return;
@@ -11578,7 +11584,7 @@ fn put_back_left_off(ui: &AppWindow, state: &Arc<Mutex<AppState>>, started: Inst
     show_progress(ui, position);
 }
 
-async fn resume_left_off(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex<AppState>>, from: PickUp) -> Result<()> {
+async fn resume_left_off(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>, from: PickUp) -> Result<()> {
     let upcoming = current_queue_tracks(&state);
     let (left_off, position, (shuffle, repeat)) = {
         let guard = state.lock().unwrap();
@@ -11628,7 +11634,7 @@ thread_local! {
 }
 
 /// Loads the lyrics for the song playing, unless they're already shown or on the way.
-fn show_lyrics(ui: &AppWindow, runtime: &Runtime, state: &Arc<Mutex<AppState>>) {
+fn show_lyrics(ui: &AppWindow, runtime: &Runtime, state: &Arc<StateMutex<AppState>>) {
     let uri = ui.get_current_track_uri().to_string();
     let generation = LYRICS_VIEW.with(|view| {
         let mut view = view.borrow_mut();
