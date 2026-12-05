@@ -22,6 +22,16 @@ pub struct Log {
     songs: Vec<Value>,
     #[serde(default)]
     plays: Vec<Play>,
+    /// Only in the hub's answer: each device's own plays (when each began, seconds heard),
+    /// so a Spotlight can say how much was heard where. Never kept in a device's file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    devices: Vec<Device>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Device {
+    pub name: String,
+    pub plays: Vec<(i64, u32)>,
 }
 
 fn uri(song: &Value) -> Option<&str> {
@@ -43,6 +53,15 @@ impl Log {
 
     pub fn plays(&self) -> usize {
         self.plays.len()
+    }
+
+    /// This log's plays, as one device's in the hub's answer.
+    pub fn as_device(&self, name: &str) -> Device {
+        Device { name: name.to_string(), plays: self.plays.iter().map(|play| (play.0, play.2)).collect() }
+    }
+
+    pub fn set_devices(&mut self, devices: Vec<Device>) {
+        self.devices = devices;
     }
 
     /// Adds the plays of `other` that aren't here, and makes those that are as long as the
@@ -91,7 +110,7 @@ impl Log {
     pub fn of(plays: &[(&str, i64, u32)]) -> Log {
         let mut log = Log::default();
         for (uri, began_s, listened_s) in plays {
-            let one = Log { version: 1, songs: vec![serde_json::json!({ "uri": uri, "name": uri })], plays: vec![(*began_s, 0, *listened_s)] };
+            let one = Log { version: 1, songs: vec![serde_json::json!({ "uri": uri, "name": uri })], plays: vec![(*began_s, 0, *listened_s)], devices: Vec::new() };
             log.take_in(&one);
         }
         log
@@ -99,6 +118,10 @@ impl Log {
 
     pub fn began(&self) -> Vec<i64> {
         self.plays.iter().map(|play| play.0).collect()
+    }
+
+    pub fn devices(&self) -> Vec<(String, usize)> {
+        self.devices.iter().map(|device| (device.name.clone(), device.plays.len())).collect()
     }
 
     pub fn songs(&self) -> usize {
