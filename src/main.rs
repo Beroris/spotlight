@@ -14,7 +14,9 @@ mod cpal_stream;
 mod crash_restart;
 mod history;
 mod home;
+mod hub;
 mod left_off;
+mod listening;
 mod lyrics;
 mod media_controls;
 mod media_keys;
@@ -32,7 +34,7 @@ mod updates;
 mod wasapi;
 mod window_chrome;
 
-use std::{cell::{Cell, RefCell}, collections::HashMap, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 use anyhow::{anyhow, Context, Result};
 use media_keys::{MediaCommand, MediaKeyGuard};
@@ -52,6 +54,23 @@ const RECENT_ALL_URI: &str = "spotlight:recent-all";
 /// Counts the times the right column has asked for Recently played, so only the newest answer
 /// is shown.
 static RECENT_ASKS: AtomicU64 = AtomicU64::new(0);
+
+/// The same for "Your year" and its numbers.
+static YEAR_ASKS: AtomicU64 = AtomicU64::new(0);
+
+/// What "Your year" shows, kept so it can be painted again as its covers arrive.
+static YEAR_SHOWN: Mutex<Option<YearShown>> = Mutex::new(None);
+
+struct YearShown {
+    /// The years with listening in them, newest first, then "All time" if there are several.
+    choices: Vec<String>,
+    choice: usize,
+    summary: listening::Summary,
+    /// The first play ever counted, in seconds since 1970.
+    since_s: Option<i64>,
+    /// Whether a hub joins in the other devices' plays.
+    every_device: bool,
+}
 
 /// A song from search, or from the right column's Recently played, starts that song, not the
 /// rest of its list.
@@ -659,6 +678,8 @@ fn main() -> Result<()> {
         ui.set_album_colors(guard.config.album_colors);
         ui.set_bar_shape(guard.config.bar_shape.clone().into());
         ui.set_bar_look(guard.config.bar_look.clone().into());
+        ui.set_bar_layout(guard.config.bar_layout.clone().into());
+        window_chrome::set_mini_scale(guard.config.mini_scale);
         ui.set_bar_blur(guard.config.bar_blur);
         ui.set_log_level(guard.config.log_level.clone().into());
         ui.set_developer_mode(guard.config.developer_mode);
@@ -671,6 +692,15 @@ fn main() -> Result<()> {
         ui.set_previous_icon(load_icon("previous.svg"));
         ui.set_next_icon(load_icon("next.svg"));
         ui.set_search_icon(load_icon("search.svg"));
+        update_edge_fades(&ui);
+        ui.on_page_colors_changed({
+            let ui_weak = ui.as_weak();
+            move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    update_edge_fades(&ui);
+                }
+            }
+        });
         ui.set_refresh_icon(load_icon("refresh.svg"));
         ui.set_spinner_icon(load_icon("spinner.svg"));
         ui.set_settings_icon(load_icon("settings.svg"));
@@ -687,6 +717,22 @@ fn main() -> Result<()> {
         ui.set_plus_icon(load_icon("plus.svg"));
         ui.set_lyrics_icon(load_icon("lyrics.svg"));
         ui.set_mini_player_icon(load_icon("mini-player.svg"));
+        let glyphs = Glyphs::get(&ui);
+        glyphs.set_home(load_icon("home.svg"));
+        glyphs.set_sidebar(load_icon("sidebar.svg"));
+        glyphs.set_heart(load_icon("heart.svg"));
+        glyphs.set_heart_filled(load_icon("heart-filled.svg"));
+        glyphs.set_add(load_icon("add.svg"));
+        glyphs.set_back(load_icon("back.svg"));
+        glyphs.set_close(load_icon("close.svg"));
+        glyphs.set_clock(load_icon("clock.svg"));
+        glyphs.set_queue(load_icon("queue.svg"));
+        glyphs.set_page_general(load_icon("page-general.svg"));
+        glyphs.set_page_playback(load_icon("page-playback.svg"));
+        glyphs.set_page_appearance(load_icon("page-appearance.svg"));
+        glyphs.set_page_shortcuts(load_icon("page-shortcuts.svg"));
+        glyphs.set_page_account(load_icon("page-account.svg"));
+        glyphs.set_page_developer(load_icon("page-developer.svg"));
         apply_theme_to_ui(&ui);
         ui.set_signed_in(guard.token.is_some());
         // Nobody signed in yet: the setup guide opens, at the start or, with a Client ID
@@ -1228,6 +1274,9 @@ fn main() -> Result<()> {
         ui.invoke_open_home();
     }
 
+    // Every song that counts goes into the listening log, for "Your year".
+    state.lock().unwrap().play_watch.report_to(listening::writer());
+
     // While music plays, its place is saved every so often, so a crash or a shutdown that skips
     // the usual way out still opens close to where it was.
     let left_off_timer = slint::Timer::default();
@@ -1253,6 +1302,11 @@ fn main() -> Result<()> {
         config::before_exit(move || {
             if let Some(left_off) = left_off_now(&state) {
                 let _ = left_off::save(&left_off);
+            }
+            // The song playing as Spotlight closes, for as long as it got to play.
+            let last = state.lock().unwrap().play_watch.closing();
+            if let Some(heard) = last {
+                let _ = listening::record(&[heard]);
             }
         });
     }
@@ -1329,7 +1383,7 @@ fn apply_theme_to_ui(ui: &AppWindow) {
         theme.set_card_bg(rgb(250, 250, 252));
         theme.set_elevated_bg(rgb(255, 255, 255));
     } else {
-        theme.set_window_bg(rgb(12, 12, 14));
+        theme.set_window_bg(rgb(DARK_WINDOW.0, DARK_WINDOW.1, DARK_WINDOW.2));
         theme.set_panel(ink(13));
         theme.set_card_bg(rgb(24, 24, 27));
         theme.set_elevated_bg(rgb(36, 36, 40));
@@ -1500,6 +1554,7 @@ fn bind_callbacks(
                     guard.config.album_colors = ui.get_album_colors();
                     guard.config.bar_shape = ui.get_bar_shape().to_string();
                     guard.config.bar_look = ui.get_bar_look().to_string();
+                    guard.config.bar_layout = ui.get_bar_layout().to_string();
                     guard.config.bar_blur = ui.get_bar_blur();
                     guard.config.log_level = ui.get_log_level().to_string();
                     guard.config.developer_mode = ui.get_developer_mode();
@@ -1621,6 +1676,29 @@ fn bind_callbacks(
             ui.set_song_cache_clearable(false);
         }
         show_song_cache_size(ui_weak.clone(), true, false);
+    });
+
+    // The hub at home.
+    show_hub(ui, &state.lock().unwrap().config, HubState::Unknown);
+    keep_hub_in_step(&runtime, &state, &ui.as_weak());
+    ui.on_connect_hub({
+        let (runtime, state, ui_weak) = (Arc::clone(&runtime), Arc::clone(&state), ui.as_weak());
+        move |link| connect_hub(&runtime, &state, &ui_weak, link.to_string())
+    });
+    ui.on_disconnect_hub({
+        let (state, ui_weak) = (Arc::clone(&state), ui.as_weak());
+        move || {
+            let (config, account) = {
+                let mut guard = state.lock().unwrap();
+                guard.config.hub = None;
+                config::save_config_background(&guard.config);
+                (guard.config.clone(), guard.config.account_id.clone())
+            };
+            let _ = std::thread::Builder::new().name("spotlight-hub-forget".into()).spawn(move || listening::forget_hub_copy(account.as_deref()));
+            if let Some(ui) = ui_weak.upgrade() {
+                show_hub(&ui, &config, HubState::Unknown);
+            }
+        }
     });
 
     // Last.fm and ListenBrainz.
@@ -2509,6 +2587,16 @@ fn bind_callbacks(
             }
         }
     });
+    ui.on_mini_scaled({
+        let state = Arc::clone(&state);
+        move |scale| {
+            let mut guard = state.lock().unwrap();
+            if (guard.config.mini_scale - scale).abs() > 0.001 {
+                guard.config.mini_scale = scale;
+                config::save_config_background(&guard.config);
+            }
+        }
+    });
 
     let ui_weak = ui.as_weak();
     ui.on_move_queue_item({
@@ -2643,6 +2731,34 @@ fn bind_callbacks(
                         // What was shown stays.
                         Err(error) => file_log(&format!("Couldn't load Recently played for the right column: {error}")),
                     }
+                });
+            });
+        }
+    });
+    ui.on_year_wanted({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move |choice| {
+            let turn = YEAR_ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let every_device = state.lock().unwrap().config.hub.is_some();
+            let account = state.lock().unwrap().config.account_id.clone();
+            let ui_weak = ui_weak.clone();
+            runtime.spawn(async move {
+                let now_s = history::now_ms() / 1000;
+                let shown = tokio::task::spawn_blocking(move || {
+                    let mut shown = year_numbers(&listening::load(account.as_deref()), choice, now_s, &listening::local_date);
+                    shown.every_device = every_device;
+                    shown
+                })
+                .await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    let (Some(ui), Ok(shown)) = (ui_weak.upgrade(), shown) else { return };
+                    if YEAR_ASKS.load(Ordering::Relaxed) != turn {
+                        return;
+                    }
+                    *YEAR_SHOWN.lock().unwrap() = Some(shown);
+                    paint_year(&ui);
                 });
             });
         }
@@ -4480,6 +4596,138 @@ async fn recently_played_songs(state: &Arc<Mutex<AppState>>, spotify_api: &spoti
 /// The right column's Recently played: the first `recent_limit` songs of the whole list, kept
 /// under `RECENT_URI` too so a row's number finds its song. Covers not on disk yet are
 /// fetched, and the rows painted again once they are.
+/// The numbers for one of the page's choices: a year with listening in it, or all time.
+fn year_numbers(log: &listening::Log, choice: i32, now_s: i64, date: &impl Fn(i64) -> (i32, u32)) -> YearShown {
+    let years = log.years(date);
+    let mut choices: Vec<String> = years.iter().map(|year| year.to_string()).collect();
+    if years.len() > 1 {
+        choices.push("All time".to_string());
+    }
+    if choices.is_empty() {
+        choices.push(date(now_s).0.to_string());
+    }
+    let choice = usize::try_from(choice).unwrap_or(0).min(choices.len() - 1);
+    // Past the years is "All time". With nothing played yet, this year, which is empty.
+    let year = if years.is_empty() { Some(date(now_s).0) } else { years.get(choice).copied() };
+    YearShown { choices, choice, summary: log.summary(year, date), since_s: log.since_s(), every_device: false }
+}
+
+/// 12480 as "12,480".
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// The page's last line: since when it counts, and which devices.
+fn year_note(since: &str, every_device: bool) -> String {
+    if every_device {
+        format!("Counted since {since}, on every device that sends its plays to your home hub.")
+    } else {
+        format!("Counted on this computer since {since}. Songs played on your other devices aren't included.")
+    }
+}
+
+/// How long something was listened to, in a row of the page: "42 min", "3 h 12 min".
+fn listened_text(seconds: u64) -> String {
+    let minutes = (seconds / 60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{} h", grouped(hours)),
+        (hours, minutes) => format!("{} h {minutes} min", grouped(hours)),
+    }
+}
+
+fn plays_text(plays: u32) -> String {
+    if plays == 1 { "1 play".to_string() } else { format!("{} plays", grouped(plays as u64)) }
+}
+
+/// Fills "Your year" from what was last worked out, and fetches the covers it lacks.
+fn paint_year(ui: &AppWindow) {
+    let mut missing = Vec::new();
+    {
+        let shown = YEAR_SHOWN.lock().unwrap();
+        let Some(shown) = shown.as_ref() else { return };
+        let summary = &shown.summary;
+        let mut rows = |entries: &[listening::Entry], figure: &dyn Fn(&listening::Entry) -> String, with_detail: bool| {
+            let rows = entries
+                .iter()
+                .map(|entry| YearEntry {
+                    title: entry.title.clone().into(),
+                    detail: if with_detail { entry.detail.clone().into() } else { SharedString::default() },
+                    figure: figure(entry).into(),
+                    art: match entry.cover.as_deref() {
+                        Some(url) => cached_album_art_path(url).map_or_else(
+                            || {
+                                missing.push(url.to_string());
+                                slint::Image::default()
+                            },
+                            |path| load_image_from_path(&path),
+                        ),
+                        None => slint::Image::default(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            ModelRc::from(Rc::new(VecModel::from(rows)))
+        };
+        ui.set_year_top_songs(rows(&summary.top_songs, &|entry| plays_text(entry.plays), true));
+        ui.set_year_top_artists(rows(&summary.top_artists, &|entry| listened_text(entry.listened_s), false));
+        ui.set_year_top_albums(rows(&summary.top_albums, &|entry| listened_text(entry.listened_s), true));
+        ui.set_year_choices(ModelRc::from(Rc::new(VecModel::from(shown.choices.iter().map(SharedString::from).collect::<Vec<_>>()))));
+        ui.set_year_choice(shown.choice as i32);
+        ui.set_year_minutes(grouped(summary.listened_s / 60).into());
+        ui.set_year_plays(grouped(summary.plays as u64).into());
+        ui.set_year_songs(grouped(summary.songs as u64).into());
+        ui.set_year_artists(grouped(summary.artists as u64).into());
+        let fullest = summary.months.iter().copied().max().unwrap_or(0);
+        let months = if fullest == 0 { Vec::new() } else { summary.months.iter().map(|month| *month as f32 / fullest as f32).collect() };
+        ui.set_year_months(ModelRc::from(Rc::new(VecModel::from(months))));
+        ui.set_year_note(
+            shown
+                .since_s
+                .and_then(|since| {
+                    use chrono::TimeZone;
+                    chrono::Local.timestamp_opt(since, 0).single()
+                })
+                .map(|since| year_note(&since.format("%-d %B %Y").to_string(), shown.every_device))
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_year_empty(summary.plays == 0);
+        ui.set_year_ready(true);
+    }
+    let Some(handle) = RUNTIME_HANDLE.get().filter(|_| !missing.is_empty()) else {
+        return;
+    };
+    missing.sort();
+    missing.dedup();
+    let ui_weak = ui.as_weak();
+    handle.spawn(async move {
+        let mut downloads = tokio::task::JoinSet::new();
+        for url in missing {
+            downloads.spawn(async move { load_album_art(&url).await.is_ok() });
+        }
+        let mut fetched_any = false;
+        while let Some(result) = downloads.join_next().await {
+            fetched_any |= result.unwrap_or(false);
+        }
+        // Painted again only if something came, so a cover that never comes ends it.
+        if fetched_any {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    paint_year(&ui);
+                }
+            });
+        }
+    });
+}
+
 fn paint_recent_rows(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
     let limit = usize::try_from(ui.get_recent_limit()).unwrap_or(0);
     let songs = {
@@ -4713,25 +4961,52 @@ fn library_index_of(card: &home::HomeCard, state: &Mutex<AppState>) -> Option<i3
 }
 
 fn show_home_sections(ui: &AppWindow, sections: Vec<home::HomeSection>) {
+    // A reload keeps the covers already on screen and the rows already opened, so nothing
+    // goes blank or folds shut while the same page comes back.
+    let (old_covers, old_expanded) = HOME_VIEW.with(|view| {
+        let view = view.borrow();
+        let mut covers: HashMap<(bool, String), slint::Image> = HashMap::new();
+        let mut expanded: HashSet<String> = HashSet::new();
+        for section in &view.sections {
+            if section.expanded {
+                expanded.insert(section.data.title.clone());
+            }
+            for (index, card) in section.data.cards.iter().enumerate() {
+                let Some(url) = card.image_url.clone() else { continue };
+                if section.covers.get(index) != Some(&CoverState::Shown) {
+                    continue;
+                }
+                if let Some(row) = section.cards.row_data(index).filter(|row| row.has_art) {
+                    covers.insert((section.data.tiles, url), row.art);
+                }
+            }
+        }
+        (covers, expanded)
+    });
     let model = Rc::new(VecModel::from(Vec::<HomeSection>::new()));
     let views: Vec<HomeSectionView> = sections
         .into_iter()
         .map(|data| {
+            let mut covers = Vec::with_capacity(data.cards.len());
             let cards: Vec<HomeCard> = data
                 .cards
                 .iter()
-                .map(|card| HomeCard {
-                    title: card.title.as_str().into(),
-                    subtitle: card.subtitle.as_str().into(),
-                    art: Default::default(),
-                    has_art: false,
-                    round: card.kind == home::CardKind::Artist,
+                .map(|card| {
+                    let art = card.image_url.as_ref().and_then(|url| old_covers.get(&(data.tiles, url.clone()))).cloned();
+                    covers.push(if art.is_some() { CoverState::Shown } else { CoverState::Missing });
+                    HomeCard {
+                        title: card.title.as_str().into(),
+                        subtitle: card.subtitle.as_str().into(),
+                        has_art: art.is_some(),
+                        art: art.unwrap_or_default(),
+                        round: card.kind == home::CardKind::Artist,
+                    }
                 })
                 .collect();
-            let covers = vec![CoverState::Missing; cards.len()];
+            let expanded = !data.tiles && old_expanded.contains(&data.title);
             let cards = Rc::new(VecModel::from(cards));
-            model.push(HomeSection { title: data.title.as_str().into(), cards: ModelRc::from(cards.clone()), tiles: data.tiles, expanded: false });
-            HomeSectionView { data, cards, covers, expanded: false }
+            model.push(HomeSection { title: data.title.as_str().into(), cards: ModelRc::from(cards.clone()), tiles: data.tiles, expanded });
+            HomeSectionView { data, cards, covers, expanded }
         })
         .collect();
     // An empty last row lets the final cards scroll clear of the player bar.
@@ -4743,6 +5018,8 @@ fn show_home_sections(ui: &AppWindow, sections: Vec<home::HomeSection>) {
         view.model = Some(model.clone());
         view.fetched_at = Some(Instant::now());
     });
+    // A card's menu holds its place in the list, which may be another card's now.
+    ui.invoke_close_home_card_menu();
     ui.set_home_sections(ModelRc::from(model));
 }
 
@@ -4761,6 +5038,7 @@ fn forget_home(ui: &AppWindow) {
     ui.set_show_home(false);
     ui.set_home_loading(false);
     ui.set_home_error("".into());
+    ui.invoke_close_home_card_menu();
     ui.set_home_sections(ModelRc::default());
 }
 
@@ -5385,6 +5663,12 @@ fn show_toast(ui: &AppWindow, message: &str, is_error: bool) {
     });
 }
 
+/// The dark window's own colour.
+const DARK_WINDOW: (u8, u8, u8) = (12, 12, 14);
+/// How much of the album's colour the dark window takes. In full it outweighed the covers on
+/// the page (owner, 2026-12-05). The light window's tint is pale as it is and stays whole.
+const DARK_TINT: f32 = 0.69;
+
 /// Average the artwork into one muted color for tinting surfaces.
 fn ambient_color_from_image(image: &slint::Image, light: bool) -> Option<Color> {
     let buffer = image.to_rgba8()?;
@@ -5408,7 +5692,12 @@ fn ambient_color_from_image(image: &slint::Image, light: bool) -> Option<Color> 
     let (h, s, _) = rgb_to_hsl(r, g, b);
     let (s, l) = if light { (s.min(0.55), 0.86) } else { (s.min(0.48), 0.22) };
     let (r, g, b) = even_brightness(hsl_to_rgb(h, s, l), light);
-    Some(Color::from_rgb_u8((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8))
+    // The dark window takes only part of the colour, mixed into its own.
+    let part = |value: f32, window: u8| {
+        let full = value * 255.0;
+        (if light { full } else { window as f32 + (full - window as f32) * DARK_TINT }).round() as u8
+    };
+    Some(Color::from_rgb_u8(part(r, DARK_WINDOW.0), part(g, DARK_WINDOW.1), part(b, DARK_WINDOW.2)))
 }
 
 /// The cover as the player bar's frosted backing: its colours from left to right, blurred
@@ -9231,6 +9520,44 @@ fn load_spotlight_logo() -> slint::Image {
     })
 }
 
+/// Home's rows of cards fade into the page where they run on past an edge. Slint can't fade
+/// what it draws, so app.slint lays the page's own colours over the cards through these:
+/// solid at the edge (the left one, or the right), clear further in, eased at both ends so
+/// neither shows as a line. The outer eighth stays solid, as the cards are cut a little
+/// inside the edge. Top to bottom they run through the page's colours as the window draws
+/// them. They're coloured here, not with Slint's `colorize`: on some graphics drivers (this
+/// PC's AMD one among them) a texture tinted that way comes out with holes, and the cards
+/// showed through.
+fn update_edge_fades(ui: &AppWindow) {
+    let tint = ui.get_page_tint();
+    let base = AppTheme::get(ui).get_window_bg();
+    ui.set_edge_fade_left(edge_fade(true, tint, base));
+    ui.set_edge_fade_right(edge_fade(false, tint, base));
+}
+
+fn edge_fade(solid_on_left: bool, tint: Color, base: Color) -> slint::Image {
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 128;
+    const SOLID: f32 = 0.125;
+    let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(WIDTH, HEIGHT);
+    for (y, line) in pixels.make_mut_slice().chunks_mut(WIDTH as usize).enumerate() {
+        // As app.slint lays the base over the tint: none of it at the top, three quarters
+        // of it 45% of the way down, and all of it from 90%.
+        let down = (y as f32 + 0.5) / HEIGHT as f32;
+        let over = if down < 0.45 { 0.75 * down / 0.45 } else { (0.75 + 0.25 * (down - 0.45) / 0.45).min(1.0) };
+        let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * over).round() as u8;
+        let (r, g, b) = (mix(tint.red(), base.red()), mix(tint.green(), base.green()), mix(tint.blue(), base.blue()));
+        for (x, pixel) in line.iter_mut().enumerate() {
+            let along = (x as f32 + 0.5) / WIDTH as f32;
+            let inward = if solid_on_left { along } else { 1.0 - along };
+            let inward = ((inward - SOLID) / (1.0 - SOLID)).clamp(0.0, 1.0);
+            let clear = inward * inward * (3.0 - 2.0 * inward);
+            *pixel = slint::Rgba8Pixel { r, g, b, a: ((1.0 - clear) * 255.0).round() as u8 };
+        }
+    }
+    slint::Image::from_rgba8(pixels)
+}
+
 fn load_icon(name: &str) -> slint::Image {
     STATIC_ICON_IMAGES.with(|cached| {
         if let Some(image) = cached.borrow().get(name).cloned() {
@@ -9253,7 +9580,7 @@ macro_rules! embedded_icon {
 /// The installer ships only the exe, so assets live inside it and are unpacked
 /// to the app data folder for Slint to load by path.
 fn embedded_asset_path(name: &str) -> Option<PathBuf> {
-    let assets: [(&str, &[u8]); 27] = [
+    let assets: [(&str, &[u8]); 41] = [
         ("spotlight-mark.svg", include_bytes!("../assets/spotlight-mark.svg").as_slice()),
         embedded_icon!("computer.svg"),
         embedded_icon!("device.svg"),
@@ -9281,6 +9608,20 @@ fn embedded_asset_path(name: &str) -> Option<PathBuf> {
         embedded_icon!("plus.svg"),
         embedded_icon!("lyrics.svg"),
         embedded_icon!("mini-player.svg"),
+        embedded_icon!("home.svg"),
+        embedded_icon!("sidebar.svg"),
+        embedded_icon!("heart.svg"),
+        embedded_icon!("heart-filled.svg"),
+        embedded_icon!("add.svg"),
+        embedded_icon!("back.svg"),
+        embedded_icon!("close.svg"),
+        embedded_icon!("clock.svg"),
+        embedded_icon!("page-general.svg"),
+        embedded_icon!("page-playback.svg"),
+        embedded_icon!("page-appearance.svg"),
+        embedded_icon!("page-shortcuts.svg"),
+        embedded_icon!("page-account.svg"),
+        embedded_icon!("page-developer.svg"),
     ];
     let bytes = assets.iter().find(|(asset, _)| *asset == name)?.1;
     let dir = config::config_dir().ok()?.join("assets");
@@ -10397,6 +10738,8 @@ async fn run_local_player_event_loop(
                         guard.device_id = Some(own);
                     }
                     guard.latest_local_track_uri = Some(track_uri.clone());
+                    let listener = guard.config.account_id.clone();
+                    guard.play_watch.listener(listener);
                     guard.play_watch.song_changed(track.clone());
                     guard.parked = None;
                     guard.missing_playback_since = None;
@@ -10597,6 +10940,154 @@ fn scrobble_sign_ins_lost(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<Ap
     });
 }
 
+/// How the last try to reach the hub went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HubState {
+    /// Not tried yet since Spotlight opened.
+    Unknown,
+    /// It has this many plays, from every device.
+    Reached(usize),
+    Away,
+    /// It no longer takes the key.
+    Refused,
+}
+
+fn hub_note(host: &str, state: HubState) -> String {
+    match state {
+        HubState::Unknown => format!("Every device's plays are kept together on {host}."),
+        HubState::Reached(1) => format!("Every device's plays are kept together on {host}: 1 so far."),
+        HubState::Reached(plays) => format!("Every device's plays are kept together on {host}: {} so far.", grouped(plays as u64)),
+        HubState::Away => format!("{host} isn't answering just now. Plays wait here until it does."),
+        HubState::Refused => format!("{host} doesn't take this link any more. Disconnect, and paste its new one."),
+    }
+}
+
+fn show_hub(ui: &AppWindow, config: &AppConfig, state: HubState) {
+    let host = config.hub.as_ref().map(hub::HubLink::host).unwrap_or_default();
+    ui.set_hub_note(hub_note(&host, state).into());
+    ui.set_hub_host(host.into());
+}
+
+/// One exchange with the hub: this computer's log goes, everyone's comes back.
+async fn hub_exchange(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, was: HubState) -> HubState {
+    let (link, account) = {
+        let guard = state.lock().unwrap();
+        (guard.config.hub.clone(), guard.config.account_id.clone())
+    };
+    let (Some(link), Some(account)) = (link, account) else { return was };
+    let now = match hub::sync(&link, &account).await {
+        Ok(plays) => HubState::Reached(plays),
+        Err(error) => {
+            let refused = error.to_string().contains("take the key");
+            let now = if refused { HubState::Refused } else { HubState::Away };
+            if now != was {
+                file_log(&format!("Hub: {} didn't take the listening log ({error:#}). It waits here.", link.host()));
+            }
+            now
+        }
+    };
+    if now != was {
+        if let HubState::Reached(plays) = now {
+            file_log(&format!("Hub: {} has this computer's listening log, and {plays} plays from every device.", link.host()));
+        }
+        let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                // Only if it's still the hub that was asked.
+                let config = state.lock().unwrap().config.clone();
+                if config.hub.as_ref() == Some(&link) {
+                    show_hub(&ui, &config, now);
+                }
+            }
+        });
+    }
+    now
+}
+
+/// How often the hub is looked at for a log that changed, and how long it may go unasked
+/// when nothing did, which still brings in what the other devices played.
+const HUB_LOOK: Duration = Duration::from_secs(10 * 60);
+const HUB_ASK_ANYWAY: Duration = Duration::from_secs(60 * 60);
+
+/// Sends the listening log to the hub soon after Spotlight opens, and then whenever it has
+/// changed.
+fn keep_hub_in_step(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
+    let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+    runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut was = HubState::Unknown;
+        let mut sent: Option<(Option<std::time::SystemTime>, Instant)> = None;
+        loop {
+            let account = {
+                let guard = state.lock().unwrap();
+                guard.config.hub.as_ref().and(guard.config.account_id.clone())
+            };
+            if let Some(account) = account {
+                let changed = listening::changed_at(&account);
+                let due = sent.is_none_or(|(at, when)| at != changed || when.elapsed() >= HUB_ASK_ANYWAY) || !matches!(was, HubState::Reached(_));
+                if due {
+                    was = hub_exchange(&state, &ui_weak, was).await;
+                    sent = matches!(was, HubState::Reached(_)).then(|| (changed, Instant::now()));
+                }
+            } else {
+                (was, sent) = (HubState::Unknown, None);
+            }
+            tokio::time::sleep(HUB_LOOK).await;
+        }
+    });
+}
+
+/// Connecting the hub with the link pasted in, once the hub has answered to it.
+fn connect_hub(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, link: String) {
+    if link.trim().is_empty() {
+        return;
+    }
+    let Some((address, key)) = hub::split_link(&link) else {
+        if let Some(ui) = ui_weak.upgrade() {
+            show_toast(&ui, "That isn't a hub's link", true);
+        }
+        return;
+    };
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_hub_checking(true);
+    }
+    let (state, ui_weak) = (Arc::clone(state), ui_weak.clone());
+    runtime.spawn(async move {
+        let result = hub::hello(&address, &key).await;
+        let config = result.as_ref().ok().map(|_| {
+            let mut guard = state.lock().unwrap();
+            let device = hub::device_for(&guard.config.device_name);
+            guard.config.hub = Some(hub::HubLink { address: address.clone(), key: key.clone(), device });
+            config::save_config_background(&guard.config);
+            guard.config.clone()
+        });
+        if let Err(error) = &result {
+            file_log(&format!("Hub: {address} wasn't connected ({error:#})."));
+        }
+        let connected = config.is_some();
+        let (ui_weak_then, message) = (ui_weak.clone(), result.err().map(|error| error.to_string()));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_weak_then.upgrade() else { return };
+            ui.set_hub_checking(false);
+            match config {
+                Some(config) => {
+                    ui.set_hub_entry("".into());
+                    show_hub(&ui, &config, HubState::Unknown);
+                    show_toast(&ui, "Home hub connected", false);
+                }
+                None => {
+                    let message = message.unwrap_or_default();
+                    let words = if message.contains("key") { "The hub doesn't take that link's key" } else if message.contains("isn't a Spotlight hub") { "That isn't a Spotlight hub" } else { "The hub didn't answer" };
+                    show_toast(&ui, words, true);
+                }
+            }
+        });
+        if connected {
+            hub_exchange(&state, &ui_weak, HubState::Unknown).await;
+        }
+    });
+}
+
 /// Sends the plays that waited, as when the last ones went while offline.
 fn send_waiting_scrobbles(runtime: &tokio::runtime::Runtime, state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>) {
     let accounts = scrobble_accounts(&state.lock().unwrap().config);
@@ -10784,11 +11275,19 @@ fn watch_play(state: &Arc<Mutex<AppState>>, ui_weak: &slint::Weak<AppWindow>, tr
         let play = history::Play { at_ms: history::now_ms(), track };
         // Asked as it's written, so an account that became known just before has claimed the
         // plays waiting for it. One that signed out since gets nothing.
+        let watched = Arc::clone(&state);
         let whose = move || {
             let guard = state.lock().unwrap();
             (guard.session == session).then(|| guard.config.account_id.clone())
         };
         let _ = tokio::task::spawn_blocking(move || history::record(whose, play)).await;
+        // The listening log heard of it as it counted. While it plays on, it hears how far.
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if !watched.lock().unwrap().play_watch.plays_on(generation) {
+                return;
+            }
+        }
     });
 }
 
@@ -11738,6 +12237,44 @@ mod queue_edit_tests {
     fn editing_again_in_shuffle_keeps_the_list_already_held() {
         let shown = tracks(&["d", "b"]);
         assert_eq!(uris(&queue_to_edit(&shown, &tracks(&["d", "b", "n"]), &[], true)), ["d", "b", "n"]);
+    }
+}
+
+#[cfg(test)]
+mod your_year_tests {
+    use super::*;
+
+    #[test]
+    fn the_hub_row_and_the_pages_last_line_say_which_devices_count() {
+        assert_eq!(hub_note("192.168.1.108", HubState::Unknown), "Every device's plays are kept together on 192.168.1.108.");
+        assert_eq!(hub_note("mia", HubState::Reached(12_480)), "Every device's plays are kept together on mia: 12,480 so far.");
+        assert!(hub_note("mia", HubState::Away).starts_with("mia isn't answering just now."));
+        assert!(year_note("5 December 2026", false).contains("this computer since 5 December 2026"));
+        assert_eq!(year_note("5 December 2026", true), "Counted since 5 December 2026, on every device that sends its plays to your home hub.");
+    }
+
+    #[test]
+    fn figures_read_as_people_write_them() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(12_480), "12,480");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(listened_text(20), "1 min");
+        assert_eq!(listened_text(42 * 60 + 59), "42 min");
+        assert_eq!(listened_text(3 * 3600), "3 h");
+        assert_eq!(listened_text(3 * 3600 + 12 * 60), "3 h 12 min");
+        assert_eq!(plays_text(1), "1 play");
+        assert_eq!(plays_text(1_200), "1,200 plays");
+    }
+
+    #[test]
+    fn the_page_offers_the_years_with_listening_and_all_time_when_there_are_several() {
+        // A year is 1000 seconds long here, from 2026.
+        let date = |at_s: i64| (2026 + (at_s / 1000) as i32, 1);
+        let empty = year_numbers(&listening::Log::default(), 0, 1500, &date);
+        assert_eq!(empty.choices, ["2027"]);
+        assert_eq!((empty.choice, empty.summary.plays, empty.since_s), (0, 0, None));
     }
 }
 

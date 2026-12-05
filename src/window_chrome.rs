@@ -48,22 +48,122 @@ mod imp {
 
 pub use imp::*;
 
-/// The mini player's size in logical px. `ui/app.slint` lays it out the same way.
+/// The mini player's usual size in logical px. `ui/app.slint` lays it out the same way, and
+/// scales all of it with the window.
 pub const MINI_WIDTH: f32 = 420.0;
 pub const MINI_HEIGHT: f32 = 112.0;
+
+/// How small and how large the mouse wheel makes the mini player, against its usual size.
+pub const MINI_SCALE_MIN: f32 = 0.8;
+pub const MINI_SCALE_MAX: f32 = 1.6;
+/// What one notch of the wheel adds or takes away.
+pub const MINI_SCALE_STEP: f32 = 0.1;
+
+/// The size chosen with the wheel, and the size the mini player has now, which is smaller on
+/// a screen without room for the chosen one. Both as `f32` bits, starting at 1.
+static MINI_WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+static MINI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+pub fn mini_scale() -> f32 {
+    f32::from_bits(MINI_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn mini_wanted() -> f32 {
+    f32::from_bits(MINI_WANTED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn tidy_mini_scale(scale: f32) -> f32 {
+    if scale.is_finite() { scale.clamp(MINI_SCALE_MIN, MINI_SCALE_MAX) } else { 1.0 }
+}
+
+/// Sets the size the mini player takes next. The window itself only follows on entering it,
+/// or from the wheel.
+pub fn set_mini_scale(scale: f32) {
+    let scale = tidy_mini_scale(scale);
+    MINI_WANTED.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    MINI_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The size the mini player has on this screen, leaving the chosen one as it was.
+fn use_mini_scale(scale: f32) {
+    MINI_SCALE.store(tidy_mini_scale(scale).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The size after `notches` of the wheel (up is positive), on whole steps and within the limits.
+pub fn scaled_by_wheel(scale: f32, notches: i32) -> f32 {
+    let steps = (scale / MINI_SCALE_STEP).round() as i32 + notches;
+    (steps as f32 * MINI_SCALE_STEP).clamp(MINI_SCALE_MIN, MINI_SCALE_MAX)
+}
+
+/// The largest size up to `scale`, on whole steps, whose card fits in `room` (the screen's
+/// work area as width and height, in logical px). Never below the smallest size.
+pub fn mini_scale_to_fit(scale: f32, room: (f32, f32)) -> f32 {
+    let mut scale = tidy_mini_scale(scale);
+    while scale > MINI_SCALE_MIN + 0.001 && (MINI_WIDTH * scale > room.0 || MINI_HEIGHT * scale > room.1) {
+        scale = scaled_by_wheel(scale, -1);
+    }
+    scale
+}
 
 /// Whether a point (logical px, client area) on the mini player is somewhere to drag it by,
 /// rather than one of its buttons or the seek strip. Its pin, full size and close buttons
 /// sit in the top right corner, previous, play, next and like just right of the cover, and
-/// the seek strip runs along the bottom edge.
+/// the seek strip runs along the bottom edge. All of it grows with the window.
 pub fn is_mini_caption(x: f32, y: f32, width: f32, height: f32) -> bool {
     if x < 0.0 || y < 0.0 || x >= width || y >= height {
         return false;
     }
+    // Back to the usual size, where the layout below is measured. The smaller of the two, as
+    // the layout itself scales.
+    let scale = (width / MINI_WIDTH).min(height / MINI_HEIGHT).max(0.5);
+    let (x, y, width, height) = (x / scale, y / scale, width / scale, height / scale);
     let on_window_buttons = (8.0..36.0).contains(&y) && x >= width - 96.0;
     let on_transport = (106.0..256.0).contains(&x) && (58.0..102.0).contains(&y);
     let on_seek = y >= height - 12.0;
     !(on_window_buttons || on_transport || on_seek)
+}
+
+/// Where the mini player's window may go, in physical px: its visible card stays on the
+/// screen, and near a corner it sits in it, `margin` in from both edges. `rect` is the whole
+/// window as left, top, right and bottom; `work` is the screen's work area; `frame` is the
+/// invisible resize border at its sides and bottom, which may hang past the edge. `reach` is
+/// how close to a corner's place it has to come to go there: 0 while it is still dragged.
+pub fn snap_mini(rect: (i32, i32, i32, i32), work: (i32, i32, i32, i32), frame: (i32, i32), margin: i32, reach: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let (work_left, work_top, work_right, work_bottom) = work;
+    let (side, base) = frame;
+    let (width, height) = (right - left, bottom - top);
+    // The card, without the border.
+    let card_width = width - 2 * side;
+    let card_height = height - base;
+    let mut card_x = (left + side).clamp(work_left, (work_right - card_width).max(work_left));
+    let mut card_y = top.clamp(work_top, (work_bottom - card_height).max(work_top));
+    let corner_left = work_left + margin;
+    let corner_right = work_right - margin - card_width;
+    let corner_top = work_top + margin;
+    let corner_bottom = work_bottom - margin - card_height;
+    let near_x = [corner_left, corner_right].into_iter().filter(|at| (card_x - at).abs() <= reach).min_by_key(|at| (card_x - at).abs());
+    let near_y = [corner_top, corner_bottom].into_iter().filter(|at| (card_y - at).abs() <= reach).min_by_key(|at| (card_y - at).abs());
+    // A card too large to keep the margin in stays inside the edges all the same.
+    if let (Some(x), Some(y)) = (near_x, near_y) {
+        card_x = x.clamp(work_left, (work_right - card_width).max(work_left));
+        card_y = y.clamp(work_top, (work_bottom - card_height).max(work_top));
+    }
+    (card_x - side, card_y)
+}
+
+/// Where the mini player's window goes when it changes size, in physical px: the corner of
+/// its card nearest the screen's matching corner stays where it is, so a card in a corner
+/// stays in it. Then it is kept on the screen as `snap_mini` keeps it.
+pub fn resized_mini(rect: (i32, i32, i32, i32), size: (i32, i32), work: (i32, i32, i32, i32), frame: (i32, i32), margin: i32, reach: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let (work_left, work_top, work_right, work_bottom) = work;
+    let (width, height) = size;
+    let keep_right = (left + right) > (work_left + work_right);
+    let keep_bottom = (top + bottom) > (work_top + work_bottom);
+    let x = if keep_right { right - width } else { left };
+    let y = if keep_bottom { bottom - height } else { top };
+    snap_mini((x, y, x + width, y + height), work, frame, margin, reach)
 }
 
 /// Where the mini player's window goes, in physical px: where it was left, kept on the
@@ -195,9 +295,9 @@ mod imp {
                 HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
                 SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYCAPTION, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPOS,
-                WM_CHAR, WM_CLOSE, WM_DEADCHAR, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+                WM_CHAR, WM_CLOSE, WM_DEADCHAR, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
                 WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-                WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                WM_MOVING, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
                 WM_WINDOWPOSCHANGED, WS_MAXIMIZEBOX,
             },
         },
@@ -244,6 +344,10 @@ mod imp {
         /// Where the full window was, and whether it had a maximize button, while the mini
         /// player is out.
         static FULL_WINDOW: Cell<Option<(WINDOWPLACEMENT, bool)>> = const { Cell::new(None) };
+        /// The part of a wheel notch the mini player hasn't acted on yet.
+        static MINI_WHEEL: Cell<i32> = const { Cell::new(0) };
+        /// Whether the window is being dragged or moved from the keyboard just now.
+        static SIZE_MOVE: Cell<bool> = const { Cell::new(false) };
     }
 
     fn window() -> HWND {
@@ -589,16 +693,135 @@ mod imp {
 
     /// The invisible resize border at the window's sides and at its bottom, in physical px.
     unsafe fn resize_border(hwnd: HWND) -> (i32, i32) {
-        let dpi = GetDpiForWindow(hwnd);
+        resize_border_at(GetDpiForWindow(hwnd))
+    }
+
+    /// The same at a screen's DPI.
+    unsafe fn resize_border_at(dpi: u32) -> (i32, i32) {
         let padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
         (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padded, GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padded)
     }
 
     /// The mini player's whole window, border included, in physical px.
     unsafe fn mini_window_size(hwnd: HWND) -> (i32, i32) {
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        let (side, bottom) = resize_border(hwnd);
+        mini_window_size_at(GetDpiForWindow(hwnd))
+    }
+
+    /// The same at a screen's DPI, for a screen the window is about to go to.
+    unsafe fn mini_window_size_at(dpi: u32) -> (i32, i32) {
+        let scale = dpi as f32 / 96.0 * mini_scale();
+        let (side, bottom) = resize_border_at(dpi);
         ((MINI_WIDTH * scale).round() as i32 + side * 2, (MINI_HEIGHT * scale).round() as i32 + bottom)
+    }
+
+    unsafe fn work_area(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<(i32, i32, i32, i32)> {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(monitor, &mut info) != 0).then(|| {
+            let work = info.rcWork;
+            (work.left, work.top, work.right, work.bottom)
+        })
+    }
+
+    /// The gap a mini player in a corner keeps from the screen's edges, and how near it has
+    /// to come to its place there to go to it, in physical px.
+    unsafe fn mini_snap_lengths(hwnd: HWND) -> (i32, i32) {
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        ((16.0 * scale).round() as i32, (40.0 * scale).round() as i32)
+    }
+
+    /// A work area's width and height in the window's logical px.
+    unsafe fn room(hwnd: HWND, work: (i32, i32, i32, i32)) -> (f32, f32) {
+        room_at(GetDpiForWindow(hwnd), work)
+    }
+
+    /// The same at a screen's DPI.
+    fn room_at(dpi: u32, work: (i32, i32, i32, i32)) -> (f32, f32) {
+        let scale = (dpi as f32 / 96.0).max(0.01);
+        ((work.2 - work.0) as f32 / scale, (work.3 - work.1) as f32 / scale)
+    }
+
+    /// Whether a wheel message's pointer, in screen px, is on the card itself: the client area,
+    /// without the invisible resize border around it.
+    unsafe fn wheel_on_card(hwnd: HWND, lparam: LPARAM) -> bool {
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut point = POINT { x: signed_low_word(lparam), y: signed_high_word(lparam) };
+        GetClientRect(hwnd, &mut client) != 0
+            && ScreenToClient(hwnd, &mut point) != 0
+            && (client.left..client.right).contains(&point.x)
+            && (client.top..client.bottom).contains(&point.y)
+    }
+
+    /// One notch of the wheel makes the mini player a step larger (up) or smaller (down). It
+    /// grows only as far as its screen has room.
+    unsafe fn resize_mini(hwnd: HWND, notches: i32) {
+        let before = mini_scale();
+        let mut after = scaled_by_wheel(before, notches);
+        if notches > 0 {
+            if let Some(work) = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+                after = mini_scale_to_fit(after, room(hwnd, work)).max(before);
+            }
+        }
+        if (after - before).abs() >= 0.001 {
+            rescale_mini(hwnd, after, true);
+        }
+    }
+
+    /// Gives the mini player another size, keeping it on its screen. `save` makes it the chosen
+    /// size, kept for next time; a size a screen's room forces isn't.
+    unsafe fn rescale_mini(hwnd: HWND, after: f32, save: bool) {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        if save {
+            set_mini_scale(after);
+        } else {
+            use_mini_scale(after);
+        }
+        let (width, height) = mini_window_size(hwnd);
+        let (x, y) = match work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+            Some(work) => {
+                let (margin, reach) = mini_snap_lengths(hwnd);
+                resized_mini((rect.left, rect.top, rect.right, rect.bottom), (width, height), work, resize_border(hwnd), margin, reach)
+            }
+            None => (rect.left, rect.top),
+        };
+        SetWindowPos(hwnd, ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        update_ui(move |ui| {
+            if save {
+                ui.invoke_mini_scaled(after);
+            }
+            ui.invoke_mini_moved(x, y);
+        });
+    }
+
+    /// After a drag, which may have taken it to a screen with another scale or room: the mini
+    /// player takes the largest size up to the chosen one that fits there, and its card goes
+    /// back inside the screen.
+    unsafe fn settle_mini(hwnd: HWND) {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let Some(work) = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) else {
+            let (x, y) = (rect.left, rect.top);
+            update_ui(move |ui| ui.invoke_mini_moved(x, y));
+            return;
+        };
+        let fit = mini_scale_to_fit(mini_wanted(), room(hwnd, work));
+        if (fit - mini_scale()).abs() >= 0.001 {
+            rescale_mini(hwnd, fit, false);
+            return;
+        }
+        // Its size too: a change of scale may have left it a little off the mini player's own.
+        let (width, height) = mini_window_size(hwnd);
+        let (margin, reach) = mini_snap_lengths(hwnd);
+        let (x, y) = snap_mini((rect.left, rect.top, rect.left + width, rect.top + height), work, resize_border(hwnd), margin, reach);
+        if (x, y, width, height) != (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top) {
+            SetWindowPos(hwnd, ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        update_ui(move |ui| ui.invoke_mini_moved(x, y));
     }
 
     unsafe fn set_on_top(hwnd: HWND, on_top: bool) {
@@ -631,23 +854,36 @@ mod imp {
             }
             // Without the button, snapping it to the top of the screen or Win+Up don't maximize it.
             SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZEBOX as isize));
-            let (width, height) = mini_window_size(hwnd);
+            MINI_WHEEL.with(|wheel| wheel.set(0));
+            // The screen it was left on. The smallest card at 100% lies inside any card left at
+            // that corner, whatever its size and that screen's scale, so the full window's scale
+            // can't make it reach onto the next screen.
+            let smallest = ((MINI_WIDTH * MINI_SCALE_MIN).round() as i32, (MINI_HEIGHT * MINI_SCALE_MIN).round() as i32);
             let found = saved
-                .map(|(x, y)| MonitorFromRect(&RECT { left: x, top: y, right: x + width, bottom: y + height }, MONITOR_DEFAULTTONULL))
+                .map(|(x, y)| MonitorFromRect(&RECT { left: x, top: y, right: x + smallest.0, bottom: y + smallest.1 }, MONITOR_DEFAULTTONULL))
                 .filter(|monitor| !monitor.is_null());
             let monitor = found.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            // Sized for that screen's scale, which may not be the full window's.
+            let (mut dpi, mut _dpi_y) = (0, 0);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _dpi_y) != 0 || dpi == 0 {
+                dpi = GetDpiForWindow(hwnd);
+            }
             let mut info: MONITORINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut size = mini_window_size_at(dpi);
             let (x, y) = if GetMonitorInfoW(monitor, &mut info) != 0 {
                 let work = info.rcWork;
-                let margin = (16.0 * GetDpiForWindow(hwnd) as f32 / 96.0).round() as i32;
+                // A size chosen on a larger screen shrinks to fit this one, and stays chosen.
+                use_mini_scale(mini_scale_to_fit(mini_wanted(), room_at(dpi, (work.left, work.top, work.right, work.bottom))));
+                size = mini_window_size_at(dpi);
+                let margin = (16.0 * dpi as f32 / 96.0).round() as i32;
                 let saved = found.and(saved);
-                place_mini(saved, (work.left, work.top, work.right, work.bottom), (width, height), resize_border(hwnd), margin)
+                place_mini(saved, (work.left, work.top, work.right, work.bottom), size, resize_border_at(dpi), margin)
             } else {
                 saved.unwrap_or((0, 0))
             };
             let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            SetWindowPos(hwnd, after, x, y, width, height, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            SetWindowPos(hwnd, after, x, y, size.0, size.1, SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
         true
     }
@@ -968,13 +1204,62 @@ mod imp {
                 update_ui(|ui| ui.invoke_toggle_mini_player());
                 0
             }
-            WM_EXITSIZEMOVE if in_mini() => {
-                let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                if GetWindowRect(hwnd, &mut rect) != 0 {
-                    let (x, y) = (rect.left, rect.top);
-                    update_ui(move |ui| ui.invoke_mini_moved(x, y));
+            // Dragged, the card stays on the screen the pointer is on, or for a move from the
+            // keyboard the screen it is mostly on. It goes into a corner once it is dropped.
+            WM_MOVING if in_mini() && lparam != 0 => {
+                let rect = &mut *(lparam as *mut RECT);
+                let mut pointer = POINT { x: 0, y: 0 };
+                let on_card = GetCursorPos(&mut pointer) != 0
+                    && (rect.left..rect.right).contains(&pointer.x)
+                    && (rect.top..rect.bottom).contains(&pointer.y);
+                let monitor = if on_card { MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+                if let Some(work) = work_area(monitor) {
+                    let (margin, _) = mini_snap_lengths(hwnd);
+                    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+                    let (x, y) = snap_mini((rect.left, rect.top, rect.right, rect.bottom), work, resize_border(hwnd), margin, 0);
+                    *rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
                 }
+                1
+            }
+            // Not while it is being dragged: the drag keeps the size it started with. Nor with the
+            // pointer elsewhere: with "Scroll inactive windows" off, Windows sends the wheel to the
+            // window in focus wherever the pointer is.
+            WM_MOUSEWHEEL if in_mini() && (SIZE_MOVE.with(Cell::get) || !wheel_on_card(hwnd, lparam)) => 0,
+            WM_MOUSEWHEEL if in_mini() => {
+                // Whole notches only: a touchpad sends a notch in parts. A turn the other way
+                // starts again from nothing.
+                let delta = signed_high_word(wparam as isize);
+                let notches = MINI_WHEEL.with(|wheel| {
+                    let kept = if wheel.get().signum() * delta.signum() < 0 { 0 } else { wheel.get() };
+                    let total = kept + delta;
+                    wheel.set(total % 120);
+                    total / 120
+                });
+                if notches != 0 {
+                    resize_mini(hwnd, notches);
+                }
+                0
+            }
+            WM_ENTERSIZEMOVE => {
+                SIZE_MOVE.with(|moving| moving.set(true));
                 DefSubclassProc(hwnd, message, wparam, lparam)
+            }
+            WM_EXITSIZEMOVE => {
+                SIZE_MOVE.with(|moving| moving.set(false));
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if in_mini() {
+                    settle_mini(hwnd);
+                }
+                result
+            }
+            // Opened on a screen with another scale, or its screen's scale changed: the card
+            // fits that screen again. During a drag, the drop sees to it.
+            WM_DPICHANGED if in_mini() => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if !SIZE_MOVE.with(Cell::get) {
+                    settle_mini(hwnd);
+                }
+                result
             }
             WM_NCHITTEST => {
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
@@ -1153,6 +1438,80 @@ mod tests {
         // A screen to the left, with the taskbar at the top.
         let left_screen = (-1280, 40, 0, 1024);
         assert_eq!(place_mini(Some((-900, 0)), left_screen, size, frame, margin), (-900, 40));
+    }
+
+    #[test]
+    fn a_larger_mini_player_keeps_its_controls_where_they_are_drawn() {
+        for scale in [MINI_SCALE_MIN, 1.3, MINI_SCALE_MAX] {
+            let (width, height) = (MINI_WIDTH * scale, MINI_HEIGHT * scale);
+            let at = |x: f32, y: f32| (x * scale, y * scale);
+            let (x, y) = at(50.0, 50.0);
+            assert!(is_mini_caption(x, y, width, height), "cover at {scale}");
+            let (x, y) = at(164.0, 80.0);
+            assert!(!is_mini_caption(x, y, width, height), "play at {scale}");
+            let (x, y) = at(398.0, 20.0);
+            assert!(!is_mini_caption(x, y, width, height), "close at {scale}");
+            let (x, y) = at(340.0, 80.0);
+            assert!(is_mini_caption(x, y, width, height), "time at {scale}");
+            assert!(!is_mini_caption(50.0, height - 4.0 * scale, width, height), "seek strip at {scale}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_sizes_the_mini_player_in_steps_within_its_limits() {
+        assert!((scaled_by_wheel(1.0, 1) - 1.1).abs() < 0.001);
+        assert!((scaled_by_wheel(1.0, -2) - 0.8).abs() < 0.001);
+        assert!((scaled_by_wheel(1.0, -5) - MINI_SCALE_MIN).abs() < 0.001, "never smaller than the least");
+        assert!((scaled_by_wheel(1.5, 3) - MINI_SCALE_MAX).abs() < 0.001, "never larger than the most");
+        // A size between steps, say from an older save, lands on one.
+        assert!((scaled_by_wheel(1.04, 1) - 1.1).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_mini_player_too_large_for_its_screen_takes_the_largest_size_that_fits() {
+        // 420 by 112 at 1, so 672 wide at the largest.
+        assert!((mini_scale_to_fit(MINI_SCALE_MAX, (1920.0, 1040.0)) - MINI_SCALE_MAX).abs() < 0.001);
+        assert!((mini_scale_to_fit(MINI_SCALE_MAX, (640.0, 480.0)) - 1.5).abs() < 0.001, "630 wide fits in 640");
+        assert!((mini_scale_to_fit(1.2, (300.0, 200.0)) - MINI_SCALE_MIN).abs() < 0.001, "never below the least");
+        assert!((mini_scale_to_fit(f32::NAN, (1920.0, 1040.0)) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_dragged_mini_player_stays_on_the_screen_and_goes_into_a_corner_near_one() {
+        let work = (0, 0, 1920, 1040);
+        let (frame, margin, reach) = ((8, 8), 16, 40);
+        // A window 440 by 120, border included: its card is 424 by 112.
+        let rect = |x: i32, y: i32| (x, y, x + 440, y + 120);
+        assert_eq!(snap_mini(rect(600, 400), work, frame, margin, reach), (600, 400), "in the open it stays put");
+        assert_eq!(snap_mini(rect(-300, 400), work, frame, margin, reach), (-8, 400), "its card stops at the left edge");
+        assert_eq!(snap_mini(rect(600, 1000), work, frame, margin, reach), (600, 1040 - 112), "and at the bottom");
+        // Near the bottom right corner, it sits 16px in from both edges.
+        let corner = (1920 - 16 - 424 - 8, 1040 - 16 - 112);
+        assert_eq!(snap_mini(rect(1920 - 424 - 8 - 30, 1040 - 112 - 20), work, frame, margin, reach), corner);
+        assert_eq!(snap_mini(rect(1700, 1000), work, frame, margin, reach), corner, "dragged past it");
+        // Near one edge only, it isn't pulled anywhere.
+        assert_eq!(snap_mini(rect(800, 1040 - 112 - 20), work, frame, margin, reach), (800, 1040 - 112 - 20));
+        // Top left, on a screen to the left with the taskbar at the top.
+        let left_screen = (-1280, 40, 0, 1024);
+        assert_eq!(snap_mini(rect(-1280, 50), left_screen, frame, margin, reach), (-1280 + 16 - 8, 40 + 16));
+        // A card 630 wide on a screen 640 wide has no room for the margin: it goes as far in
+        // as it can and no further.
+        let small = (0, 0, 640, 480);
+        assert_eq!(snap_mini((0, 0, 646, 176), small, frame, margin, reach), (640 - 630 - 8, 16));
+    }
+
+    #[test]
+    fn a_mini_player_in_a_corner_stays_in_it_as_it_grows() {
+        let work = (0, 0, 1920, 1040);
+        let (frame, margin, reach) = ((8, 8), 16, 40);
+        // In the bottom right corner at the usual size, then 10% larger.
+        let (x, y) = (1920 - 16 - 424 - 8, 1040 - 16 - 112);
+        let grown = (420 * 11 / 10 + 16, 112 * 11 / 10 + 8);
+        let after = resized_mini((x, y, x + 440, y + 120), grown, work, frame, margin, reach);
+        assert_eq!(after, (1920 - 16 - (grown.0 - 16) - 8, 1040 - 16 - (grown.1 - 8)));
+        // In the top left, its top left corner stays where it is.
+        let (x, y) = (16 - 8, 16);
+        assert_eq!(resized_mini((x, y, x + 440, y + 120), grown, work, frame, margin, reach), (x, y));
     }
 
     #[test]

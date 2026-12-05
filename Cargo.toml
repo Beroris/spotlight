@@ -12,6 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+# The listening log: local dates for its months and years, and its file is gzipped. Both are
+# already built for Slint and librespot.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
 axum = "0.7"
 base64 = "0.22"
 dirs = "5"
