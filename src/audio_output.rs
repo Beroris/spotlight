@@ -672,7 +672,7 @@ impl HighQualitySink {
             return false;
         }
         // The player has moved, so this is from the new place. Waiting for the app to hear
-        // of it instead would drop real music, about ten times faster than it plays.
+        // of it instead would drop real music from there.
         if player_position_generation() != SKIP_FROM_POSITION.load(Ordering::SeqCst) {
             end_skip();
             return false;
