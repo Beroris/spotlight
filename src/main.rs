@@ -8248,8 +8248,14 @@ fn clear_now_playing(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
 /// held the way one left from last time is: paused where it was, with Next up, shuffle and
 /// repeat, and play carries on from there on this PC. False when the bar holds no song.
 fn park_now_playing(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> bool {
+    // This PC's own player is playing and says so itself: that is no paused song, whatever
+    // Spotify reports or doesn't.
+    let playing_here = own_player_is_playing(&state.lock().unwrap());
+    if playing_here {
+        return false;
+    }
     let Some(left_off) = left_off_now(state) else { return false };
-    let position = left_off.position_ms.clamp(0, left_off.track.duration_ms.max(0));
+    let position = parked_position(left_off.position_ms, left_off.track.duration_ms);
     let title = left_off.track.name.clone();
     {
         let mut guard = state.lock().unwrap();
@@ -8270,6 +8276,18 @@ fn park_now_playing(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> bool {
     now_playing_changed(ui, state);
     true
 }
+
+/// Where in the song a kept song is held. One that had played to its end, as the last song
+/// does when the music runs out, starts from the top: held at its last moment, play would end
+/// it at once.
+fn parked_position(position_ms: i32, duration_ms: i32) -> i32 {
+    let duration = duration_ms.max(0);
+    let position = position_ms.clamp(0, duration);
+    if duration > 0 && position >= duration - PARKED_AT_THE_END_MS { 0 } else { position }
+}
+
+/// How close to its end a song counts as played to the end, when it is kept.
+const PARKED_AT_THE_END_MS: i32 = 1500;
 
 /// Whether this PC's own player is the active device and playing, by its own word.
 fn own_player_is_playing(guard: &AppState) -> bool {
@@ -8389,8 +8407,14 @@ fn apply_playback_to_ui(
 
     let Some(track) = playback.item else {
         let parked = state.lock().unwrap().parked.is_some();
-        if !parked && !should_preserve_missing_playback(state) && !park_now_playing(ui, state) {
-            clear_now_playing(ui, state);
+        if !parked && !should_preserve_missing_playback(state) {
+            // Something that is no song plays on another device, a podcast or an advert, which
+            // Spotify reports as playing with no song. That isn't a paused song to keep: play
+            // would start the old song here over what is playing there.
+            let kept = !playback.is_playing && park_now_playing(ui, state);
+            if !kept {
+                clear_now_playing(ui, state);
+            }
         }
         return;
     };
@@ -12679,6 +12703,16 @@ mod this_pc_as_a_device_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_song_that_had_played_out_starts_from_the_top() {
+        assert_eq!(parked_position(83_000, 200_000), 83_000);
+        assert_eq!(parked_position(-5, 200_000), 0);
+        assert_eq!(parked_position(198_499, 200_000), 198_499);
+        assert_eq!(parked_position(198_500, 200_000), 0, "its last moments");
+        assert_eq!(parked_position(250_000, 200_000), 0, "past its end");
+        assert_eq!(parked_position(40_000, 0), 0, "a song of unknown length");
+    }
 
     #[test]
     fn saved_songs_are_counted_and_described() {
