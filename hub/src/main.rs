@@ -2,7 +2,7 @@
 //! Spotlight, so "Your year" counts the phone, the laptop and the PC together.
 //!
 //! Each Spotlight sends its own log every so often and gets back the logs of all of them,
-//! joined. A play is known by when it began and which song it was, so sending the same log
+//! joined, with each device's own plays beside them. A play is known by when it began and which song it was, so sending the same log
 //! twice changes nothing, and nothing is ever taken out. A copy of everything is set aside
 //! each day, and with `--mirror` every log is also sent on to a second hub.
 
@@ -216,14 +216,19 @@ fn take(hub: &Hub, account: &str, device: &str, sent: Log) -> std::io::Result<Ve
         hub.unsent.store(true, Ordering::Relaxed);
         println!("{account}/{device}: {} plays", kept.plays());
     }
+    let mut devices = vec![kept.as_device(device)];
     let mut all = kept;
     for other in fs::read_dir(&folder)?.flatten().map(|entry| entry.path()) {
-        if other != path && other.to_string_lossy().ends_with(".json.gz") {
+        let Some(name) = other.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".json.gz")) else { continue };
+        if other != path {
             if let Some(log) = fs::read(&other).ok().and_then(|bytes| Log::unpack(&bytes)) {
+                devices.push(log.as_device(name));
                 all.take_in(&log);
             }
         }
     }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    all.set_devices(devices);
     all.pack()
 }
 
@@ -342,6 +347,8 @@ mod tests {
         assert_eq!(all.plays(), 4);
         assert_eq!(all.began(), vec![50, 100, 300, 900]);
         assert_eq!(all.songs(), 3);
+        // And which device played what.
+        assert_eq!(all.devices(), vec![("pc".to_string(), 2), ("phone".to_string(), 2)]);
         // The same log again, and a longer listen of one play.
         hub.unsent.store(false, Ordering::Relaxed);
         take(&hub, "me", "pc", pc).unwrap();

@@ -2761,8 +2761,10 @@ fn bind_callbacks(
                     }
                     let account = account.clone();
                     let now_s = history::now_ms() / 1000;
+                    let own_device = hub.as_ref().map(|hub| hub.device.clone());
                     let shown = tokio::task::spawn_blocking(move || {
-                        let mut shown = year_numbers(&listening::load(account.as_deref()), choice, now_s, &listening::local_date);
+                        let log = listening::load(account.as_deref(), own_device.as_deref());
+                        let mut shown = year_numbers(&log, choice, now_s, &listening::local_date);
                         shown.every_device = every_device;
                         shown
                     })
@@ -4676,6 +4678,38 @@ fn listened_text(seconds: u64) -> String {
     }
 }
 
+/// A device's name on the hub as people would write it: "SpotlightPC-7545fe" is "Spotlight PC",
+/// "SeansiPhone-1a2b3c" is "Seans iPhone". This computer has no name there.
+fn hub_device_label(name: &str) -> String {
+    if name.is_empty() {
+        return "This computer".to_string();
+    }
+    // The few letters each Spotlight adds so two devices called the same stay apart.
+    let name = match name.rsplit_once('-') {
+        Some((name, own)) if !name.is_empty() && own.len() == 6 && own.chars().all(|letter| letter.is_ascii_hexdigit()) => name,
+        _ => name,
+    };
+    if let Some(rest) = name.strip_prefix("ListenBrainz") {
+        return if rest.trim_matches(['-', '_']).is_empty() { "ListenBrainz".to_string() } else { "Brought in from ListenBrainz".to_string() };
+    }
+    let letters: Vec<char> = name.chars().map(|letter| if letter == '-' || letter == '_' { ' ' } else { letter }).collect();
+    let mut label = String::with_capacity(letters.len() + 4);
+    for (index, &letter) in letters.iter().enumerate() {
+        let before = index.checked_sub(1).map(|at| letters[at]);
+        let after = letters.get(index + 1).copied();
+        // A word starts at a capital after a small letter, except Apple's "iPhone", which starts
+        // at its "i".
+        let small_before = before.is_some_and(|before| before.is_ascii_lowercase() || before.is_ascii_digit());
+        let apple_i = letter == 'i' && after.is_some_and(|after| after.is_ascii_uppercase()) && small_before;
+        let capital = letter.is_ascii_uppercase() && small_before && before != Some('i');
+        if apple_i || capital {
+            label.push(' ');
+        }
+        label.push(letter);
+    }
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn plays_text(plays: u32) -> String {
     if plays == 1 { "1 play".to_string() } else { format!("{} plays", grouped(plays as u64)) }
 }
@@ -4720,6 +4754,22 @@ fn paint_year(ui: &AppWindow) {
         let fullest = summary.months.iter().copied().max().unwrap_or(0);
         let months = if fullest == 0 { Vec::new() } else { summary.months.iter().map(|month| *month as f32 / fullest as f32).collect() };
         ui.set_year_months(ModelRc::from(Rc::new(VecModel::from(months))));
+        // Worth showing only when more than one device played.
+        let most = summary.devices.first().map_or(0, |device| device.listened_s.max(1));
+        let devices = if summary.devices.len() < 2 {
+            Vec::new()
+        } else {
+            summary
+                .devices
+                .iter()
+                .map(|device| YearDevice {
+                    name: hub_device_label(&device.name).into(),
+                    figure: format!("{} · {}", listened_text(device.listened_s), plays_text(device.plays)).into(),
+                    share: device.listened_s as f32 / most as f32,
+                })
+                .collect()
+        };
+        ui.set_year_devices(ModelRc::from(Rc::new(VecModel::from(devices))));
         ui.set_year_note(
             shown
                 .since_s
@@ -12297,6 +12347,13 @@ mod your_year_tests {
         assert_eq!(listened_text(42 * 60 + 59), "42 min");
         assert_eq!(listened_text(3 * 3600), "3 h");
         assert_eq!(listened_text(3 * 3600 + 12 * 60), "3 h 12 min");
+        assert_eq!(hub_device_label(""), "This computer");
+        assert_eq!(hub_device_label("SpotlightPC-7545fe"), "Spotlight PC");
+        assert_eq!(hub_device_label("SeansiPhone-1a2b3c"), "Seans iPhone");
+        assert_eq!(hub_device_label("iPhone-1a2b3c"), "iPhone");
+        assert_eq!(hub_device_label("MacBookPro-abcdef"), "Mac Book Pro");
+        assert_eq!(hub_device_label("ListenBrainz-import"), "Brought in from ListenBrainz");
+        assert_eq!(hub_device_label("mia-laptop"), "mia laptop");
         assert_eq!(plays_text(1), "1 play");
         assert_eq!(plays_text(1_200), "1,200 plays");
     }

@@ -37,6 +37,18 @@ pub struct Log {
     /// Oldest first.
     #[serde(default)]
     plays: Vec<Play>,
+    /// Each device's own plays (when each began, seconds heard), as the hub gives them, with
+    /// this computer's under no name. Only in a log that `load` joined; never written here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    devices: Vec<DevicePlays>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DevicePlays {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    plays: Vec<(i64, u32)>,
 }
 
 /// Held while a log is read and written back, so two changes can't cross.
@@ -210,6 +222,21 @@ impl Log {
         }
         summary.songs = by_song.len() as u32;
 
+        // How much each device played. A device that played nothing in the year isn't named.
+        for device in &self.devices {
+            let mut tally = DeviceTally { name: device.name.clone(), plays: 0, listened_s: 0 };
+            for &(began_s, listened_s) in &device.plays {
+                if year.is_none_or(|year| year == date(began_s).0) {
+                    tally.plays += 1;
+                    tally.listened_s += listened_s as u64;
+                }
+            }
+            if tally.plays > 0 {
+                summary.devices.push(tally);
+            }
+        }
+        summary.devices.sort_by(|a, b| (b.listened_s, b.plays).cmp(&(a.listened_s, a.plays)).then_with(|| a.name.cmp(&b.name)));
+
         // An artist's or an album's picture is the cover of its most played song.
         struct Group {
             tally: Tally,
@@ -309,6 +336,16 @@ pub struct Summary {
     pub top_albums: Vec<Entry>,
     /// Seconds listened in each month of the year, January first. Nothing for all time.
     pub months: [u64; 12],
+    /// Each device that played something, most listened first. Only with a hub's copy.
+    pub devices: Vec<DeviceTally>,
+}
+
+/// How much one device played. This computer has no name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceTally {
+    pub name: String,
+    pub plays: u32,
+    pub listened_s: u64,
 }
 
 /// The year and month (1 to 12) of a time, where this computer is.
@@ -341,15 +378,23 @@ fn hub_copy(account: &str) -> Result<PathBuf> {
 }
 
 /// Everything `account` played here, and on its other devices if a hub joins them.
-pub fn load(account: Option<&str>) -> Log {
+/// `own_device` is what the hub knows this computer by: its plays there are replaced by the
+/// ones here, which are newer.
+pub fn load(account: Option<&str>, own_device: Option<&str>) -> Log {
     let _files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(account) = account {
         let _ = claim(account);
     }
     let mut log = path(account).map(|path| read(&path)).unwrap_or_default();
     let everywhere = account.and_then(|account| hub_copy(account).ok()).and_then(|path| fs::read(path).ok()).and_then(|bytes| unpack(&bytes));
-    if let Some(everywhere) = everywhere {
+    if let Some(mut everywhere) = everywhere {
+        let mut devices: Vec<DevicePlays> = std::mem::take(&mut everywhere.devices)
+            .into_iter()
+            .filter(|device| !device.name.is_empty() && Some(device.name.as_str()) != own_device)
+            .collect();
+        devices.push(DevicePlays { name: String::new(), plays: log.plays.iter().map(|play| (play.0, play.2)).collect() });
         log.take_in(everywhere);
+        log.devices = devices;
     }
     log
 }
@@ -462,6 +507,24 @@ mod tests {
         here.take_in(unpack(&packed).unwrap());
         assert_eq!(here, before);
         assert!(unpack(b"not a log").is_none());
+    }
+
+    #[test]
+    fn a_summary_says_how_much_each_device_played_in_the_year() {
+        let mut log = Log::default();
+        let a = song("a", "A", &["One"], "First");
+        log.hear(&heard(&a, 10, 30));
+        log.devices = vec![
+            DevicePlays { name: "phone".into(), plays: vec![(20, 100), (30, 50), (1300, 70)] },
+            DevicePlays { name: String::new(), plays: vec![(10, 30)] },
+            DevicePlays { name: "laptop".into(), plays: vec![(1400, 10)] },
+        ];
+        let tally = |name: &str, plays, listened_s| DeviceTally { name: name.into(), plays, listened_s };
+        assert_eq!(log.summary(Some(2026), &date).devices, vec![tally("phone", 2, 150), tally("", 1, 30)]);
+        assert_eq!(log.summary(None, &date).devices, vec![tally("phone", 3, 220), tally("", 1, 30), tally("laptop", 1, 10)]);
+        // Kept out of what is written.
+        let written = unpack(&pack(&Log { devices: Vec::new(), ..log.clone() }).unwrap()).unwrap();
+        assert!(written.devices.is_empty());
     }
 
     fn song(uri: &str, name: &str, artists: &[&str], album: &str) -> FullTrack {

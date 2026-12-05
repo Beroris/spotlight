@@ -39,6 +39,15 @@ export struct YearEntry {
     art: image,
 }
 
+// One device's share of "Your year".
+export struct YearDevice {
+    name: string,
+    // How long, and how many songs, in words.
+    figure: string,
+    // Its time against the device that played most, 0 to 1.
+    share: float,
+}
+
 export struct SearchSuggestion {
     title: string,
     subtitle: string,
@@ -3205,6 +3214,68 @@ component YearList inherits Rectangle {
     }
 }
 
+// How much each device played: its name and time, over a bar as long as its share of the
+// device that played most.
+component YearDevices inherits Rectangle {
+    in property <string> heading;
+    in property <[YearDevice]> devices;
+    Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        text: root.heading;
+        color: AppTheme.text;
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: -0.2px;
+        overflow: elide;
+    }
+    for device[i] in root.devices : Rectangle {
+        x: 0px;
+        y: 44px + i * 52px;
+        width: parent.width;
+        height: 52px;
+        amount := Text {
+            x: parent.width - self.width;
+            y: 0px;
+            height: 22px;
+            text: device.figure;
+            color: AppTheme.subtle-text;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 0px;
+            y: 0px;
+            width: parent.width - amount.width - 16px;
+            // Roomier than the words are tall: a line that doesn't fit its box whole isn't drawn.
+            height: 22px;
+            text: device.name;
+            color: AppTheme.text;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            x: 0px;
+            y: 28px;
+            width: parent.width;
+            height: 4px;
+            border-radius: 2px;
+            background: AppTheme.text.with-alpha(0.1);
+        }
+        Rectangle {
+            x: 0px;
+            y: 28px;
+            width: max(4px, round(parent.width * device.share / 1px) * 1px);
+            height: 4px;
+            border-radius: 2px;
+            background: AppTheme.text.with-alpha(device.share >= 1 ? 0.6 : 0.26);
+        }
+    }
+}
+
 // The year month by month: a bar for each, as tall as its share of the fullest month.
 component YearMonths inherits Rectangle {
     in property <string> heading;
@@ -3617,6 +3688,8 @@ export component AppWindow inherits Window {
     in-out property <[YearEntry]> year_top_albums: [];
     // Twelve, or none for all time.
     in-out property <[float]> year_months: [];
+    // Each device's share, when more than one played. Only with a home hub.
+    in-out property <[YearDevice]> year_devices: [];
     in-out property <string> year_note: "";
     // Asked for the numbers of one of year_choices.
     callback year_wanted(int);
@@ -4201,7 +4274,7 @@ export component AppWindow inherits Window {
         }
     }
     function home-clicked() {
-        if (root.signed_in && root.show_home && !root.show_settings && !root.stage_open && !root.lyrics_open) {
+        if (root.signed_in && root.show_home && !root.year_open && !root.show_settings && !root.stage_open && !root.lyrics_open) {
             // Back to the top, as a Home button does, and nothing rises or fades. Rows that arrive on
             // an empty page still come in as usual. A new list reached from further down could open on
             // a different section, since the list can only estimate where the old place was.
@@ -5303,7 +5376,11 @@ export component AppWindow inherits Window {
                                     property <length> artists-y: self.wide ? self.lists-y : self.lists-y + self.songs-h + 32px;
                                     property <length> second-row-y: self.wide ? self.lists-y + max(self.songs-h, self.artists-h) + 36px : self.artists-y + self.artists-h + 32px;
                                     property <length> months-y: self.wide ? self.second-row-y : self.second-row-y + self.albums-h + 32px;
-                                    property <length> note-y: (self.wide ? self.second-row-y + max(self.albums-h, self.months-h) : self.months-y + self.months-h) + 28px;
+                                    property <length> devices-h: root.year_devices.length > 0 ? 44px + root.year_devices.length * 52px : 0px;
+                                    // Under the months, or in their place for all time, which has none.
+                                    property <length> devices-y: self.months-y + (self.months-h > 0 ? self.months-h + 32px : 0px);
+                                    property <length> right-h: self.months-h + (self.devices-h > 0 && self.months-h > 0 ? 32px : 0px) + self.devices-h;
+                                    property <length> note-y: (self.wide ? self.second-row-y + max(self.albums-h, self.right-h) : self.months-y + self.right-h) + 28px;
                                     // Another year starts from its top.
                                     property <int> choice: root.year_choice;
                                     changed choice => { self.viewport-y = 0px; }
@@ -5402,6 +5479,14 @@ export component AppWindow inherits Window {
                                             height: year-page.months-h;
                                             heading: "Month by month";
                                             shares: root.year_months;
+                                        }
+                                        if root.year_devices.length > 0 : YearDevices {
+                                            x: year-page.second-x;
+                                            y: year-page.devices-y;
+                                            width: min(year-page.column, 520px);
+                                            height: year-page.devices-h;
+                                            heading: "By device";
+                                            devices: root.year_devices;
                                         }
                                         Text {
                                             x: year-page.side;
