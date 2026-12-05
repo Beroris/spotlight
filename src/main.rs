@@ -8206,6 +8206,35 @@ fn clear_now_playing(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     reset_album_art_to_logo(ui, state);
 }
 
+/// Keeps the song in the player bar when Spotify stops saying anything about it, which it does
+/// once music has sat paused for a while, or when the device that had it drops away. Before,
+/// the bar and Next up went empty until play was pressed (owner, 2026-12-05). The song is now
+/// held the way one left from last time is: paused where it was, with Next up, shuffle and
+/// repeat, and play carries on from there on this PC. False when the bar holds no song.
+fn park_now_playing(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> bool {
+    let Some(left_off) = left_off_now(state) else { return false };
+    let position = left_off.position_ms.clamp(0, left_off.track.duration_ms.max(0));
+    let title = left_off.track.name.clone();
+    {
+        let mut guard = state.lock().unwrap();
+        guard.playback_clock.sync(position, left_off.track.duration_ms, false);
+        guard.queue_override_tracks = left_off.upcoming.clone();
+        guard.queue_override_active = true;
+        guard.missing_playback_since = None;
+        guard.optimistic_track_uri = None;
+        guard.optimistic_track_until = None;
+        guard.parked = Some(left_off::LeftOff { position_ms: position, ..left_off });
+    }
+    file_log(&format!("Spotify no longer reports any music. Kept \"{title}\" in the player bar, paused where it was."));
+    ui.set_is_playing(false);
+    // It is on no device now, and play starts it on this one.
+    ui.set_playing_device_name("".into());
+    show_progress(ui, position);
+    repaint_queue(ui, state);
+    now_playing_changed(ui, state);
+    true
+}
+
 /// Whether this PC's own player is the active device and playing, by its own word.
 fn own_player_is_playing(guard: &AppState) -> bool {
     guard.local_is_active() && guard.local_playing
@@ -8234,6 +8263,11 @@ fn apply_playback_to_ui(
             return;
         }
         if should_preserve_missing_playback(state) {
+            ui.set_connection_status("Connected".into());
+            return;
+        }
+        // Spotify forgets music that has sat paused for a while. The song stays where it was.
+        if park_now_playing(ui, state) {
             ui.set_connection_status("Connected".into());
             return;
         }
@@ -8318,7 +8352,8 @@ fn apply_playback_to_ui(
     }
 
     let Some(track) = playback.item else {
-        if state.lock().unwrap().parked.is_none() && !should_preserve_missing_playback(state) {
+        let parked = state.lock().unwrap().parked.is_some();
+        if !parked && !should_preserve_missing_playback(state) && !park_now_playing(ui, state) {
             clear_now_playing(ui, state);
         }
         return;
