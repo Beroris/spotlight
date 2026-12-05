@@ -1102,10 +1102,9 @@ impl SpircTask {
             SpircCommand::Prev => self.handle_prev()?,
             SpircCommand::Next => {
                 if self.handle_next_pressed(None)? {
-                    // The app went quiet for the next song when the button was pressed and
-                    // only a move in the music ends that, so the song is put where it is.
-                    let at = self.position();
-                    self.handle_seek(at);
+                    // The app went quiet for the next song when the button was pressed, and
+                    // waits to hear where the music went. It is told the song goes on.
+                    crate::playback::player::a_skip_moved_nothing();
                 }
             }
             SpircCommand::VolumeUp => self.handle_volume_up(),

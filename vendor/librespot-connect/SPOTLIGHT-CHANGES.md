@@ -276,9 +276,11 @@ Now:
   - `handle_next_pressed` passes over a press of Next when nothing is left to move on to
     while the similar songs are still on their way, as in the moment after one song was put
     on. Before, the music stopped and the songs arrived to a silent player.
-    A press made in the app is answered with a seek to where the song is: the app drops
-    its sound for the next song at the press, and only a load or a seek ends that. "Repeat
-    this song" goes off, as Next always does.
+    The app drops its sound for the next song at the press and waits for the player to
+    move, so a press made in the app is answered with `a_skip_moved_nothing` (in
+    librespot-playback), which counts as the move: the song goes on with what was dropped
+    at the press missing, a fraction of a second. "Repeat this song" goes off, as Next
+    always does.
   - Taking every song off what comes up (`SetUpcoming`) lets go of similar songs still
     being asked for, which would have put songs back.
   - `handle_transfer` asks for them when a plain list came over near its end: the ones the

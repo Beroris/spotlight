@@ -112,6 +112,13 @@ static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// place, so the sink can tell what to drop without waiting for the event to be read.
 pub static POSITION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Spotlight: a skip that was asked for moves nothing, and the song playing goes on. The sink
+/// dropped what it held when the skip was asked for and drops what comes until the player
+/// moves, so this counts as the move: what is handed to it from here on is to be heard.
+pub fn a_skip_moved_nothing() {
+    POSITION_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
 enum PlayerCommand {
     Load {
         track_id: SpotifyUri,
