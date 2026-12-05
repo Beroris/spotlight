@@ -273,10 +273,9 @@ Now:
   - `Spirc::playing_a_similar_song` tells the app that a similar song is playing. Spotify
     takes no shuffle or repeat meanwhile (`update_restrictions`, unchanged), and the app
     says so instead of sending a command that is turned down.
-  - `handle_next` waits when nothing is left to move on to while the similar songs are
-    still being asked for, as right after one song was put on, and
-    `move_on_now_the_answer_is_in` moves on once they are in, or ends the music when none
-    came. Before, the music stopped and the songs arrived to a silent player.
+  - `handle_next_pressed` passes over a press of Next when nothing is left to move on to
+    while the similar songs are still on their way, as in the moment after one song was put
+    on. Before, the music stopped and the songs arrived to a silent player.
   - Taking every song off what comes up (`SetUpcoming`) lets go of similar songs still
     being asked for, which would have put songs back.
   - `handle_transfer` asks for them when a plain list came over near its end: the ones the
