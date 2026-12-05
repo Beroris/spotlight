@@ -66,32 +66,33 @@ export global AppTheme {
     // pixels. At 125% or 150% the layout puts things on half pixels, so those scales
     // draw directly: sharp, at a higher CPU cost.
     in-out property <bool> can-cache: true;
-    in-out property <color> window-bg: #121214;
-    in-out property <color> card-bg: #18181b;
+    // The dark theme's grays are pure: red, green and blue alike, with no cool lean.
+    in-out property <color> window-bg: #121212;
+    in-out property <color> card-bg: #181818;
     in-out property <color> panel: #ffffff0d;
     in-out property <color> focus-ring: #ffffff3c;
-    in-out property <color> elevated-bg: #212125;
-    in-out property <color> border: #242429;
-    in-out property <color> hover-bg: #1f1f23;
-    in-out property <color> active-bg: #2c2c32;
-    in-out property <color> selected-bg: #28282e;
-    in-out property <color> pressed-bg: #323238;
-    in-out property <color> button-bg: #1e1e21;
-    in-out property <color> disabled-bg: #161618;
-    in-out property <color> disabled-border: #242429;
-    in-out property <color> text: #f5f5f7;
-    in-out property <color> secondary-text: #cdcdd2;
-    in-out property <color> subtle-text: #a0a0a8;
-    in-out property <color> muted-text: #76767e;
+    in-out property <color> elevated-bg: #212121;
+    in-out property <color> border: #242424;
+    in-out property <color> hover-bg: #1f1f1f;
+    in-out property <color> active-bg: #2c2c2c;
+    in-out property <color> selected-bg: #282828;
+    in-out property <color> pressed-bg: #323232;
+    in-out property <color> button-bg: #1e1e1e;
+    in-out property <color> disabled-bg: #161616;
+    in-out property <color> disabled-border: #242424;
+    in-out property <color> text: #f5f5f5;
+    in-out property <color> secondary-text: #cdcdcd;
+    in-out property <color> subtle-text: #a0a0a0;
+    in-out property <color> muted-text: #767676;
     in-out property <color> accent: #1ed760;
     in-out property <color> on-accent: #000000;
     in-out property <color> accent-soft: #1ed76028;
     in-out property <color> accent-border: #1ed7606e;
-    in-out property <color> track-bg: #3e3e44;
-    in-out property <color> control-fg: #f5f5f7;
+    in-out property <color> track-bg: #3e3e3e;
+    in-out property <color> control-fg: #f5f5f5;
     in-out property <color> warning: #f5a524;
     in-out property <color> danger: #e5484d;
-    in-out property <color> ambient: #18181b;
+    in-out property <color> ambient: #181818;
     in-out property <color> on-ambient: #ffffffe6;
     in-out property <color> on-ambient-soft: #ffffffa6;
     in-out property <bool> is-light: false;
@@ -193,8 +194,9 @@ component BarSurface inherits Rectangle {
     property <bool> glass: root.look == "Glass";
     // An island sits straight on the page, with no fade under it, so it has to hide more of it.
     property <bool> island: root.full-width > self.width + 1px;
-    // A gray with no color of its own. Without the blur it is all that hides the page.
-    property <color> pane: AppTheme.is-light ? #ffffff : (root.blurred ? #232328 : (root.docked ? #1c1c20 : #26262b));
+    // A pure gray with no color of its own, not even a cool lean. Without the blur it is all
+    // that hides the page.
+    property <color> pane: AppTheme.is-light ? #ffffff : (root.blurred ? #232323 : (root.docked ? #1c1c1c : #262626));
     // Smoked is plain, and so is the frosted look with album colors off.
     property <bool> plain: root.look == "Smoked" || (AppTheme.flat && !root.glass);
     // How much of the page each look hides. A docked bar has the page straight behind it,
@@ -1303,7 +1305,7 @@ component MiniWindow inherits Rectangle {
     property <color> ink: root.light ? #000000 : #ffffff;
     property <color> bar-ink: root.ink.with-alpha(root.light ? 0.5 : 0.6);
 
-    background: root.light ? #f1f1f3 : #0e0e10;
+    background: root.light ? #f1f1f3 : #0e0e0e;
 
     Rectangle {
         x: 6px;

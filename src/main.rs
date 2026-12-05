@@ -1369,7 +1369,7 @@ fn apply_theme_to_ui(ui: &AppWindow) {
     // A white accent would vanish on light surfaces; it becomes its inverse.
     let mono_on_light = light && ui.get_accent_color() == "White";
     let accent = if mono_on_light { rgb(24, 24, 27) } else { accent };
-    AppTheme::get(ui).set_on_accent(if mono_on_light { rgb(250, 250, 250) } else { rgb(11, 11, 12) });
+    AppTheme::get(ui).set_on_accent(if mono_on_light { rgb(250, 250, 250) } else { rgb(11, 11, 11) });
     let theme = AppTheme::get(ui);
     theme.set_reduce_motion(ui.get_reduce_animations());
     window_chrome::set_smooth_scrolling(!ui.get_reduce_animations());
@@ -1387,8 +1387,8 @@ fn apply_theme_to_ui(ui: &AppWindow) {
     } else {
         theme.set_window_bg(rgb(DARK_WINDOW.0, DARK_WINDOW.1, DARK_WINDOW.2));
         theme.set_panel(ink(13));
-        theme.set_card_bg(rgb(24, 24, 27));
-        theme.set_elevated_bg(rgb(36, 36, 40));
+        theme.set_card_bg(rgb(24, 24, 24));
+        theme.set_elevated_bg(rgb(36, 36, 36));
     }
     theme.set_border(ink(if light { 26 } else { 20 }));
     theme.set_hover_bg(ink(if light { 12 } else { 16 }));
@@ -1398,13 +1398,13 @@ fn apply_theme_to_ui(ui: &AppWindow) {
     theme.set_button_bg(ink(if light { 14 } else { 22 }));
     theme.set_disabled_bg(ink(8));
     theme.set_disabled_border(ink(20));
-    theme.set_text(if light { rgb(18, 18, 20) } else { rgb(246, 246, 248) });
+    theme.set_text(if light { rgb(18, 18, 20) } else { rgb(246, 246, 246) });
     theme.set_secondary_text(ink(if light { 190 } else { 200 }));
     // The faintest text still reads at about 4.5:1 on the plain background.
     theme.set_subtle_text(ink(if light { 160 } else { 158 }));
     theme.set_muted_text(ink(if light { 140 } else { 128 }));
     theme.set_track_bg(ink(if light { 40 } else { 56 }));
-    theme.set_control_fg(if light { rgb(18, 18, 20) } else { rgb(246, 246, 248) });
+    theme.set_control_fg(if light { rgb(18, 18, 20) } else { rgb(246, 246, 246) });
     theme.set_focus_ring(ink(if light { 70 } else { 60 }));
     // Text on the album-tinted panel, and the tint itself, follow the theme.
     let (ink, faint) = if light { (rgb(0, 0, 0), 150) } else { (rgb(255, 255, 255), 170) };
@@ -5745,8 +5745,9 @@ fn show_toast(ui: &AppWindow, message: &str, is_error: bool) {
     });
 }
 
-/// The dark window's own colour.
-const DARK_WINDOW: (u8, u8, u8) = (12, 12, 14);
+/// The dark window's own colour: a pure gray, as every gray of the dark theme is. They leaned
+/// blue once, which showed most on the player bar (owner, 2026-12-05).
+const DARK_WINDOW: (u8, u8, u8) = (12, 12, 12);
 /// How much of the album's colour the dark window takes. In full it outweighed the covers on
 /// the page (owner, 2026-12-05). The light window's tint is pale as it is and stays whole.
 const DARK_TINT: f32 = 0.69;
@@ -5832,7 +5833,7 @@ fn bar_backdrop_from_image(image: &slint::Image, light: bool) -> Option<slint::I
         }
         let (r, g, b) = (linear_to_srgb(sum[0] / total), linear_to_srgb(sum[1] / total), linear_to_srgb(sum[2] / total));
         // Smoked over: mostly the theme's own surface, with the cover showing through it.
-        let (base, keep) = if light { ([0.965f32, 0.965, 0.975], 0.30) } else { ([0.051f32, 0.047, 0.067], 0.30) };
+        let (base, keep) = if light { ([0.965f32, 0.965, 0.975], 0.30) } else { ([0.049f32, 0.049, 0.049], 0.30) };
         let mixed = (base[0] + (r - base[0]) * keep, base[1] + (g - base[1]) * keep, base[2] + (b - base[2]) * keep);
         let (r, g, b) = bar_brightness(mixed, light);
         row.extend_from_slice(&[(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, 255]);
