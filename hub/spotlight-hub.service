@@ -1,0 +1,15 @@
+# A user service: copy to ~/.config/systemd/user/, then
+#   systemctl --user enable --now spotlight-hub
+#   loginctl enable-linger "$USER"      (so it runs while nobody is signed in)
+[Unit]
+Description=Spotlight hub: every device's listening log in one place
+After=network-online.target
+
+[Service]
+# Add  --mirror 'http://other-computer:4127/#its-key'  to keep a second copy on another hub.
+ExecStart=%h/.local/bin/spotlight-hub
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
