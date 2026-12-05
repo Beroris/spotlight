@@ -103,20 +103,10 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
 ## A hub at home
 
 Your year counts the computer it runs on. To count every device together, run the small
-`spotlight-hub` program on one computer at home that stays on. It's in this repository's
-`hub` folder and needs only a Rust toolchain:
-
-```sh
-cd hub
-cargo build --release
-target/release/spotlight-hub
-```
-
-It prints a link. Paste it into Settings → Account → Home hub on each device, and each one
-sends its plays to the hub and gets everyone's back. `spotlight-hub --link` prints the link
-again. The hub listens on port 4127 over plain HTTP, so keep it on your home network. It sets a
-copy of everything aside each day, and `--mirror LINK` sends every log on to a second hub.
-`hub/spotlight-hub.service` runs it as a user service on Linux.
+`spotlight-hub` program on one computer at home that stays on. Each Spotlight sends its plays
+there and gets everyone's back, and nothing leaves your home network. It isn't in the
+downloads: it's in this repository's `hub` folder and you build it yourself.
+[A hub at home](docs/home-hub.md) has the steps and what it keeps.
 
 ## Build from source
 

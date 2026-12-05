@@ -70,7 +70,7 @@ pub fn load_config() -> Result<AppConfig> {
 /// What this computer is called among Spotify's devices, until it's given another name.
 const DEVICE_NAME: &str = if cfg!(target_os = "macos") { "Spotlight Mac" } else { "Spotlight PC" };
 
-/// On Linux the name carries the computer's own, as in "Spotlight Mia", so that it can't be
+/// On Linux the name carries the computer's own, as in "Spotlight Laptop", so that it can't be
 /// taken for the "Spotlight PC" in the same account's list.
 fn device_name() -> String {
     if cfg!(target_os = "linux") {
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_linux_device_is_named_after_its_computer() {
-        assert_eq!(device_name_for("Mia\n"), "Spotlight Mia");
+        assert_eq!(device_name_for("Laptop\n"), "Spotlight Laptop");
         assert_eq!(device_name_for("desk.home.example"), "Spotlight desk");
         assert_eq!(device_name_for(""), "Spotlight Linux");
         assert_eq!(device_name_for("localhost"), "Spotlight Linux");

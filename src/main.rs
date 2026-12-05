@@ -12246,9 +12246,9 @@ mod your_year_tests {
 
     #[test]
     fn the_hub_row_and_the_pages_last_line_say_which_devices_count() {
-        assert_eq!(hub_note("192.168.1.108", HubState::Unknown), "Every device's plays are kept together on 192.168.1.108.");
-        assert_eq!(hub_note("mia", HubState::Reached(12_480)), "Every device's plays are kept together on mia: 12,480 so far.");
-        assert!(hub_note("mia", HubState::Away).starts_with("mia isn't answering just now."));
+        assert_eq!(hub_note("192.168.1.20", HubState::Unknown), "Every device's plays are kept together on 192.168.1.20.");
+        assert_eq!(hub_note("homeserver", HubState::Reached(12_480)), "Every device's plays are kept together on homeserver: 12,480 so far.");
+        assert!(hub_note("homeserver", HubState::Away).starts_with("homeserver isn't answering just now."));
         assert!(year_note("5 December 2026", false).contains("this computer since 5 December 2026"));
         assert_eq!(year_note("5 December 2026", true), "Counted since 5 December 2026, on every device that sends its plays to your home hub.");
     }
