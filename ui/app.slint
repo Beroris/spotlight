@@ -3615,6 +3615,8 @@ export component AppWindow inherits Window {
     in-out property <bool> output_device_missing: false;
     in-out property <bool> normalize_volume: true;
     in-out property <bool> autoplay_similar: true;
+    // Autoplay: songs like it carry on when the music runs out.
+    in-out property <bool> similar_songs: true;
     // Seconds a song fades into the next as it ends. Zero is off.
     in-out property <int> crossfade_seconds: 0;
     in-out property <bool> remember_volume: true;
@@ -8068,6 +8070,7 @@ export component AppWindow inherits Window {
                                                 SettingsGroup {
                                                     title: "What plays";
                                                     SettingToggle { label: "Keep playing the list"; description: "After the song you pick, carry on with the rest of the list."; checked <=> root.autoplay_similar; toggled => { root.save_settings(); } }
+                                                    SettingToggle { label: "Autoplay"; description: "When your music runs out, carry on with songs like it."; checked <=> root.similar_songs; toggled => { root.save_settings(); } }
                                                     SettingToggle { label: "Resume when Spotlight opens"; description: "Picks up where you left off, even if another device is playing."; checked <=> root.resume_on_startup; toggled => { root.save_settings(); } }
                                                 }
                                             }

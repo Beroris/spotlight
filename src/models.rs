@@ -42,8 +42,13 @@ pub struct AppConfig {
     pub output_device: String,
     #[serde(default = "default_true")]
     pub normalize_volume: bool,
+    /// "Keep playing the list": after the song picked, the rest of its list plays. The name is
+    /// from before Autoplay, which is `similar_songs`.
     #[serde(default = "default_true")]
     pub autoplay_similar: bool,
+    /// Autoplay: when the music runs out, songs like it carry on.
+    #[serde(default = "default_true")]
+    pub similar_songs: bool,
     /// Seconds a song fades into the next as it ends. Zero is off.
     #[serde(default)]
     pub crossfade_seconds: u32,

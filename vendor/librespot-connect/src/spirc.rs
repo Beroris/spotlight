@@ -1,6 +1,6 @@
 use crate::{
     LoadContextOptions, LoadRequestOptions, PlayContext,
-    context_resolver::{ContextAction, ContextResolver, ResolveContext},
+    context_resolver::{ContextAction, ContextResolver, ResolveContext, SimilarSongs},
     core::{
         Error, Session, SpotifyUri,
         authentication::Credentials,
@@ -41,7 +41,7 @@ use std::{
     collections::HashSet,
     future::Future,
     sync::Arc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -126,6 +126,13 @@ struct SpircTask {
     only_marked_volume: bool,
     volume_marks: VolumeMarks,
 
+    /// Spotlight: when the music runs out, songs like it carry on
+    /// ([`ConnectConfig::similar_songs`]). See `state/similar.rs`.
+    similar_songs: bool,
+    /// Spotlight: whether the song playing here is such a similar song, for the app to read
+    /// ([`Spirc::playing_a_similar_song`]).
+    playing_a_similar_song: Arc<AtomicBool>,
+
     /// when set to true, it will update the volume after [UPDATE_STATE_DELAY],
     /// when no other future resolves, otherwise resets the delay
     update_state: bool,
@@ -155,6 +162,7 @@ enum SpircCommand {
         disable_volume: bool,
         only_marked_volume: bool,
     },
+    SetSimilarSongs(bool),
     Activate,
     Transfer(Option<TransferRequest>),
     Load(LoadRequest),
@@ -353,6 +361,8 @@ const REFUSED_VOLUME_LOG_GAP: Duration = Duration::from_secs(5);
 /// The spotify connect handle
 pub struct Spirc {
     commands: mpsc::UnboundedSender<SpircCommand>,
+    /// Spotlight: see [`Spirc::playing_a_similar_song`].
+    playing_a_similar_song: Arc<AtomicBool>,
 }
 
 impl Spirc {
@@ -381,6 +391,8 @@ impl Spirc {
         debug!("new Spirc[{spirc_id}]");
 
         let only_marked_volume = config.only_marked_volume;
+        let similar_songs = config.similar_songs;
+        let playing_a_similar_song = Arc::new(AtomicBool::new(false));
         let connect_state = ConnectState::new(config, &session);
 
         let connection_id_update = session
@@ -468,12 +480,17 @@ impl Spirc {
             volumes_refused: (0, None, 0),
             only_marked_volume,
             volume_marks: VolumeMarks::default(),
+            similar_songs,
+            playing_a_similar_song: playing_a_similar_song.clone(),
             update_state: false,
 
             spirc_id,
         };
 
-        let spirc = Spirc { commands: cmd_tx };
+        let spirc = Spirc {
+            commands: cmd_tx,
+            playing_a_similar_song,
+        };
 
         let initial_volume = task.connect_state.device_info().volume;
         task.connect_state.set_volume(0);
@@ -594,6 +611,21 @@ impl Spirc {
             disable_volume,
             only_marked_volume,
         })?)
+    }
+
+    /// Spotlight: turns the similar songs that follow when the music runs out on or off
+    /// while the player runs, as [`ConnectConfig::similar_songs`] sets it when the player is
+    /// made. Turned off, the similar songs coming up are taken out, and one that is playing
+    /// plays on as the last. Turned on, they are asked for if the music is about to run out.
+    pub fn set_similar_songs(&self, on: bool) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::SetSimilarSongs(on))?)
+    }
+
+    /// Spotlight: whether the song playing on this device is a similar song, one that
+    /// followed the list. Shuffle and repeat are for the list, and Spotify takes neither
+    /// while such a song plays.
+    pub fn playing_a_similar_song(&self) -> bool {
+        self.playing_a_similar_song.load(Ordering::Relaxed)
     }
 
     /// Updates the position to the given value.
@@ -882,12 +914,31 @@ impl SpircTask {
         // Spotlight: whether a handover waits on this one, the playlist it named.
         let for_handover =
             self.transfer_state.is_some() && self.context_resolver.next_is_the_list_itself();
+        // Spotlight: whether this one is the similar songs that follow the list, and how
+        // many of those were here before it.
+        let similar = self.context_resolver.next_is_similar_songs();
+        let similar_before = self.connect_state.similar_songs();
 
         let next_context = match next_context {
             Err(why) => {
                 self.context_resolver.mark_next_unavailable();
                 self.context_resolver.remove_used_and_invalid();
-                error!("{why}");
+                match similar {
+                    // Spotlight: Spotify's link to more gives two pages and then "404 Not
+                    // Found". Songs like the last of them are asked for instead, at once.
+                    Some(SimilarSongs::MoreByLink) => {
+                        debug!("the link to more similar songs gave nothing: {why}");
+                        self.connect_state.forget_where_more_similar_songs_are();
+                        self.add_autoplay_resolving_when_required();
+                    }
+                    // Spotlight: said in the app's log with what it was for. On its own the
+                    // error is a riddle there, and the music ends for want of these songs.
+                    Some(_) => warn!(
+                        target: "spotlight",
+                        "Spotify gave no similar songs to carry on with: {why}"
+                    ),
+                    None => error!("{why}"),
+                }
                 // Spotlight: a handover is finished by the last answer about its playlist. When
                 // that is a later page, or the similar songs after it, and it fails, this was
                 // the last answer and nothing else would finish it.
@@ -907,6 +958,20 @@ impl SpircTask {
             Ok(remaining) => {
                 if let Some(remaining) = remaining {
                     self.context_resolver.add_list(remaining)
+                }
+                // Spotlight: said in the app's log, so it shows why the music carried on.
+                match similar {
+                    Some(SimilarSongs::First) => info!(
+                        target: "spotlight",
+                        "{} similar songs follow when the list runs out",
+                        self.connect_state.similar_songs()
+                    ),
+                    Some(_) => info!(
+                        target: "spotlight",
+                        "{} more similar songs follow",
+                        self.connect_state.similar_songs().saturating_sub(similar_before)
+                    ),
+                    None => {}
                 }
             }
             Err(why) => {
@@ -991,6 +1056,14 @@ impl SpircTask {
             } => {
                 self.take_volumes_from(disable_volume, only_marked_volume).await;
                 return Ok(());
+            }
+            // Spotlight: so is what follows when the music runs out. With the music here,
+            // Spotify is told below of what now comes up.
+            SpircCommand::SetSimilarSongs(on) => {
+                self.follow_with_similar_songs(on);
+                if !self.connect_state.is_active() {
+                    return Ok(());
+                }
             }
             // Spotlight: music started on this device makes it the active one, as a play
             // command Spotify passes on does. Before, the app had to send `Activate` first,
@@ -1704,8 +1777,8 @@ impl SpircTask {
         self.player
             .emit_volume_changed_event(self.connect_state.device_info().volume as u16);
 
-        self.player
-            .emit_auto_play_changed_event(self.session.autoplay());
+        // Spotlight: the app's own setting, not the account's.
+        self.player.emit_auto_play_changed_event(self.similar_songs);
 
         self.player
             .emit_filter_explicit_content_changed_event(self.session.filter_explicit_content());
@@ -2095,38 +2168,91 @@ impl SpircTask {
         Ok(())
     }
 
+    /// Asks Spotify for the similar songs that follow the list, when it is about to run out.
+    ///
+    /// Spotlight: reworked so that it works for the music Spotlight plays, and goes on for
+    /// as long as it is left to. See `state/similar.rs` for what was wrong before.
     fn add_autoplay_resolving_when_required(&mut self) {
         let require_load_new = !self
             .connect_state
             .has_next_tracks(Some(CONTEXT_FETCH_THRESHOLD))
-            && self.session.autoplay()
-            && !self.connect_state.context_uri().is_empty();
+            // The app's setting. This went by the account's.
+            && self.similar_songs
+            && !self.connect_state.context_uri().is_empty()
+            // Taking every song off what comes up ends the music, and is left at that.
+            && !self.connect_state.ended_by_hand();
 
         if !require_load_new {
             return;
         }
 
-        let current_context = self.connect_state.context_uri();
-        let fallback = self.connect_state.current_track(|t| &t.uri);
+        let fallback = self.connect_state.current_track(|t| &t.uri).clone();
+        let list = self.connect_state.context_uri();
 
-        let has_tracks = self
-            .connect_state
-            .get_context(ContextType::Autoplay)
-            .map(|c| !c.tracks.is_empty())
-            .unwrap_or_default();
-
-        let resolve = ResolveContext::from_uri(
-            current_context,
-            fallback,
-            ContextType::Autoplay,
-            if has_tracks {
-                ContextAction::Append
+        let resolve = if self.connect_state.has_similar_songs() {
+            // More of them: by the link the last ones came with, and once that has run
+            // out, like the last of them.
+            let more = match self.connect_state.more_similar_songs_at() {
+                Some(link) => Some(link.to_string()),
+                None => self.connect_state.song_to_be_like(),
+            };
+            let Some(more) = more else { return };
+            ResolveContext::from_uri(more, fallback, ContextType::Autoplay, ContextAction::Append)
+        } else {
+            // A playlist or album is asked for by its name. A plain list of songs has a
+            // made-up one, which Spotify turns down, so it is followed by songs like its
+            // last song.
+            let like = if HandedOver::can_be_asked_for(list) {
+                Some(list.clone())
             } else {
-                ContextAction::Replace
-            },
-        );
+                self.connect_state.song_to_be_like()
+            };
+            let Some(like) = like else { return };
+            ResolveContext::from_uri(like, fallback, ContextType::Autoplay, ContextAction::Replace)
+        };
 
         self.context_resolver.add(resolve);
+    }
+
+    /// Spotlight: turns the similar songs that follow when the music runs out on or off
+    /// ([`Spirc::set_similar_songs`]).
+    fn follow_with_similar_songs(&mut self, on: bool) {
+        if self.similar_songs == on {
+            return;
+        }
+        self.similar_songs = on;
+        // Said in the app's log: whether music carried on or ended can't be made sense of
+        // there without knowing which held.
+        info!(
+            target: "spotlight",
+            "Similar songs {} when the music runs out",
+            if on { "follow from now on" } else { "no longer follow" }
+        );
+        if on {
+            if self.connect_state.is_active() {
+                self.add_autoplay_resolving_when_required();
+            }
+            return;
+        }
+        self.context_resolver.forget_similar_songs();
+        if self.connect_state.end_similar_songs() == 0 {
+            return;
+        }
+        // One of them may already be buffering as the next song. As after an edit of what
+        // comes up, this swaps it for what is next now.
+        let preloading = matches!(
+            self.play_status,
+            SpircPlayStatus::Playing {
+                preloading_of_next_track_triggered: true,
+                ..
+            } | SpircPlayStatus::Paused {
+                preloading_of_next_track_triggered: true,
+                ..
+            }
+        );
+        if preloading {
+            self.handle_preload_next_track();
+        }
     }
 
     fn handle_next(&mut self, track_uri: Option<String>) -> Result<(), Error> {
@@ -2384,6 +2510,11 @@ impl SpircTask {
 
     async fn notify(&mut self) -> Result<(), Error> {
         self.connect_state.set_status(&self.play_status);
+        // Spotlight: every change of song comes through here.
+        self.playing_a_similar_song.store(
+            self.connect_state.is_active() && self.connect_state.playing_a_similar_song(),
+            Ordering::Relaxed,
+        );
 
         if self.connect_state.is_playing() {
             self.connect_state

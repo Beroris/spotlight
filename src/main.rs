@@ -658,6 +658,7 @@ fn main() -> Result<()> {
         audio_output::choose_device(&guard.config.output_device);
         ui.set_normalize_volume(guard.config.normalize_volume);
         ui.set_autoplay_similar(guard.config.autoplay_similar);
+        ui.set_similar_songs(guard.config.similar_songs);
         ui.set_crossfade_seconds(guard.config.crossfade_seconds.min(MAX_CROSSFADE_SECONDS) as i32);
         set_crossfade(guard.config.crossfade_seconds);
         ui.set_remember_volume(guard.config.remember_volume);
@@ -1534,6 +1535,16 @@ fn bind_callbacks(
                     }
                     guard.config.normalize_volume = ui.get_normalize_volume();
                     guard.config.autoplay_similar = ui.get_autoplay_similar();
+                    // Autoplay needs no new player either: the running one is told, and takes the
+                    // similar songs out of what comes up or asks for them.
+                    if guard.config.similar_songs != ui.get_similar_songs() {
+                        if let Some(engine) = guard.playback_engine.as_ref() {
+                            if let Err(error) = engine.set_similar_songs(ui.get_similar_songs()) {
+                                file_log(&format!("Couldn't tell the player about Autoplay ({error}). The next player started goes by the setting."));
+                            }
+                        }
+                    }
+                    guard.config.similar_songs = ui.get_similar_songs();
                     guard.config.crossfade_seconds = ui.get_crossfade_seconds().max(0) as u32;
                     set_crossfade(guard.config.crossfade_seconds);
                     guard.config.remember_volume = ui.get_remember_volume();
@@ -3934,6 +3945,9 @@ fn bind_playback_callbacks(
         let state = Arc::clone(&state);
         let spotify_api = spotify_api.clone();
         move || {
+            if no_modes_for_a_similar_song(&ui_weak, &state) {
+                return;
+            }
             let enabled = if let Some(ui) = ui_weak.upgrade() {
                 let next = !ui.get_shuffle_enabled();
                 ui.set_shuffle_enabled(next);
@@ -4003,6 +4017,9 @@ fn bind_playback_callbacks(
         let state = Arc::clone(&state);
         let spotify_api = spotify_api.clone();
         move || {
+            if no_modes_for_a_similar_song(&ui_weak, &state) {
+                return;
+            }
             let (previous_mode, next_mode) = if let Some(ui) = ui_weak.upgrade() {
                 let previous = ui.get_repeat_mode().to_string();
                 let next = cycle_repeat_mode(&previous);
@@ -7352,6 +7369,25 @@ fn play_from_list(
     }
 }
 
+/// Shuffle and repeat are for a list. With Autoplay, songs like it carry on once it has run out,
+/// and while one of those plays on this computer Spotify takes neither: the press was sent,
+/// turned down, and the button flicked on and back off. This says why instead, and returns
+/// whether it did. Other devices play by their own rules, which aren't known here.
+fn no_modes_for_a_similar_song(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>) -> bool {
+    let similar = {
+        let guard = state.lock().unwrap();
+        guard.parked.is_none()
+            && guard.local_is_active()
+            && guard.playback_engine.as_ref().is_some_and(|engine| engine.playing_a_similar_song())
+    };
+    if similar {
+        if let Some(ui) = ui_weak.upgrade() {
+            show_toast(&ui, "No shuffle or repeat while Autoplay picks the songs", false);
+        }
+    }
+    similar
+}
+
 /// The longest crossfade Settings offers.
 const MAX_CROSSFADE_SECONDS: u32 = 12;
 
@@ -10695,8 +10731,8 @@ async fn start_local_playback(
     let startup_volume = state.lock().unwrap().local_volume_percent.clamp(0, 100);
     let (events, finished, engine_generation) = loop {
         // The settings a player is made with and keeps for as long as it runs.
-        let made_with = |config: &AppConfig| (config.audio_quality.clone(), config.normalize_volume, config.volume_from.clone(), config.song_cache_gb);
-        let (audio_quality, normalize_volume, volume_from, song_cache_gb) = made_with(&state.lock().unwrap().config);
+        let made_with = |config: &AppConfig| (config.audio_quality.clone(), config.normalize_volume, config.volume_from.clone(), config.similar_songs, config.song_cache_gb);
+        let (audio_quality, normalize_volume, volume_from, similar_songs, song_cache_gb) = made_with(&state.lock().unwrap().config);
         let song_cache = (song_cache_gb > 0)
             .then(|| song_cache_dir().ok())
             .flatten()
@@ -10709,6 +10745,7 @@ async fn start_local_playback(
             normalize_volume,
             startup_volume as u16,
             &volume_from,
+            similar_songs,
             song_cache,
         )
         .await {
@@ -10739,7 +10776,7 @@ async fn start_local_playback(
             // set its volume, say, after that was turned off. Checked under the lock the
             // player is taken on under: Settings writes under it too, and either this sees
             // its change or it sees this player and starts it again.
-            if made_with(&guard.config) != (audio_quality, normalize_volume, volume_from, song_cache_gb) {
+            if made_with(&guard.config) != (audio_quality, normalize_volume, volume_from, similar_songs, song_cache_gb) {
                 Err(engine)
             } else {
                 guard.playback_engine_generation = guard.playback_engine_generation.wrapping_add(1);

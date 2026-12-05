@@ -1,0 +1,512 @@
+//! Spotlight: the songs that follow when the music runs out.
+//!
+//! Spotify's Autoplay: once a list has played to its end, songs like it carry on. librespot
+//! has the makings of it, and three things kept it from ever working in Spotlight:
+//!
+//! - It asked Spotify for songs like the list by the list's name. A plain list of songs,
+//!   which is how Spotlight starts most music, plays under the made-up name
+//!   "spotify:web-api", and Spotify answers that with "400 Bad Request". Such a list is now
+//!   followed by songs like its last song ([`ConnectState::song_to_be_like`]).
+//! - Spotify sends fifty songs and a link to more of them. The link was dropped, and songs
+//!   that did come later were added to the list instead of the similar songs, where nothing
+//!   played them. More now join the similar songs ([`ConnectState::add_similar_songs`]),
+//!   from the link while it lasts ([`page_of_more`]) and from a new ask after that.
+//! - Whether any of it happened went by the Spotify account's Autoplay setting, which no
+//!   Spotlight app can show or change. It is the app's own setting now
+//!   (`ConnectConfig::similar_songs`).
+
+use crate::{
+    core::Error,
+    protocol::{
+        context::Context, context_page::ContextPage, context_track::ContextTrack,
+        player::ProvidedTrack,
+    },
+    state::{
+        ConnectState, StateError,
+        context::ContextType,
+        provider::{IsProvider, Provider},
+        tracks::IDENTIFIER_DELIMITER,
+    },
+};
+use std::collections::HashSet;
+
+/// What a link to more similar songs begins with. Anything else asked for is a song, a
+/// playlist or another thing to be like.
+pub(crate) const LINK_TO_MORE: &str = "hm://";
+
+/// A page of more similar songs, read from what Spotify sends for the link the page before
+/// came with: `{"tracks": [{"uri": …, "uid": …, "metadata": {…}}], "next_page_url": …}`.
+pub(crate) fn page_of_more(answer: &[u8]) -> Result<Context, Error> {
+    let answer: serde_json::Value = serde_json::from_slice(answer)?;
+    let text = |value: &serde_json::Value| value.as_str().filter(|text| !text.is_empty()).map(str::to_string);
+    let tracks: Vec<ContextTrack> = answer["tracks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|song| {
+            let metadata = song["metadata"].as_object().into_iter().flatten();
+            Some(ContextTrack {
+                uri: Some(text(&song["uri"])?),
+                uid: text(&song["uid"]),
+                metadata: metadata
+                    .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                    .collect(),
+                ..Default::default()
+            })
+        })
+        .collect();
+    if tracks.is_empty() {
+        Err(StateError::ContextHasNoTracks)?;
+    }
+    let page = ContextPage {
+        tracks,
+        next_page_url: text(&answer["next_page_url"]),
+        ..Default::default()
+    };
+    Ok(Context {
+        pages: vec![page],
+        ..Default::default()
+    })
+}
+
+impl ConnectState {
+    /// The song the similar songs should be like, when the list playing has no name Spotify
+    /// knows: the last song there is, which is the one they follow. A local file is passed
+    /// over, as Spotify knows nothing of it.
+    pub fn song_to_be_like(&self) -> Option<String> {
+        let a_song = |track: &&ProvidedTrack| track.uri.starts_with("spotify:track:");
+        let coming_up = self.next_tracks().iter().rev().find(a_song);
+        let playing = self.player().track.as_ref().filter(a_song);
+        let played = self.prev_tracks().iter().rev().find(a_song);
+        coming_up.or(playing).or(played).map(|track| track.uri.clone())
+    }
+
+    /// Whether similar songs have come: the first of them are asked for anew, more are added.
+    pub fn has_similar_songs(&self) -> bool {
+        self.autoplay_context
+            .as_ref()
+            .is_some_and(|similar| !similar.tracks.is_empty())
+    }
+
+    /// How many similar songs have come since this music started.
+    pub fn similar_songs(&self) -> usize {
+        self.autoplay_context
+            .as_ref()
+            .map_or(0, |similar| similar.tracks.len())
+    }
+
+    /// Whether the song playing is a similar one, not one of the list.
+    pub fn playing_a_similar_song(&self) -> bool {
+        self.player().track.is_autoplay()
+    }
+
+    /// Spotify's link to more of the similar songs that came last, if it gave one.
+    pub fn more_similar_songs_at(&self) -> Option<&str> {
+        self.more_similar_songs_at.as_deref()
+    }
+
+    /// The link gave nothing, so it isn't tried again.
+    pub fn forget_where_more_similar_songs_are(&mut self) {
+        self.more_similar_songs_at = None;
+    }
+
+    /// Notes the link the first similar songs came with.
+    pub(super) fn keep_where_more_similar_songs_are(&mut self, first_page: &ContextPage) {
+        self.more_similar_songs_at = first_page
+            .next_page_url
+            .clone()
+            .filter(|link| !link.is_empty());
+    }
+
+    /// Whether the songs coming up were all taken off by hand since this music started. That
+    /// ends the music after the song playing, and similar songs would undo it.
+    pub fn ended_by_hand(&self) -> bool {
+        self.ended_by_hand
+    }
+
+    /// `songs` without those of the list or the similar songs already here, so nothing comes
+    /// round again. If that leaves nothing they are all kept: a repeat beats silence.
+    pub(super) fn not_here_yet(&self, songs: Vec<ProvidedTrack>) -> Vec<ProvidedTrack> {
+        let here: HashSet<&str> = [self.context.as_ref(), self.autoplay_context.as_ref()]
+            .into_iter()
+            .flatten()
+            .flat_map(|list| list.tracks.iter().map(|track| track.uri.as_str()))
+            .collect();
+        let mut seen = HashSet::new();
+        let new: Vec<ProvidedTrack> = songs
+            .iter()
+            .filter(|track| !here.contains(track.uri.as_str()) && seen.insert(track.uri.as_str()))
+            .cloned()
+            .collect();
+        if new.is_empty() { songs } else { new }
+    }
+
+    /// Adds more similar songs behind those already here, and keeps the link to the ones
+    /// after them. Returns how many joined.
+    pub fn add_similar_songs(&mut self, mut context: Context) -> Result<usize, Error> {
+        if self.autoplay_context.is_none() {
+            Err(StateError::NoContext(ContextType::Autoplay))?;
+        }
+        let pages = std::mem::take(&mut context.pages);
+        let link = pages
+            .iter()
+            .find(|page| !page.tracks.is_empty())
+            .and_then(|page| page.next_page_url.clone())
+            .filter(|link| !link.is_empty());
+        let more: Vec<ProvidedTrack> = pages
+            .iter()
+            .flat_map(|page| page.tracks.iter().map(move |track| (page, track)))
+            .filter_map(|(page, track)| {
+                self.context_to_provided_track(
+                    track,
+                    // A page of more has no name of its own. The first went by the list's too.
+                    context.uri.as_deref().or(Some(self.context_uri())),
+                    None,
+                    Some(&page.metadata),
+                    Some(Provider::Autoplay),
+                )
+                .ok()
+            })
+            .collect();
+        if more.is_empty() {
+            Err(StateError::ContextHasNoTracks)?;
+        }
+        let more = self.not_here_yet(more);
+        let joined = more.len();
+        if let Some(similar) = self.autoplay_context.as_mut() {
+            similar.tracks.extend(more);
+        }
+        self.more_similar_songs_at = link;
+        Ok(joined)
+    }
+
+    /// Takes the similar songs out of what comes up, as when they are turned off. One that
+    /// is playing plays on, and the music ends with it. Returns how many were taken out.
+    pub fn end_similar_songs(&mut self) -> usize {
+        let before = self.next_tracks().len();
+        self.player_mut()
+            .next_tracks
+            .retain(|track| !track.is_autoplay());
+        let taken = before - self.next_tracks().len();
+        // The marker that led into them leads nowhere now.
+        let ends_with_the_marker = |tracks: &[ProvidedTrack]| {
+            tracks
+                .last()
+                .is_some_and(|track| track.uid.starts_with(IDENTIFIER_DELIMITER))
+        };
+        while taken > 0 && ends_with_the_marker(self.next_tracks()) {
+            self.player_mut().next_tracks.pop();
+        }
+
+        self.more_similar_songs_at = None;
+        if self.playing_a_similar_song() {
+            // Its list is kept, as the song playing is looked up in it, with nothing after.
+            let playing = self.player().track.uid.clone();
+            if let Some(similar) = self.autoplay_context.as_mut() {
+                similar.tracks.retain(|track| track.uid == playing);
+                similar.index.track = similar.tracks.len() as u32;
+            }
+        } else {
+            self.autoplay_context = None;
+            // The list itself was filled from to its end before the similar songs began.
+            self.fill_up_context = ContextType::Default;
+        }
+
+        if taken > 0 {
+            self.update_queue_revision();
+        }
+        taken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        protocol::{
+            connect::Device,
+            player::{ContextIndex, PlayerState},
+        },
+        state::{context::StateContext, metadata::Metadata},
+    };
+    use protobuf::MessageField;
+
+    /// Playing the first of these songs from a list of them, as Spotlight starts music.
+    fn playing(list: &[&str]) -> ConnectState {
+        let mut state = ConnectState::default();
+        state.request.device = MessageField::some(Device {
+            player_state: MessageField::some(PlayerState::default()),
+            ..Default::default()
+        });
+        let tracks: Vec<ProvidedTrack> = list
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut track = ProvidedTrack {
+                    uri: song(name),
+                    uid: format!("c{index}"),
+                    provider: Provider::Context.to_string(),
+                    ..Default::default()
+                };
+                track.set_context_index(index);
+                track
+            })
+            .collect();
+        let first = tracks[0].clone();
+        state.context = Some(StateContext {
+            tracks: tracks.into(),
+            metadata: Default::default(),
+            restrictions: None,
+            index: ContextIndex { track: 1, ..Default::default() },
+        });
+        state.player_mut().context_uri = "spotify:web-api".to_string();
+        state.set_track(first);
+        state.fill_up_next_tracks().unwrap();
+        state
+    }
+
+    /// A song's address from a short name. Spotify's ids are 22 characters long.
+    fn song(name: &str) -> String {
+        if name.contains(':') { name.to_string() } else { format!("spotify:track:{name:0>22}") }
+    }
+
+    /// What Spotify sends when asked for songs like something.
+    fn answer(songs: &[&str], link: Option<&str>) -> Context {
+        Context {
+            uri: Some("spotify:station:track:seed".to_string()),
+            pages: vec![ContextPage {
+                tracks: songs
+                    .iter()
+                    .map(|name| ContextTrack { uri: Some(song(name)), ..Default::default() })
+                    .collect(),
+                next_page_url: link.map(str::to_string),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The first similar songs arrive, as the resolver applies them.
+    fn similar_songs_come(state: &mut ConnectState, songs: &[&str], link: Option<&str>) {
+        state.update_context(answer(songs, link), ContextType::Autoplay).unwrap();
+        state.fill_up_next_tracks().unwrap();
+    }
+
+    fn name(uri: &str) -> String {
+        uri.trim_start_matches("spotify:track:").trim_start_matches('0').to_string()
+    }
+
+    fn coming_up(state: &ConnectState) -> Vec<String> {
+        state
+            .next_tracks()
+            .iter()
+            .filter(|track| !track.uid.starts_with(IDENTIFIER_DELIMITER))
+            .map(|track| name(&track.uri))
+            .collect()
+    }
+
+    fn play_to_the_end(state: &mut ConnectState) -> Vec<String> {
+        let mut played = Vec::new();
+        while state.next_track().unwrap().is_some() {
+            played.push(state.current_track(|track| name(&track.uri)));
+        }
+        played
+    }
+
+    #[test]
+    fn similar_songs_follow_the_list() {
+        let mut state = playing(&["a", "b"]);
+        similar_songs_come(&mut state, &["x", "y", "z"], None);
+        assert_eq!(coming_up(&state), ["b", "x", "y", "z"]);
+        assert!(!state.playing_a_similar_song());
+
+        state.next_track().unwrap();
+        assert!(!state.playing_a_similar_song(), "b is the list's");
+        state.next_track().unwrap();
+        assert!(state.playing_a_similar_song());
+        assert_eq!(play_to_the_end(&mut state), ["y", "z"]);
+    }
+
+    #[test]
+    fn one_song_alone_is_followed_too() {
+        let mut state = playing(&["a"]);
+        assert!(coming_up(&state).is_empty());
+        similar_songs_come(&mut state, &["x", "y"], None);
+        assert_eq!(play_to_the_end(&mut state), ["x", "y"]);
+    }
+
+    #[test]
+    fn a_song_of_the_list_doesnt_come_again_as_a_similar_one() {
+        let mut state = playing(&["a", "b", "c"]);
+        similar_songs_come(&mut state, &["x", "b", "y", "a", "x"], None);
+        assert_eq!(play_to_the_end(&mut state), ["b", "c", "x", "y"]);
+    }
+
+    #[test]
+    fn more_similar_songs_join_the_end_and_none_comes_twice() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], Some("hm://more/2"));
+        assert_eq!(state.more_similar_songs_at(), Some("hm://more/2"));
+        state.next_track().unwrap();
+
+        let joined = state.add_similar_songs(answer(&["y", "v", "a", "w"], Some("hm://more/3"))).unwrap();
+        assert_eq!(joined, 2);
+        assert_eq!(state.more_similar_songs_at(), Some("hm://more/3"));
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(coming_up(&state), ["y", "v", "w"]);
+        assert!(state.next_tracks().iter().all(|track| track.is_autoplay()));
+        assert_eq!(play_to_the_end(&mut state), ["y", "v", "w"]);
+    }
+
+    #[test]
+    fn songs_heard_before_come_again_rather_than_nothing() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], Some("hm://more/2"));
+        assert_eq!(state.add_similar_songs(answer(&["y", "x"], None)).unwrap(), 2);
+        assert_eq!(state.more_similar_songs_at(), None, "the last page has no link");
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(play_to_the_end(&mut state), ["x", "y", "y", "x"]);
+    }
+
+    #[test]
+    fn more_cant_be_added_before_the_first_came() {
+        let mut state = playing(&["a"]);
+        assert!(state.add_similar_songs(answer(&["x"], None)).is_err());
+        assert!(!state.has_similar_songs());
+    }
+
+    #[test]
+    fn they_are_like_the_last_song_there_is() {
+        let state = playing(&["a", "b", "c"]);
+        assert_eq!(state.song_to_be_like(), Some(song("c")));
+        let state = playing(&["a"]);
+        assert_eq!(state.song_to_be_like(), Some(song("a")));
+
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        assert_eq!(state.song_to_be_like(), Some(song("y")), "more are like the last similar one");
+    }
+
+    #[test]
+    fn a_local_file_isnt_what_they_are_like() {
+        let state = playing(&["a", "b", "spotify:local:artist:album:title:120"]);
+        assert_eq!(state.song_to_be_like(), Some(song("b")));
+        let state = playing(&["spotify:local:artist:album:title:120"]);
+        assert_eq!(state.song_to_be_like(), None);
+    }
+
+    #[test]
+    fn turned_off_they_leave_what_comes_up() {
+        let mut state = playing(&["a", "b"]);
+        similar_songs_come(&mut state, &["x", "y"], Some("hm://more/2"));
+        assert_eq!(state.end_similar_songs(), 2);
+        assert_eq!(coming_up(&state), ["b"]);
+        assert_eq!(state.next_tracks().len(), 1, "the marker went with them");
+        assert!(!state.has_similar_songs());
+        assert_eq!(state.more_similar_songs_at(), None);
+        assert_eq!(play_to_the_end(&mut state), ["b"]);
+    }
+
+    #[test]
+    fn turned_off_during_one_it_plays_on_and_is_the_last() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y", "z"], None);
+        state.next_track().unwrap();
+        assert_eq!(state.end_similar_songs(), 2);
+        assert!(state.playing_a_similar_song());
+        assert!(state.get_context(state.active_context).is_ok(), "the song playing still has its list");
+        assert!(play_to_the_end(&mut state).is_empty());
+    }
+
+    #[test]
+    fn turned_on_again_during_one_more_follow_it() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        state.next_track().unwrap();
+        state.end_similar_songs();
+        assert!(state.has_similar_songs(), "the one playing");
+
+        state.add_similar_songs(answer(&["x", "y", "w"], None)).unwrap();
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(play_to_the_end(&mut state), ["y", "w"]);
+    }
+
+    #[test]
+    fn turning_them_off_when_none_came_changes_nothing() {
+        let mut state = playing(&["a", "b", "c"]);
+        assert_eq!(state.end_similar_songs(), 0);
+        assert_eq!(play_to_the_end(&mut state), ["b", "c"]);
+    }
+
+    #[test]
+    fn rows_emptied_by_hand_are_remembered_until_other_music() {
+        let mut state = playing(&["a", "b"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        assert!(!state.ended_by_hand());
+        let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
+        state.set_upcoming(&rows, &[]);
+        assert!(state.ended_by_hand());
+        assert!(play_to_the_end(&mut state).is_empty());
+
+        state.reset_context(crate::state::context::ResetContext::DefaultIndex);
+        assert!(state.ended_by_hand(), "shuffle and repeat are no new music");
+        state.reset_context(crate::state::context::ResetContext::Completely);
+        assert!(!state.ended_by_hand());
+    }
+
+    #[test]
+    fn a_similar_song_moved_up_leaves_the_list_as_the_list() {
+        let mut state = playing(&["a", "b", "c"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        state.set_upcoming(
+            &[song("b"), song("c"), song("x"), song("y")],
+            &[song("x"), song("b"), song("c"), song("y")],
+        );
+        state.next_track().unwrap();
+        assert!(state.playing_a_similar_song());
+        state.next_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "b");
+        assert_eq!(state.active_context, ContextType::Default, "back in the list");
+        assert_eq!(play_to_the_end(&mut state), ["c", "y"]);
+    }
+
+    #[test]
+    fn the_song_loaded_ahead_is_the_one_past_the_marker() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        assert!(state.next_tracks()[0].uid.starts_with(IDENTIFIER_DELIMITER));
+        let ahead = state.preview_next_track().and_then(|uri| uri.to_uri().ok());
+        assert_eq!(ahead, Some(song("x")));
+    }
+
+    #[test]
+    fn repeat_brings_the_list_back_and_off_again_the_similar_songs() {
+        let mut state = playing(&["a", "b"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        state.handle_set_repeat_context(true).unwrap();
+        assert!(coming_up(&state).iter().all(|name| name == "a" || name == "b"));
+        state.handle_set_repeat_context(false).unwrap();
+        assert_eq!(coming_up(&state), ["b", "x", "y"]);
+    }
+
+    #[test]
+    fn a_page_of_more_reads_as_spotify_sends_it() {
+        let sent = br#"{"correlation_id":"abc","next_page_url":"hm://radio-apollo/v3/tracks/spotify:station:track:s?pageNum=3","tracks":[
+            {"uri":"spotify:track:x","uid":"u1","metadata":{"decision_id":"d1"}},
+            {"uid":"no-uri"},
+            {"uri":"spotify:track:y"}]}"#;
+        let context = page_of_more(sent).unwrap();
+        let page = &context.pages[0];
+        assert_eq!(page.next_page_url.as_deref(), Some("hm://radio-apollo/v3/tracks/spotify:station:track:s?pageNum=3"));
+        let uris: Vec<_> = page.tracks.iter().map(|track| track.uri.clone().unwrap()).collect();
+        assert_eq!(uris, ["spotify:track:x", "spotify:track:y"]);
+        assert_eq!(page.tracks[0].uid.as_deref(), Some("u1"));
+        assert_eq!(page.tracks[0].metadata.get("decision_id").map(String::as_str), Some("d1"));
+
+        assert!(page_of_more(br#"{"tracks":[]}"#).is_err(), "nothing in it");
+        assert!(page_of_more(b"not found").is_err());
+        let last = page_of_more(br#"{"tracks":[{"uri":"spotify:track:x"}]}"#).unwrap();
+        assert_eq!(last.pages[0].next_page_url, None);
+    }
+}

@@ -213,3 +213,68 @@ that are no real list (`can_be_asked_for`). Spotify gives them to plain lists of
 started through its public API, by Spotlight on another device or by any other app, and
 asking for the list by that name failed with a 400 on every such start before the songs
 that came with the command were played.
+
+## Similar songs when the music runs out (Autoplay)
+
+librespot can carry on with songs like the list once it ends, as Spotify's Autoplay does,
+but in Spotlight it never did. Checked against Spotify on 2026-12-05:
+
+- It asked for songs like the list by the list's name. A plain list of songs, which is how
+  Spotlight starts most music, plays under the made-up name `spotify:web-api`, and Spotify
+  answers that with "400 Bad Request" (21 times in one PC's log). Asked for songs like a
+  song, it sends fifty.
+- With the fifty comes a link to fifty more (`next_page_url`), which librespot dropped. The
+  link works once more and then answers "404 Not Found".
+- Songs that did come later were added to the list, behind its end, where nothing played
+  them, so the music ended after the first fifty either way.
+- Whether any of this was tried went by the Spotify account's own Autoplay setting, which
+  Spotlight can neither show nor change.
+
+Now:
+
+- `src/state/similar.rs` (new) says what was wrong and holds the state's side of it:
+  - `song_to_be_like`: the last song there is, which a list with no real name is followed
+    by songs like. A local file is passed over.
+  - `add_similar_songs`: more of them join the similar songs, and the link to the ones
+    after is kept (`more_similar_songs_at`).
+  - `not_here_yet`: a song of the list, or a similar one already here, doesn't come again,
+    unless nothing else came.
+  - `page_of_more`: reads what Spotify sends for the link.
+  - `end_similar_songs`: takes them out of what comes up when they are turned off. One
+    that is playing plays on as the last.
+  - `ended_by_hand`: every song coming up was taken off by hand, which ends the music after
+    the song playing. No similar songs are asked for until other music starts.
+  - Its tests are in the same file.
+- `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the two fields
+  the above keeps (`more_similar_songs_at`, `ended_by_hand`). `reset_playback_to_position`
+  hands the similar songs out from their first again when it rebuilds what comes up for
+  the list: turning repeat on and off again left the list with nothing after it.
+- `src/state/context.rs`: `update_context` keeps the link and leaves out the songs already
+  in the list when the first similar songs come. `reset_context` forgets the link with the
+  list, and a list ended by hand when other music starts.
+- `src/state/tracks.rs`:
+  - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it.
+  - `next_track` goes back to the list when a song of it follows a similar one, as after a
+    similar song was moved up by hand.
+  - `preview_next_track` passes over the marker where similar songs take over or a list
+    begins again. With the marker first nothing was loaded ahead, so the next song began
+    after a gap and without the crossfade.
+- `src/context_resolver.rs`: a link is fetched as a page of more (`get_next_context`), and
+  more similar songs go to `add_similar_songs` (`apply_next_context`).
+  `next_is_similar_songs` says which kind is next and `forget_similar_songs` drops the asks.
+- `src/spirc.rs`:
+  - `add_autoplay_resolving_when_required` goes by the app's setting, asks for songs like
+    the last song when the list has no real name, and for more by the link, or like the
+    last similar song once the link has run out.
+  - `handle_next_context` asks again at once when the link gives nothing, and says in the
+    app's log how many similar songs came, or that Spotify gave none.
+  - `SpircCommand::SetSimilarSongs`, `Spirc::set_similar_songs` and
+    `follow_with_similar_songs` turn it on or off while the player runs.
+  - `Spirc::playing_a_similar_song` tells the app that a similar song is playing. Spotify
+    takes no shuffle or repeat meanwhile (`update_restrictions`, unchanged), and the app
+    says so instead of sending a command that is turned down.
+
+All are marked with a `Spotlight:` comment. Not changed: the account's Autoplay setting is
+still read and its changes still noted, but nothing goes by them any more.
+
+Run its tests with `cargo test -p librespot-connect similar`.

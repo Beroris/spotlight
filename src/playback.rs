@@ -58,6 +58,7 @@ impl PlaybackEngine {
         normalize_volume: bool,
         initial_volume_percent: u16,
         volume_from: &str,
+        similar_songs: bool,
         song_cache: Option<(std::path::PathBuf, u64)>,
     ) -> Result<Self> {
         let credentials = Credentials::with_access_token(access_token);
@@ -113,6 +114,7 @@ impl PlaybackEngine {
             initial_volume: percent_to_spotify_volume(initial_volume_percent),
             disable_volume,
             only_marked_volume,
+            similar_songs,
             ..Default::default()
         };
 
@@ -195,6 +197,20 @@ impl PlaybackEngine {
         let (disable_volume, only_marked_volume) = volume_rules(volume_from);
         self._spirc.set_volume_from(disable_volume, only_marked_volume)?;
         Ok(())
+    }
+
+    /// Turns Autoplay on or off while the player runs: whether songs like it carry on when
+    /// the music runs out. Turned off, the similar songs coming up are taken out, and one that
+    /// is playing is the last.
+    pub fn set_similar_songs(&self, on: bool) -> Result<()> {
+        self._spirc.set_similar_songs(on)?;
+        Ok(())
+    }
+
+    /// Whether the song playing here is a similar one that followed the list, not one of the
+    /// list. Shuffle and repeat are for the list, and Spotify takes neither meanwhile.
+    pub fn playing_a_similar_song(&self) -> bool {
+        self._spirc.playing_a_similar_song()
     }
 
     /// Stops the Connect session so the device disappears from Spotify.

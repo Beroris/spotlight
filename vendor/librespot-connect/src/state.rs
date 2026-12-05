@@ -8,6 +8,8 @@ mod tracks;
 mod transfer;
 // Spotlight: reads the list another device hands over. See SPOTLIGHT-CHANGES.md.
 pub(super) mod handed_over;
+// Spotlight: the songs that follow when the music runs out.
+pub(super) mod similar;
 
 use crate::{
     core::{
@@ -95,6 +97,10 @@ pub struct ConnectConfig {
     /// Spotlight: takes a volume from another device or app only when it comes marked as
     /// asked for by one of Spotlight's apps, see `mark_for_volume` (default: false)
     pub only_marked_volume: bool,
+    /// Spotlight: when the music runs out, carries on with songs like it, as Spotify's
+    /// Autoplay does. This is the app's own setting: the account's isn't looked at. Changed
+    /// while the player runs with `Spirc::set_similar_songs` (default: true)
+    pub similar_songs: bool,
 }
 
 impl Default for ConnectConfig {
@@ -107,6 +113,7 @@ impl Default for ConnectConfig {
             disable_volume: false,
             volume_steps: 64,
             only_marked_volume: false,
+            similar_songs: true,
         }
     }
 }
@@ -134,6 +141,12 @@ pub(super) struct ConnectState {
 
     /// a context to keep track of the autoplay context
     autoplay_context: Option<StateContext>,
+    /// Spotlight: where Spotify has more of the similar songs in `autoplay_context`, if it
+    /// said so. See `state/similar.rs`.
+    more_similar_songs_at: Option<String>,
+    /// Spotlight: the songs coming up were all taken off by hand, which ends the music after
+    /// the song playing. No similar songs follow until other music starts.
+    ended_by_hand: bool,
 
     /// The volume adjustment per step when handling individual volume adjustments.
     pub volume_step_size: u16,
@@ -444,6 +457,14 @@ impl ConnectState {
         }
 
         self.clear_next_tracks();
+        // Spotlight: the similar songs that were coming up after the list went with the
+        // rest just now, so they are handed out from their first again. Before, turning
+        // repeat on and off again left the list with nothing after it.
+        if matches!(self.active_context, ContextType::Default) {
+            if let Some(similar) = self.autoplay_context.as_mut() {
+                similar.index.track = 0;
+            }
+        }
         self.fill_up_next_tracks()?;
         self.update_restrictions();
 

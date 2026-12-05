@@ -141,6 +141,12 @@ impl<'ct> ConnectState {
             self.set_active_context(ContextType::Autoplay);
             None
         } else {
+            // Spotlight: a similar song moved up by hand plays among the list's songs, and
+            // the one after it is the list's again. Before, the similar songs stayed the
+            // list being played from here on.
+            if matches!(self.active_context, ContextType::Autoplay) && new_track.is_context() {
+                self.set_active_context(ContextType::Default);
+            }
             match new_track.get_context_index() {
                 Some(new_index) => Some(new_index as u32),
                 None => {
@@ -356,7 +362,13 @@ impl<'ct> ConnectState {
         let next = if self.repeat_track() {
             self.current_track(|t| &t.uri)
         } else {
-            &self.next_tracks().first()?.uri
+            // Spotlight: the marker where a list begins again, or where similar songs take
+            // over, is no song. With it first, nothing was loaded ahead, and the next song
+            // began after a gap and without the crossfade.
+            let a_song = |track: &&ProvidedTrack| {
+                !track.uid.starts_with(IDENTIFIER_DELIMITER) && !track.is_unavailable()
+            };
+            &self.next_tracks().iter().find(a_song)?.uri
         };
 
         SpotifyUri::from_uri(next).ok()
@@ -436,12 +448,15 @@ impl<'ct> ConnectState {
         }
 
         if rows_after.is_empty() {
-            let end = self
-                .get_context(self.fill_up_context)
-                .map(|context| context.tracks.len());
-            if let Ok(end) = end {
-                let _ = self.update_context_index(self.fill_up_context, end);
+            // Neither the list nor the similar songs after it have anything left to give,
+            // and no new similar songs are asked for (`ended_by_hand`).
+            for list in [ContextType::Default, ContextType::Autoplay] {
+                let end = self.get_context(list).map(|context| context.tracks.len());
+                if let Ok(end) = end {
+                    let _ = self.update_context_index(list, end);
+                }
             }
+            self.ended_by_hand = true;
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));
             upcoming.append(&mut waiting);
