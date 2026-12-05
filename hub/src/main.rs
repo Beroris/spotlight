@@ -321,8 +321,8 @@ mod tests {
 
     #[test]
     fn links_split_and_names_are_checked() {
-        assert_eq!(split_link("http://192.168.1.108:4127/#abc\n"), Some(("http://192.168.1.108:4127".into(), "abc".into())));
-        assert_eq!(split_link("192.168.1.108"), None);
+        assert_eq!(split_link("http://192.168.1.20:4127/#abc\n"), Some(("http://192.168.1.20:4127".into(), "abc".into())));
+        assert_eq!(split_link("192.168.1.20"), None);
         assert_eq!(safe("beroris_1.x"), Some("beroris_1.x"));
         assert_eq!(safe("../etc"), None);
         assert_eq!(safe(".hidden"), None);

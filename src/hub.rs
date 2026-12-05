@@ -17,7 +17,7 @@ use crate::listening;
 /// The hub this computer sends to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HubLink {
-    /// As in "http://192.168.1.108:4127".
+    /// As in "http://192.168.1.20:4127".
     pub address: String,
     pub key: String,
     /// What the hub knows this computer's log by.
@@ -32,7 +32,7 @@ impl HubLink {
     }
 }
 
-/// The link a hub shows, "http://192.168.1.108:4127/#key", as its address and key.
+/// The link a hub shows, "http://192.168.1.20:4127/#key", as its address and key.
 pub fn split_link(link: &str) -> Option<(String, String)> {
     let (address, key) = link.trim().split_once('#')?;
     let address = address.trim().trim_end_matches('/');
@@ -100,13 +100,13 @@ mod tests {
 
     #[test]
     fn a_hubs_link_is_its_address_and_key() {
-        assert_eq!(split_link(" http://192.168.1.108:4127/#abc123 \n"), Some(("http://192.168.1.108:4127".into(), "abc123".into())));
-        assert_eq!(split_link("http://mia.local:4127#k"), Some(("http://mia.local:4127".into(), "k".into())));
-        assert_eq!(split_link("192.168.1.108:4127/#abc"), None);
-        assert_eq!(split_link("http://192.168.1.108:4127/"), None);
-        assert_eq!(split_link("http://192.168.1.108:4127/#"), None);
-        let link = HubLink { address: "http://192.168.1.108:4127".into(), ..Default::default() };
-        assert_eq!(link.host(), "192.168.1.108");
+        assert_eq!(split_link(" http://192.168.1.20:4127/#abc123 \n"), Some(("http://192.168.1.20:4127".into(), "abc123".into())));
+        assert_eq!(split_link("http://homeserver.local:4127#k"), Some(("http://homeserver.local:4127".into(), "k".into())));
+        assert_eq!(split_link("192.168.1.20:4127/#abc"), None);
+        assert_eq!(split_link("http://192.168.1.20:4127/"), None);
+        assert_eq!(split_link("http://192.168.1.20:4127/#"), None);
+        let link = HubLink { address: "http://192.168.1.20:4127".into(), ..Default::default() };
+        assert_eq!(link.host(), "192.168.1.20");
     }
 
     #[test]
