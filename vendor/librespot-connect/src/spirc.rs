@@ -132,6 +132,10 @@ struct SpircTask {
     /// Spotlight: whether the song playing here is such a similar song, for the app to read
     /// ([`Spirc::playing_a_similar_song`]).
     playing_a_similar_song: Arc<AtomicBool>,
+    /// Spotlight: the music was to move on when nothing was left to move on to, while the
+    /// similar songs were still being asked for. It moves on when they come, and ends when
+    /// none do ([`SpircTask::move_on_now_the_answer_is_in`]).
+    next_when_similar_songs_come: bool,
 
     /// when set to true, it will update the volume after [UPDATE_STATE_DELAY],
     /// when no other future resolves, otherwise resets the delay
@@ -482,6 +486,7 @@ impl Spirc {
             volume_marks: VolumeMarks::default(),
             similar_songs,
             playing_a_similar_song: playing_a_similar_song.clone(),
+            next_when_similar_songs_come: false,
             update_state: false,
 
             spirc_id,
@@ -939,12 +944,15 @@ impl SpircTask {
                     ),
                     None => error!("{why}"),
                 }
+                let moved_on = similar.is_some() && self.move_on_now_the_answer_is_in();
                 // Spotlight: a handover is finished by the last answer about its playlist. When
                 // that is a later page, or the similar songs after it, and it fails, this was
                 // the last answer and nothing else would finish it.
                 let nothing_more_comes =
                     self.transfer_state.is_some() && !self.context_resolver.has_next();
-                return (for_handover || nothing_more_comes) && self.carry_on_with_what_came();
+                let carried_on =
+                    (for_handover || nothing_more_comes) && self.carry_on_with_what_came();
+                return moved_on || carried_on;
             }
             Ok(ctx) => ctx,
         };
@@ -975,7 +983,17 @@ impl SpircTask {
                 }
             }
             Err(why) => {
-                error!("{why}");
+                // Spotlight: similar songs that came back unusable, with none in them say,
+                // count as not had, so the same ones aren't asked for again song after song.
+                if similar.is_some() {
+                    self.context_resolver.mark_next_unavailable();
+                    warn!(
+                        target: "spotlight",
+                        "Spotify gave no similar songs to carry on with: {why}"
+                    );
+                } else {
+                    error!("{why}");
+                }
                 // Spotlight: a playlist that came back unusable, with no songs in it say.
                 if for_handover {
                     self.context_resolver.remove_used_and_invalid();
@@ -999,7 +1017,22 @@ impl SpircTask {
         if self.transfer_state.is_none() {
             self.handed_over = None;
         }
-        update_state
+        let moved_on = similar.is_some() && self.move_on_now_the_answer_is_in();
+        update_state || moved_on
+    }
+
+    /// Spotlight: the answer about the similar songs is in, so music that waited on it to
+    /// move on does: to the first of them, or to its end when none came. Left waiting while
+    /// more are still being asked for. Returns whether it moved on.
+    fn move_on_now_the_answer_is_in(&mut self) -> bool {
+        if !self.next_when_similar_songs_come || self.context_resolver.asks_for_similar_songs() {
+            return false;
+        }
+        self.next_when_similar_songs_come = false;
+        if let Err(why) = self.handle_next(None) {
+            error!("moving on once the similar songs were in failed: {why}");
+        }
+        true
     }
 
     // todo: is the time_delta still necessary?
@@ -1102,6 +1135,12 @@ impl SpircTask {
             } => {
                 self.connect_state
                     .set_upcoming(&rows_before, &rows_after);
+                // Every song was taken off, which ends the music after this one. Similar
+                // songs still being asked for would put songs back, so they are let go.
+                if self.connect_state.ended_by_hand() {
+                    self.context_resolver.forget_similar_songs();
+                    self.move_on_now_the_answer_is_in();
+                }
                 // The old next song may already be buffering. This swaps it, so the change
                 // of song stays gapless even when the list changes near the end of one.
                 let preloading = matches!(
@@ -1581,6 +1620,7 @@ impl SpircTask {
             self.context_resolver.clear();
         }
         self.handed_over = None;
+        self.next_when_similar_songs_come = false;
         // The music can also be handed to the device that has it, by picking it again. What
         // it plays is then what this player has, and the handover holds less of it.
         // Anything kept of another device is from before the music came here.
@@ -1709,6 +1749,11 @@ impl SpircTask {
                     }
                 }
             });
+        // Spotlight: the similar songs the other device had lined up don't come over with a
+        // plain list, so they are asked for here when the list is about to run out.
+        if carried_on {
+            self.add_autoplay_resolving_when_required();
+        }
 
         if load_from_context_uri {
             self.transfer_state = Some(transfer);
@@ -1732,6 +1777,7 @@ impl SpircTask {
 
     async fn handle_disconnect(&mut self) -> Result<(), Error> {
         self.context_resolver.clear();
+        self.next_when_similar_songs_come = false;
         // Spotlight: a handover still waiting on its playlist ends with the music leaving.
         self.transfer_state = None;
         self.handed_over = None;
@@ -1807,6 +1853,7 @@ impl SpircTask {
             self.context_resolver.clear();
         }
         self.handed_over = None;
+        self.next_when_similar_songs_come = false;
 
         self.connect_state
             .reset_context(if let PlayContext::Uri(ref uri) = cmd.context {
@@ -2235,6 +2282,8 @@ impl SpircTask {
             return;
         }
         self.context_resolver.forget_similar_songs();
+        // Music that waited on them to move on has nothing to wait for now.
+        self.move_on_now_the_answer_is_in();
         if self.connect_state.end_similar_songs() == 0 {
             return;
         }
@@ -2256,6 +2305,20 @@ impl SpircTask {
     }
 
     fn handle_next(&mut self, track_uri: Option<String>) -> Result<(), Error> {
+        // Spotlight: nothing is left to move on to, and the similar songs are on their way,
+        // as right after one song was put on. The music waits for them instead of ending,
+        // and moves on once the answer is in (`move_on_now_the_answer_is_in`).
+        if track_uri.is_none()
+            && !self.connect_state.has_next_tracks(None)
+            && self.similar_songs
+            && !self.connect_state.ended_by_hand()
+            && self.context_resolver.asks_for_similar_songs()
+        {
+            info!(target: "spotlight", "Waiting for the similar songs before moving on");
+            self.next_when_similar_songs_come = true;
+            return Ok(());
+        }
+
         let continue_playing = self.connect_state.is_playing();
 
         let current_uri = self.connect_state.current_track(|t| &t.uri);

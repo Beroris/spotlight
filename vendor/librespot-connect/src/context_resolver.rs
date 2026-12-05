@@ -250,6 +250,11 @@ impl ContextResolver {
         self.queue.retain(|resolve| resolve.update != ContextType::Autoplay);
     }
 
+    /// Spotlight: whether similar songs are being asked for and haven't come yet.
+    pub fn asks_for_similar_songs(&self) -> bool {
+        self.queue.iter().any(|resolve| resolve.update == ContextType::Autoplay)
+    }
+
     /// Spotlight: whether `resolve` failed before and so isn't asked for again: `add` leaves
     /// it out without a word.
     pub fn gave_up_on(&self, resolve: &ResolveContext) -> bool {

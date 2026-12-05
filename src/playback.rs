@@ -283,7 +283,12 @@ impl PlaybackEngine {
         if shuffle {
             // Shuffling deals a new order, so the songs Next up showed are put back in theirs.
             self._spirc.shuffle(true)?;
-            self._spirc.set_upcoming(shown.clone(), shown)?;
+            // With nothing shown there is no order to put back, and to the player an empty
+            // list of what comes up means the songs were all taken off by hand: the music
+            // would end after this song, with no similar songs to follow.
+            if !shown.is_empty() {
+                self._spirc.set_upcoming(shown.clone(), shown)?;
+            }
         }
         Ok(())
     }
