@@ -244,6 +244,9 @@ static SKIP_FROM_POSITION: AtomicU64 = AtomicU64::new(0);
 /// How much audio to keep ready. Enough to ride out a busy moment on the player
 /// thread. Pause, volume and skips don't wait for it.
 const BUFFER_MS: usize = 300;
+/// The longest the player is held for one packet dropped during a skip. It hears of the
+/// load or seek it is waited on for only after that, so this stays short.
+const DROPPED_PACKET_WAIT_MAX: Duration = Duration::from_millis(25);
 /// Fades that keep pause, mute and skips from clicking. Shorter ones can tick on loud bass,
 /// where they cut a low note off in under half a cycle.
 const FADE_MS: f32 = 6.0;
@@ -660,8 +663,11 @@ impl HighQualitySink {
     }
 
     /// Whether this packet was decoded before a skip took effect. A packet from
-    /// after it can get here just before the news does, so it waits a moment.
-    fn is_from_before_a_skip(&self) -> bool {
+    /// after it can get here just before the news does, so it waits a moment: as long as
+    /// the packet would have played for. Dropped any faster, the player runs through the
+    /// song at many times its speed, and a skip that turns out to move nothing (a Next
+    /// passed over) would come back seconds further on.
+    fn is_from_before_a_skip(&self, playing_time: Duration) -> bool {
         if !SKIPPING.load(Ordering::SeqCst) {
             return false;
         }
@@ -678,7 +684,7 @@ impl HighQualitySink {
             end_skip();
             return false;
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(playing_time.clamp(Duration::from_millis(2), DROPPED_PACKET_WAIT_MAX));
         SKIPPING.load(Ordering::SeqCst)
     }
 
@@ -797,7 +803,10 @@ impl Sink for HighQualitySink {
             self.seen_skip = skips;
             self.resampler.reset();
         }
-        if self.is_from_before_a_skip() {
+        let playing_time = packet.samples().map_or(Duration::ZERO, |samples| {
+            Duration::from_secs_f64((samples.len() / CHANNELS) as f64 / SOURCE_RATE as f64)
+        });
+        if self.is_from_before_a_skip(playing_time) {
             return Ok(());
         }
         let samples = packet.samples().map_err(|error| SinkError::OnWrite(error.to_string()))?;
