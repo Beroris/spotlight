@@ -8406,6 +8406,12 @@ fn apply_playback_to_ui(
     }
 
     let Some(track) = playback.item else {
+        // This PC's own player is playing and says so itself, as where Spotify reports
+        // nothing at all: a report that lags behind it is no reason to empty the player bar.
+        let playing_here = own_player_is_playing(&state.lock().unwrap());
+        if playing_here {
+            return;
+        }
         let parked = state.lock().unwrap().parked.is_some();
         if !parked && !should_preserve_missing_playback(state) {
             // Something that is no song plays on another device, a podcast or an advert, which
