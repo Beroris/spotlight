@@ -1,6 +1,6 @@
 [package]
 name = "spotlight"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/Beroris/spotlight"
@@ -12,6 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+# The listening log: local dates for its months and years, and its file is gzipped. Both are
+# already built for Slint and librespot.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
 axum = "0.7"
 base64 = "0.22"
 dirs = "5"
@@ -30,6 +34,8 @@ rubato = "0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Last.fm signs its calls with MD5. The same family as sha2.
+md5 = { package = "md-5", version = "0.10" }
 single-instance = "0.3"
 slint = { version = "1.7", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg"] }
 # Slint's own window backend, patched below, for opening in the tray with the window kept hidden.

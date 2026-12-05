@@ -6,30 +6,30 @@ alone it all but disappears: no frames drawn, next to no CPU, and its idle memor
 
 ## Install
 
-Download **`Spotlight-1.8.0-Setup.exe`** from the
+Download **`Spotlight-1.9.0-Setup.exe`** from the
 [latest release](https://github.com/Beroris/spotlight/releases/latest) and run it. It installs for
 your account, adds Spotlight to the Start menu and can start it in the tray when you sign in.
 Uninstall it from Settings → Apps.
 
-Rather not install anything? Take **`Spotlight-1.8.0-Portable.exe`** instead. It runs from
+Rather not install anything? Take **`Spotlight-1.9.0-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
 You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
 
 ### On a Mac
 
-Download **`Spotlight-1.8.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
+Download **`Spotlight-1.9.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
 Macs with Apple silicon (M1 or later) on macOS 11 or later. The app isn't signed by Apple, so the
 first time, macOS refuses to open it: go to System Settings → Privacy & Security and press
 **Open Anyway** beside Spotlight.
 
 ### On Linux
 
-Download **`Spotlight-1.8.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
+Download **`Spotlight-1.9.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
 
 ```sh
-tar -xzf Spotlight-1.8.0-Linux-x86_64.tar.gz
-Spotlight-1.8.0/install.sh
+tar -xzf Spotlight-1.9.0-Linux-x86_64.tar.gz
+Spotlight-1.9.0/install.sh
 ```
 
 It installs for your user, without root, and adds Spotlight to your app launcher. Settings live in
@@ -86,12 +86,37 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
   jump to it.
 - **Picks up where you left off**: open Spotlight and the last song is there, paused at the same
   spot, with the same songs coming up, shuffle and repeat as you left them. Press play to carry on.
+- **Your year**: Spotify never counts what Spotlight plays, so Spotlight keeps its own count.
+  Home has a page with your minutes, your top songs, artists and albums, and a bar for each
+  month, for any year or for all time.
+- **Saved songs**: the songs you play are kept on disk, 10 GB of them unless you change it, so
+  a replay starts at once and uses no data.
+- **Counts your plays elsewhere too**: send what you play to ListenBrainz, or to a
+  [hub of your own](#a-hub-at-home) that adds up every device.
 - **A mini player** that stays on top while you work. Drag it anywhere, double-click it to come back.
 - **Both sidebars resize**: drag their edges, double-click to reset.
 - **Plays here or anywhere**: Spotlight is a Spotify Connect device called "Spotlight PC", and it
   can control your other devices too. It never takes over playback on its own.
 - **Fits into Windows**: the media controls by the volume and on the lock screen, play and skip
   buttons on the taskbar preview, media keys and your own global shortcuts.
+
+## A hub at home
+
+Your year counts the computer it runs on. To count every device together, run the small
+`spotlight-hub` program on one computer at home that stays on. It's in this repository's
+`hub` folder and needs only a Rust toolchain:
+
+```sh
+cd hub
+cargo build --release
+target/release/spotlight-hub
+```
+
+It prints a link. Paste it into Settings → Account → Home hub on each device, and each one
+sends its plays to the hub and gets everyone's back. `spotlight-hub --link` prints the link
+again. The hub listens on port 4127 over plain HTTP, so keep it on your home network. It sets a
+copy of everything aside each day, and `--mirror LINK` sends every log on to a second hub.
+`hub/spotlight-hub.service` runs it as a user service on Linux.
 
 ## Build from source
 

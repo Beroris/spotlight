@@ -9,3 +9,6 @@ obj/
 *.log
 *.tmp
 dist/
+
+# The Last.fm API key and secret, read by build.rs. Never committed.
+lastfm.local

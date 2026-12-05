@@ -5,8 +5,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -36,19 +37,21 @@ struct File {
 /// Held while a list is read and written back, so two changes can't cross.
 static FILES: Mutex<()> = Mutex::new(());
 
+/// An account's name as part of a file name.
+pub fn safe_account(account: &str) -> String {
+    account
+        .chars()
+        .map(|letter| if letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_' | '.') { letter } else { '_' })
+        .collect()
+}
+
 /// The list's file name. Without an account it's the list from before lists were kept by
 /// account, which also holds plays from while the account wasn't known yet. The next account
 /// signed in takes those over.
 fn file_name(account: Option<&str>) -> String {
     match account {
         None => "history.json".to_string(),
-        Some(account) => {
-            let safe: String = account
-                .chars()
-                .map(|letter| if letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_' | '.') { letter } else { '_' })
-                .collect();
-            format!("history-{safe}.json")
-        }
+        Some(account) => format!("history-{}.json", safe_account(account)),
     }
 }
 
@@ -124,24 +127,154 @@ pub fn record(whose: impl FnOnce() -> Option<Option<String>>, play: Play) -> Res
     write(&path, combined(vec![play], read(&path)))
 }
 
+/// A song that counted, and how long it has played so far. The listening log is told again
+/// whenever that grows, with the same `began_ms`, which is how it knows the play.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    pub account: Option<String>,
+    /// When it first played, in milliseconds since 1970 (UTC).
+    pub began_ms: i64,
+    /// Time it spent playing, which leaves out pauses and never passes the song's length.
+    pub listened_ms: u32,
+    pub track: FullTrack,
+}
+
 /// The song the player has, and whether it has counted yet. Everything that starts or stops
 /// the clock bumps `generation`, so a wait from before does nothing.
 #[derive(Default)]
 pub struct Watch {
     song: Option<FullTrack>,
+    /// Whose plays these are.
+    account: Option<String>,
+    /// When the song first played, or zero before it has.
+    began_ms: i64,
+    /// How long it had played by the last time it stopped.
+    listened: Duration,
+    /// Since when it has been playing, while it is.
+    playing_since: Option<Instant>,
+    /// What the listening log was last told, so it hears only of more.
+    told_ms: u32,
+    /// Where the listening log hears of plays. Nowhere, in tests.
+    heard_to: Option<Sender<Heard>>,
     counted: bool,
+    /// Sent to Last.fm and ListenBrainz, which count a play later than Spotify does.
+    scrobbled: bool,
+    /// Told to them as the song playing now.
+    announced: bool,
     generation: u64,
 }
 
+/// How far into a song it is scrobbled, by Last.fm's rule, which ListenBrainz follows too:
+/// half of it, or four minutes of a long one. Songs of 30 seconds or less never are.
+pub fn scrobbles_at_ms(duration_ms: i32) -> Option<u32> {
+    let duration = duration_ms.max(0) as u32;
+    (duration > 30_000).then(|| (duration / 2).min(240_000))
+}
+
 impl Watch {
+    /// Sends every counted song, and how long it played, to the listening log.
+    pub fn report_to(&mut self, log: Sender<Heard>) {
+        self.heard_to = Some(log);
+    }
+
+    /// Whose plays the next songs are.
+    pub fn listener(&mut self, account: Option<String>) {
+        self.account = account;
+    }
+
+    fn stop_clock(&mut self) {
+        if let Some(since) = self.playing_since.take() {
+            self.listened += since.elapsed();
+        }
+    }
+
+    /// How long the song has played, once it has counted and if that is more than was last
+    /// told.
+    fn heard(&mut self) -> Option<Heard> {
+        let song = self.song.as_ref().filter(|_| self.counted)?;
+        let running = self.playing_since.map_or(Duration::ZERO, |since| since.elapsed());
+        // Never more than the song: a computer that sleeps mid-song sends no pause.
+        let listened_ms = (self.listened + running).as_millis().min(song.duration_ms.max(0) as u128) as u32;
+        if listened_ms <= self.told_ms {
+            return None;
+        }
+        self.told_ms = listened_ms;
+        Some(Heard { account: self.account.clone(), began_ms: self.began_ms, listened_ms, track: song.clone() })
+    }
+
+    /// Tells the listening log how long the song has played.
+    fn tell(&mut self) {
+        if let Some(heard) = self.heard() {
+            if let Some(log) = &self.heard_to {
+                let _ = log.send(heard);
+            }
+        }
+    }
+
+    /// Asked every so often while a counted song plays on, with the generation `playing`
+    /// gave: tells the listening log how far it has got, so closing Spotlight mid-song loses
+    /// little. False once the clock has stopped or started again since.
+    pub fn plays_on(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.tell();
+        true
+    }
+
+    /// Spotlight is closing: what the listening log hasn't heard yet, to write before it goes.
+    pub fn closing(&mut self) -> Option<Heard> {
+        self.stop_clock();
+        self.heard()
+    }
+
     /// A new song, or the same one started again.
     pub fn song_changed(&mut self, song: FullTrack) {
+        self.stop_clock();
+        self.tell();
+        self.began_ms = 0;
+        self.listened = Duration::ZERO;
+        self.told_ms = 0;
         self.song = Some(song);
         self.counted = false;
+        self.scrobbled = false;
+        self.announced = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Which start of the clock it is now, for a wait begun by `playing`, even one for a song
+    /// that has counted already.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Asked just after `playing`, with the generation it gave: how long until the song is
+    /// scrobbled, unless it has been already or never will be.
+    pub fn scrobble_wait(&self, uri: &str, position_ms: u32) -> Option<Duration> {
+        let song = self.song.as_ref().filter(|song| song.uri == uri && !self.scrobbled)?;
+        let needed = scrobbles_at_ms(song.duration_ms)?;
+        Some(Duration::from_millis(needed.saturating_sub(position_ms) as u64))
+    }
+
+    /// The song, if it is still playing as it was when the wait began. Sent only once.
+    pub fn scrobbles(&mut self, generation: u64) -> Option<FullTrack> {
+        if generation != self.generation || self.scrobbled {
+            return None;
+        }
+        self.scrobbled = true;
+        self.song.clone()
+    }
+
+    /// The song playing, the first time it plays, to tell the scrobblers about.
+    pub fn announce(&mut self, uri: &str) -> Option<FullTrack> {
+        let song = self.song.as_ref().filter(|song| song.uri == uri && !self.announced)?.clone();
+        self.announced = true;
+        Some(song)
+    }
+
     pub fn stopped(&mut self) {
+        self.stop_clock();
+        self.tell();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -149,6 +282,14 @@ impl Watch {
     /// the generation to hand back to `counts`, unless it has counted already.
     pub fn playing(&mut self, uri: &str, position_ms: u32) -> Option<(Duration, u64)> {
         self.generation = self.generation.wrapping_add(1);
+        if self.song.as_ref().is_some_and(|song| song.uri == uri) {
+            // Also sent for a seek while playing, which is no pause.
+            self.stop_clock();
+            self.playing_since = Some(Instant::now());
+            if self.began_ms == 0 {
+                self.began_ms = now_ms();
+            }
+        }
         let song = self.song.as_ref().filter(|song| song.uri == uri && !self.counted)?;
         // A song shorter than the usual wait counts just before its end.
         let needed = COUNTS_AFTER_MS.min((song.duration_ms.max(0) as u32).saturating_sub(1_000));
@@ -161,6 +302,7 @@ impl Watch {
             return None;
         }
         self.counted = true;
+        self.tell();
         self.song.clone()
     }
 }
@@ -237,6 +379,80 @@ pub fn parse_time_ms(text: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::models::Album;
+
+    #[test]
+    fn the_listening_log_hears_how_long_a_counted_song_played() {
+        let (log, heard) = std::sync::mpsc::channel();
+        let mut watch = Watch::default();
+        watch.report_to(log);
+        watch.listener(Some("me".to_string()));
+        watch.song_changed(song("a", 200_000));
+        let (_, generation) = watch.playing("a", 0).unwrap();
+        // Not before it counts.
+        watch.stopped();
+        assert!(heard.try_recv().is_err());
+        let (_, generation_again) = watch.playing("a", 0).unwrap();
+        assert_ne!(generation, generation_again);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(watch.counts(generation_again).is_some());
+        let first = heard.try_recv().unwrap();
+        assert_eq!(first.account.as_deref(), Some("me"));
+        assert_eq!(first.track.uri, "a");
+        assert!(first.began_ms > 0);
+        assert!(first.listened_ms >= 15, "{}", first.listened_ms);
+        // More once it has played on, as the same play. A pause in between isn't listening.
+        std::thread::sleep(Duration::from_millis(15));
+        watch.stopped();
+        let second = heard.try_recv().unwrap();
+        assert_eq!(second.began_ms, first.began_ms);
+        assert!(second.listened_ms >= first.listened_ms + 15);
+        std::thread::sleep(Duration::from_millis(30));
+        watch.song_changed(song("b", 200_000));
+        assert!(heard.try_recv().is_err(), "nothing new to tell");
+        // The next song is a play of its own.
+        let (_, generation) = watch.playing("b", 0).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        watch.counts(generation);
+        let next = heard.try_recv().unwrap();
+        assert_eq!(next.track.uri, "b");
+        assert!(next.listened_ms < second.listened_ms);
+    }
+
+    #[test]
+    fn a_song_is_never_heard_for_longer_than_it_lasts() {
+        let (log, heard) = std::sync::mpsc::channel();
+        let mut watch = Watch::default();
+        watch.report_to(log);
+        watch.song_changed(song("a", 20));
+        let (_, generation) = watch.playing("a", 0).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        watch.counts(generation);
+        assert_eq!(heard.try_recv().unwrap().listened_ms, 20);
+    }
+
+    #[test]
+    fn a_song_playing_on_keeps_the_log_up_to_date_until_the_clock_stops() {
+        let (log, heard) = std::sync::mpsc::channel();
+        let mut watch = Watch::default();
+        watch.report_to(log);
+        watch.song_changed(song("a", 200_000));
+        let (_, generation) = watch.playing("a", 0).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        watch.counts(generation);
+        let counted = heard.try_recv().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(watch.plays_on(generation));
+        let later = heard.try_recv().unwrap();
+        assert!(later.listened_ms > counted.listened_ms);
+        // Closing gives the rest itself, as the log's own thread may not get to it in time.
+        std::thread::sleep(Duration::from_millis(5));
+        let last = watch.closing().unwrap();
+        assert!(last.listened_ms > later.listened_ms);
+        assert!(heard.try_recv().is_err());
+        assert!(watch.closing().is_none());
+        watch.stopped();
+        assert!(!watch.plays_on(generation));
+    }
 
     fn song(uri: &str, duration_ms: i32) -> FullTrack {
         FullTrack {
@@ -340,5 +556,31 @@ mod tests {
         watch.song_changed(song("a", 12_000));
         let (wait, _) = watch.playing("a", 0).unwrap();
         assert_eq!(wait, Duration::from_secs(11));
+    }
+
+    #[test]
+    fn a_song_is_scrobbled_halfway_or_after_four_minutes_once() {
+        assert_eq!(scrobbles_at_ms(30_000), None);
+        assert_eq!(scrobbles_at_ms(200_000), Some(100_000));
+        assert_eq!(scrobbles_at_ms(600_000), Some(240_000));
+
+        let mut watch = Watch::default();
+        watch.song_changed(song("a", 200_000));
+        let _ = watch.playing("a", 40_000);
+        let generation = watch.generation();
+        assert_eq!(watch.scrobble_wait("a", 40_000), Some(Duration::from_secs(60)));
+        assert!(watch.announce("a").is_some());
+        assert!(watch.announce("a").is_none());
+        assert!(watch.scrobbles(generation).is_some());
+        assert!(watch.scrobbles(generation).is_none());
+        assert_eq!(watch.scrobble_wait("a", 150_000), None);
+
+        // A pause cancels it, and playing on waits only for what's left.
+        watch.song_changed(song("b", 200_000));
+        let (_, generation) = watch.playing("b", 0).unwrap();
+        watch.stopped();
+        assert!(watch.scrobbles(generation).is_none());
+        let _ = watch.playing("b", 90_000);
+        assert_eq!(watch.scrobble_wait("b", 90_000), Some(Duration::from_secs(10)));
     }
 }

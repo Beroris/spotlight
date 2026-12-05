@@ -98,6 +98,7 @@ pub fn new_config() -> AppConfig {
         show_time_column: true,
         compact_sidebars: false,
         mini_on_top: true,
+        mini_scale: 1.0,
         theme_mode: "Dark".into(),
         accent_color: "Green".into(),
         audio_quality: "Normal".into(),
@@ -105,6 +106,8 @@ pub fn new_config() -> AppConfig {
         autoplay_similar: true,
         remember_volume: true,
         volume_from: "Any".into(),
+        song_cache_gb: crate::models::default_song_cache_gb(),
+        hub: None,
         last_volume_percent: 100,
         global_hotkeys: true,
         media_keys_enabled: true,
@@ -123,6 +126,7 @@ pub fn new_config() -> AppConfig {
         album_colors: true,
         bar_shape: "Docked".into(),
         bar_look: "Glass".into(),
+        bar_layout: "Left".into(),
         bar_blur: true,
         log_level: "Info".into(),
         check_for_updates: true,
@@ -151,6 +155,13 @@ fn tidy_config(cfg: &mut AppConfig) {
     if !matches!(cfg.bar_look.as_str(), "Glass" | "Frosted" | "Smoked") {
         cfg.bar_look = "Glass".into();
     }
+    if !matches!(cfg.bar_layout.as_str(), "Left" | "Centre") {
+        cfg.bar_layout = "Left".into();
+    }
+    if !cfg.mini_scale.is_finite() {
+        cfg.mini_scale = 1.0;
+    }
+    cfg.mini_scale = cfg.mini_scale.clamp(crate::window_chrome::MINI_SCALE_MIN, crate::window_chrome::MINI_SCALE_MAX);
     if !matches!(cfg.accent_color.as_str(), "Green" | "Blue" | "Purple" | "White") {
         cfg.accent_color = "Green".into();
     }

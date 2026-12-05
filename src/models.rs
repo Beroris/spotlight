@@ -28,6 +28,9 @@ pub struct AppConfig {
     /// physical pixels.
     #[serde(default)]
     pub mini_position: Option<(i32, i32)>,
+    /// The mini player's size as the mouse wheel left it, against its usual size.
+    #[serde(default = "default_mini_scale")]
+    pub mini_scale: f32,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
     #[serde(default = "default_accent_color")]
@@ -50,6 +53,19 @@ pub struct AppConfig {
     /// "Spotlight" on another device, or "None". Anything else is read as "Any".
     #[serde(default = "default_volume_from")]
     pub volume_from: String,
+    /// How many GB of played songs the player keeps on disk, so replays start at once and use
+    /// no data. Zero keeps none.
+    #[serde(default = "default_song_cache_gb")]
+    pub song_cache_gb: u32,
+    /// Signed in to Last.fm, to count plays there.
+    #[serde(default)]
+    pub lastfm: Option<crate::scrobble::LastfmSession>,
+    /// Signed in to ListenBrainz, to count plays there.
+    #[serde(default)]
+    pub listenbrainz: Option<crate::scrobble::ListenBrainzUser>,
+    /// The hub at home that keeps every device's listening log together.
+    #[serde(default)]
+    pub hub: Option<crate::hub::HubLink>,
     /// Resume the last session on this PC when Spotlight opens. Off by default
     /// so launching the app never takes over playback from another device.
     #[serde(default)]
@@ -95,6 +111,11 @@ pub struct AppConfig {
     /// What the player bar is made of: "Glass", "Frosted" or "Smoked".
     #[serde(default = "default_bar_look")]
     pub bar_look: String,
+    /// How the player bar lays out the song: "Left" puts it at the start with the progress
+    /// along the bar's top edge; "Centre" puts it in a display in the middle, with the
+    /// buttons at the start.
+    #[serde(default = "default_bar_layout")]
+    pub bar_layout: String,
     /// Blur the page behind the glass player bar.
     #[serde(default = "default_true")]
     pub bar_blur: bool,
@@ -207,6 +228,14 @@ fn default_bar_look() -> String {
     "Glass".to_string()
 }
 
+fn default_bar_layout() -> String {
+    "Left".to_string()
+}
+
+fn default_mini_scale() -> f32 {
+    1.0
+}
+
 fn default_theme_mode() -> String {
     "Dark".to_string()
 }
@@ -217,6 +246,10 @@ fn default_accent_color() -> String {
 
 fn default_volume_from() -> String {
     "Any".to_string()
+}
+
+pub fn default_song_cache_gb() -> u32 {
+    10
 }
 
 fn default_audio_quality() -> String {
