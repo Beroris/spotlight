@@ -177,8 +177,9 @@ impl PlaybackEngine {
     pub fn is_finished(&self) -> bool {
         self._spirc_task.is_finished()
     }
-    pub fn next(&self) -> Result<()> {
-        self._spirc.next()?;
+    /// `skip` is what `audio_output::begin_skip` gave for this press.
+    pub fn next(&self, skip: u64) -> Result<()> {
+        self._spirc.next_after_skip(skip)?;
         Ok(())
     }
 

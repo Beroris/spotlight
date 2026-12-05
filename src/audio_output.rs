@@ -234,6 +234,9 @@ static USER_VOLUME_AT: AtomicU64 = AtomicU64::new(0);
 static SKIPPING: AtomicBool = AtomicBool::new(false);
 static SKIP_AT: AtomicU64 = AtomicU64::new(0);
 static SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Held while a skip begins and while one is ended for having moved nothing, so that the
+/// second can't end a skip begun after it looked.
+static SKIP_GATE: Mutex<()> = Mutex::new(());
 /// Where the player was in the music when the skip began. Once it has moved on, everything
 /// it hands over is from the new place, even before the app has read the news.
 static SKIP_FROM_POSITION: AtomicU64 = AtomicU64::new(0);
@@ -286,14 +289,32 @@ fn clear_queue() {
 }
 
 /// Drops what's buffered, because the user asked for a different place in the
-/// music. Silence lasts until `end_skip`, when the player has moved.
-pub fn begin_skip() {
-    SKIP_FROM_POSITION.store(player_position_generation(), Ordering::SeqCst);
-    SKIP_AT.store(clock_ms(), Ordering::SeqCst);
-    SKIPPING.store(true, Ordering::SeqCst);
-    SKIP_COUNT.fetch_add(1, Ordering::SeqCst);
+/// music. Silence lasts until `end_skip`, when the player has moved. Gives the skip's number,
+/// for the player to say that this one moved nothing.
+pub fn begin_skip() -> u64 {
+    let skip = {
+        let _gate = SKIP_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        SKIP_FROM_POSITION.store(player_position_generation(), Ordering::SeqCst);
+        SKIP_AT.store(clock_ms(), Ordering::SeqCst);
+        let skip = SKIP_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        SKIPPING.store(true, Ordering::SeqCst);
+        skip
+    };
     clear_queue();
     wake_player();
+    skip
+}
+
+/// Ends the skip if the player said that it, the newest one, moved nothing: a Next passed
+/// over, with the song playing on. A skip begun since is another one and stays.
+fn end_a_skip_that_moved_nothing() -> bool {
+    let _gate = SKIP_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let moved_nothing = librespot_playback::player::SKIP_THAT_MOVED_NOTHING.load(Ordering::SeqCst);
+    if moved_nothing != SKIP_COUNT.load(Ordering::SeqCst) {
+        return false;
+    }
+    end_skip();
+    true
 }
 
 pub fn end_skip() {
@@ -648,6 +669,9 @@ impl HighQualitySink {
         // of it instead would drop real music, about ten times faster than it plays.
         if player_position_generation() != SKIP_FROM_POSITION.load(Ordering::SeqCst) {
             end_skip();
+            return false;
+        }
+        if end_a_skip_that_moved_nothing() {
             return false;
         }
         if clock_ms().saturating_sub(SKIP_AT.load(Ordering::SeqCst)) >= SKIP_TIMEOUT_MS {

@@ -148,7 +148,8 @@ enum SpircCommand {
     PlayPause,
     Pause,
     Prev,
-    Next,
+    /// Spotlight: with the number of the skip the app made for it, if it made one.
+    Next(Option<u64>),
     VolumeUp,
     VolumeDown,
     Shutdown,
@@ -551,7 +552,14 @@ impl Spirc {
     ///
     /// Does nothing if we are not the active device.
     pub fn next(&self) -> Result<(), Error> {
-        Ok(self.commands.send(SpircCommand::Next)?)
+        Ok(self.commands.send(SpircCommand::Next(None))?)
+    }
+
+    /// Spotlight: Next, from an app whose sink went quiet for it as skip number `skip`. If
+    /// the press moves nothing, the sink is told so for that skip (`a_skip_moved_nothing` in
+    /// librespot-playback).
+    pub fn next_after_skip(&self, skip: u64) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::Next(Some(skip)))?)
     }
 
     /// Increases the volume by configured steps of [ConnectConfig].
@@ -1100,11 +1108,12 @@ impl SpircTask {
             SpircCommand::PlayPause => self.handle_play_pause(),
             SpircCommand::Pause => self.handle_pause(),
             SpircCommand::Prev => self.handle_prev()?,
-            SpircCommand::Next => {
-                if self.handle_next_pressed(None)? {
+            SpircCommand::Next(app_skip) => {
+                let passed_over = self.handle_next_pressed(None)?;
+                if let Some(skip) = app_skip.filter(|_| passed_over) {
                     // The app went quiet for the next song when the button was pressed, and
                     // waits to hear where the music went. It is told the song goes on.
-                    crate::playback::player::a_skip_moved_nothing();
+                    crate::playback::player::a_skip_moved_nothing(skip);
                 }
             }
             SpircCommand::VolumeUp => self.handle_volume_up(),

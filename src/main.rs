@@ -365,9 +365,10 @@ struct PlaybackClock {
 enum LocalPlayerAction {
     Play,
     Pause,
-    Next,
+    /// With the number of the skip the sound went quiet for (`audio_output::begin_skip`).
+    Next(u64),
     /// Next, playing even if it was paused. Sent together so nothing can come between.
-    NextAndPlay,
+    NextAndPlay(u64),
     Previous,
 }
 
@@ -383,8 +384,8 @@ impl LocalPlayerAction {
         match self {
             Self::Play => engine.play(),
             Self::Pause => engine.pause(),
-            Self::Next => engine.next(),
-            Self::NextAndPlay => engine.next().and_then(|()| engine.play()),
+            Self::Next(skip) => engine.next(skip),
+            Self::NextAndPlay(skip) => engine.next(skip).and_then(|()| engine.play()),
             Self::Previous => engine.previous(),
         }
     }
@@ -7180,9 +7181,9 @@ fn skip_here(
     runtime: &Arc<Runtime>,
     state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
-    action: LocalPlayerAction,
+    action: fn(u64) -> LocalPlayerAction,
 ) {
-    audio_output::begin_skip();
+    let action = action(audio_output::begin_skip());
     begin_fast_playback_refresh(state, Duration::from_secs(3));
     if let Some(ui) = ui_weak.upgrade() {
         optimistic_advance_queue(&ui, state);
