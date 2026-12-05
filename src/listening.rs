@@ -379,10 +379,11 @@ fn hub_copy(account: &str) -> Result<PathBuf> {
 
 /// Whether a hub device's plays are all this computer's own: its log under the name it had
 /// before the hub was connected again, which gives it a new one. Shown as a device of its
-/// own, this computer would be counted twice.
+/// own, this computer would be counted twice. A play is told by when it began: how long it
+/// was heard for may have grown here since the hub was last sent it.
 fn is_an_old_copy_of(theirs: &[(i64, u32)], here: &[(i64, u32)]) -> bool {
-    let here: std::collections::HashSet<&(i64, u32)> = here.iter().collect();
-    !theirs.is_empty() && theirs.iter().all(|play| here.contains(play))
+    let here: std::collections::HashSet<i64> = here.iter().map(|play| play.0).collect();
+    !theirs.is_empty() && theirs.iter().all(|play| here.contains(&play.0))
 }
 
 /// Everything `account` played here, and on its other devices if a hub joins them.
@@ -525,7 +526,7 @@ mod tests {
         assert!(is_an_old_copy_of(&[(10, 30), (50, 200)], &here), "from before more was played");
         assert!(is_an_old_copy_of(&here, &here));
         assert!(!is_an_old_copy_of(&[(10, 30), (60, 200)], &here), "a play that isn't from here");
-        assert!(!is_an_old_copy_of(&[(10, 31)], &here), "heard for longer there");
+        assert!(is_an_old_copy_of(&[(10, 12)], &here), "sent to the hub while it was still playing");
         assert!(!is_an_old_copy_of(&[], &here), "nothing to tell by");
     }
 
