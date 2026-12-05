@@ -281,8 +281,9 @@ Now:
     (`Spirc::next_after_skip`) and is answered with `a_skip_moved_nothing` (in
     librespot-playback) for that number: the song goes on, less what was dropped between
     the press and the answer, which is what the app held (about 300 ms) and what was
-    decoded until this was reached. The app's sink drops no faster than the song plays,
-    so that is as long as the answer took. A skip made since isn't ended by it. "Repeat this
+    decoded until this was reached. The app's sink drops at about the speed the song plays
+    (each dropped packet takes its own playing time, 2 to 25 ms), so that is about as
+    long as the answer took. A skip made since isn't ended by it. "Repeat this
     song" goes off, as Next always does.
   - Taking every song off what comes up (`SetUpcoming`) lets go of similar songs still
     being asked for, which would have put songs back.

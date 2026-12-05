@@ -118,8 +118,10 @@ pub static POSITION_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// skip made since has another number and isn't ended by this.
 pub static SKIP_THAT_MOVED_NOTHING: AtomicU64 = AtomicU64::new(0);
 
+/// The numbers only go up, and two presses can be answered out of order: the answer to the
+/// earlier one doesn't take the place of the later one's.
 pub fn a_skip_moved_nothing(skip: u64) {
-    SKIP_THAT_MOVED_NOTHING.store(skip, Ordering::SeqCst);
+    SKIP_THAT_MOVED_NOTHING.fetch_max(skip, Ordering::SeqCst);
 }
 
 enum PlayerCommand {
