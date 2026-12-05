@@ -1100,7 +1100,14 @@ impl SpircTask {
             SpircCommand::PlayPause => self.handle_play_pause(),
             SpircCommand::Pause => self.handle_pause(),
             SpircCommand::Prev => self.handle_prev()?,
-            SpircCommand::Next => self.handle_next_pressed(None)?,
+            SpircCommand::Next => {
+                if self.handle_next_pressed(None)? {
+                    // The app went quiet for the next song when the button was pressed and
+                    // only a move in the music ends that, so the song is put where it is.
+                    let at = self.position();
+                    self.handle_seek(at);
+                }
+            }
             SpircCommand::VolumeUp => self.handle_volume_up(),
             SpircCommand::VolumeDown => self.handle_volume_down(),
             SpircCommand::Shuffle(shuffle) => self.handle_shuffle(shuffle)?,
@@ -1571,7 +1578,9 @@ impl SpircTask {
                     self.handle_shuffle(shuffle)?;
                 }
             }
-            SkipNext(skip_next) => self.handle_next_pressed(skip_next.track.map(|t| t.uri))?,
+            SkipNext(skip_next) => {
+                self.handle_next_pressed(skip_next.track.map(|t| t.uri))?;
+            }
             SkipPrev(_) => self.handle_prev()?,
             Resume(_) if matches!(self.play_status, SpircPlayStatus::Stopped) => {
                 self.load_track(true, 0)?
@@ -2284,8 +2293,8 @@ impl SpircTask {
     /// move on to while the similar songs are still on their way, as in the moment after one
     /// song was put on, the press is passed over and the song plays on: moving on would end
     /// the music, and the songs would arrive to a silent player. A song that ends by itself
-    /// isn't held back by this.
-    fn handle_next_pressed(&mut self, track_uri: Option<String>) -> Result<(), Error> {
+    /// isn't held back by this. Says whether the press was passed over.
+    fn handle_next_pressed(&mut self, track_uri: Option<String>) -> Result<bool, Error> {
         if track_uri.is_none()
             && !self.connect_state.has_next_tracks(None)
             && self.similar_songs
@@ -2296,9 +2305,15 @@ impl SpircTask {
                 target: "spotlight",
                 "Next was pressed while the similar songs were still on their way. The song plays on"
             );
-            return Ok(());
+            // Next ends "repeat this song" as it always does, or the song would go round
+            // again once the similar songs are here.
+            if self.connect_state.repeat_track() {
+                self.handle_repeat_track(false);
+            }
+            return Ok(true);
         }
-        self.handle_next(track_uri)
+        self.handle_next(track_uri)?;
+        Ok(false)
     }
 
     fn handle_next(&mut self, track_uri: Option<String>) -> Result<(), Error> {
