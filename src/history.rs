@@ -156,6 +156,8 @@ pub struct Watch {
     told_ms: u32,
     /// Where the listening log hears of plays. Nowhere, in tests.
     heard_to: Option<Sender<Heard>>,
+    /// How long a song must really have played before the log hears of it.
+    heard_after_ms: u32,
     counted: bool,
     /// Sent to Last.fm and ListenBrainz, which count a play later than Spotify does.
     scrobbled: bool,
@@ -175,6 +177,7 @@ impl Watch {
     /// Sends every counted song, and how long it played, to the listening log.
     pub fn report_to(&mut self, log: Sender<Heard>) {
         self.heard_to = Some(log);
+        self.heard_after_ms = COUNTS_AFTER_MS;
     }
 
     /// Whose plays the next songs are.
@@ -189,12 +192,18 @@ impl Watch {
     }
 
     /// How long the song has played, once it has counted and if that is more than was last
-    /// told.
+    /// told. A song counts by where it has got to, so one picked up near its end counts at
+    /// once: the log waits until it has really played half a minute, or nearly all of a
+    /// shorter song.
     fn heard(&mut self) -> Option<Heard> {
         let song = self.song.as_ref().filter(|_| self.counted)?;
         let running = self.playing_since.map_or(Duration::ZERO, |since| since.elapsed());
         // Never more than the song: a computer that sleeps mid-song sends no pause.
         let listened_ms = (self.listened + running).as_millis().min(song.duration_ms.max(0) as u128) as u32;
+        let needed = self.heard_after_ms.min((song.duration_ms.max(0) as u32).saturating_sub(1_000));
+        if listened_ms < needed {
+            return None;
+        }
         if listened_ms <= self.told_ms {
             return None;
         }
@@ -385,6 +394,7 @@ mod tests {
         let (log, heard) = std::sync::mpsc::channel();
         let mut watch = Watch::default();
         watch.report_to(log);
+        watch.heard_after_ms = 0;
         watch.listener(Some("me".to_string()));
         watch.song_changed(song("a", 200_000));
         let (_, generation) = watch.playing("a", 0).unwrap();
@@ -419,10 +429,45 @@ mod tests {
     }
 
     #[test]
+    fn a_song_picked_up_near_its_end_is_no_play_until_it_has_really_played() {
+        let (log, heard) = std::sync::mpsc::channel();
+        let mut watch = Watch::default();
+        watch.report_to(log);
+        watch.heard_after_ms = 40;
+        watch.song_changed(song("a", 200_000));
+        // Picked up three minutes in, it counts at once for Recently played.
+        let (wait, generation) = watch.playing("a", 180_000).unwrap();
+        assert_eq!(wait, Duration::ZERO);
+        assert!(watch.counts(generation).is_some());
+        assert!(heard.try_recv().is_err(), "a moment's play isn't in the log");
+        // The next song comes right after: still nothing of the first.
+        std::thread::sleep(Duration::from_millis(5));
+        watch.song_changed(song("b", 200_000));
+        assert!(heard.try_recv().is_err());
+        // One that plays on is in once it has played long enough.
+        let (_, generation) = watch.playing("b", 180_000).unwrap();
+        watch.counts(generation);
+        assert!(heard.try_recv().is_err());
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(watch.plays_on(generation));
+        let play = heard.try_recv().unwrap();
+        assert_eq!(play.track.uri, "b");
+        assert!(play.listened_ms >= 40);
+        // A song shorter than the wait needs all but its last second.
+        watch.heard_after_ms = COUNTS_AFTER_MS;
+        watch.song_changed(song("c", 1_020));
+        let (_, generation) = watch.playing("c", 0).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        watch.counts(generation);
+        assert_eq!(heard.try_recv().unwrap().track.uri, "c");
+    }
+
+    #[test]
     fn a_song_is_never_heard_for_longer_than_it_lasts() {
         let (log, heard) = std::sync::mpsc::channel();
         let mut watch = Watch::default();
         watch.report_to(log);
+        watch.heard_after_ms = 0;
         watch.song_changed(song("a", 20));
         let (_, generation) = watch.playing("a", 0).unwrap();
         std::thread::sleep(Duration::from_millis(40));
@@ -435,6 +480,7 @@ mod tests {
         let (log, heard) = std::sync::mpsc::channel();
         let mut watch = Watch::default();
         watch.report_to(log);
+        watch.heard_after_ms = 0;
         watch.song_changed(song("a", 200_000));
         let (_, generation) = watch.playing("a", 0).unwrap();
         std::thread::sleep(Duration::from_millis(5));

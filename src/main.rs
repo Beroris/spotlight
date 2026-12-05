@@ -2741,25 +2741,40 @@ fn bind_callbacks(
         let ui_weak = ui.as_weak();
         move |choice| {
             let turn = YEAR_ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            let every_device = state.lock().unwrap().config.hub.is_some();
-            let account = state.lock().unwrap().config.account_id.clone();
+            let (hub, account) = {
+                let guard = state.lock().unwrap();
+                (guard.config.hub.clone(), guard.config.account_id.clone())
+            };
+            let every_device = hub.is_some();
             let ui_weak = ui_weak.clone();
             runtime.spawn(async move {
-                let now_s = history::now_ms() / 1000;
-                let shown = tokio::task::spawn_blocking(move || {
-                    let mut shown = year_numbers(&listening::load(account.as_deref()), choice, now_s, &listening::local_date);
-                    shown.every_device = every_device;
-                    shown
-                })
-                .await;
-                let _ = slint::invoke_from_event_loop(move || {
-                    let (Some(ui), Ok(shown)) = (ui_weak.upgrade(), shown) else { return };
-                    if YEAR_ASKS.load(Ordering::Relaxed) != turn {
-                        return;
+                // What is on this computer at once, then again with what the hub has now: the
+                // other devices' plays would otherwise be up to an hour old.
+                for pass in 0..2 {
+                    if pass == 1 {
+                        let (Some(hub), Some(account)) = (&hub, &account) else { break };
+                        if !year_asks_hub() || hub::sync(hub, account).await.is_err() {
+                            break;
+                        }
                     }
-                    *YEAR_SHOWN.lock().unwrap() = Some(shown);
-                    paint_year(&ui);
-                });
+                    let account = account.clone();
+                    let now_s = history::now_ms() / 1000;
+                    let shown = tokio::task::spawn_blocking(move || {
+                        let mut shown = year_numbers(&listening::load(account.as_deref()), choice, now_s, &listening::local_date);
+                        shown.every_device = every_device;
+                        shown
+                    })
+                    .await;
+                    let ui_weak = ui_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let (Some(ui), Ok(shown)) = (ui_weak.upgrade(), shown) else { return };
+                        if YEAR_ASKS.load(Ordering::Relaxed) != turn {
+                            return;
+                        }
+                        *YEAR_SHOWN.lock().unwrap() = Some(shown);
+                        paint_year(&ui);
+                    });
+                }
             });
         }
     });
@@ -4623,6 +4638,18 @@ fn grouped(number: u64) -> String {
         text.push(digit);
     }
     text
+}
+
+/// Whether the page may ask the hub now: not more than twice a minute, as choosing another
+/// year asks again.
+fn year_asks_hub() -> bool {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
 }
 
 /// The page's last line: since when it counts, and which devices.
