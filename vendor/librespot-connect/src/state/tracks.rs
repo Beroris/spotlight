@@ -233,6 +233,30 @@ impl<'ct> ConnectState {
         Ok(Some(self.current_track(|t| t)))
     }
 
+    /// Spotlight: moves on to the song with this address among those coming up, as when a
+    /// row is picked on another device, passing over the ones before it. Says whether it
+    /// is coming up: if not, as when the rows shown there were out of date, nothing is
+    /// changed. Going on song after song to find it never ended then, and with it the
+    /// player took no more commands.
+    pub fn next_track_to(&mut self, uri: &str) -> Result<bool, Error> {
+        let is_it = |track: &ProvidedTrack| {
+            track.uri == uri
+                && !track.is_unavailable()
+                && !track.uid.starts_with(IDENTIFIER_DELIMITER)
+        };
+        let Some(rows_before_it) = self.next_tracks().iter().position(is_it) else {
+            return Ok(false);
+        };
+        // Each step takes a row at least, so this many reach it.
+        for _ in 0..=rows_before_it {
+            let moved_on = self.next_track()?.is_some();
+            if !moved_on || self.current_track(|track| track.uri == uri) {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     pub fn current_track<F: Fn(&'ct MessageField<ProvidedTrack>) -> R, R>(
         &'ct self,
         access: F,
@@ -241,8 +265,6 @@ impl<'ct> ConnectState {
     }
 
     pub fn set_track(&mut self, track: ProvidedTrack) {
-        // Spotlight: remembered, so it doesn't come back as a similar song.
-        self.is_heard(&track.uri);
         self.player_mut().track = MessageField::some(track)
     }
 
@@ -472,7 +494,7 @@ impl<'ct> ConnectState {
             }
             self.ended_by_hand = true;
             self.list_ended_by_hand = true;
-            self.emptied_at = Some(Instant::now());
+            self.emptied = Some((Instant::now(), self.player().queue_revision.clone()));
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));
             upcoming.append(&mut waiting);

@@ -154,6 +154,13 @@ impl ConnectState {
         self.list_ended_by_hand
     }
 
+    /// Notes the song playing as it is loaded. One passed over on the way to a row picked
+    /// further down is never loaded, and isn't noted.
+    pub fn hears_the_song_playing(&mut self) {
+        let uri = self.player().track.uri.clone();
+        self.is_heard(&uri);
+    }
+
     /// Notes a song that plays. The similar songs let go when Next up is emptied took with
     /// them which of them had played, and the ones that came for the next song put on could
     /// bring one heard minutes before.
@@ -169,23 +176,43 @@ impl ConnectState {
     }
 
     /// `songs` without those of the list, the similar songs already here and the songs
-    /// that have played, so nothing comes round again. If that leaves nothing they are all
-    /// kept: a repeat beats silence.
+    /// that have played, so nothing comes round again. If that leaves nothing that can
+    /// play, the ones that played are let back in, as a repeat beats silence, and if that
+    /// still leaves nothing they are all kept.
     pub(super) fn not_here_yet(&self, songs: Vec<ProvidedTrack>) -> Vec<ProvidedTrack> {
         let here: HashSet<&str> = [self.context.as_ref(), self.autoplay_context.as_ref()]
             .into_iter()
             .flatten()
             .flat_map(|list| list.tracks.iter().map(|track| track.uri.as_str()))
-            // What played before the music came here from another device.
-            .chain(self.prev_tracks().iter().map(|track| track.uri.as_str()))
-            .chain(self.heard.iter().map(String::as_str))
             .collect();
-        let mut seen = HashSet::new();
-        let new: Vec<ProvidedTrack> = songs
+        let played: HashSet<&str> = self
+            .heard
             .iter()
-            .filter(|track| !here.contains(track.uri.as_str()) && seen.insert(track.uri.as_str()))
-            .cloned()
+            .map(String::as_str)
+            // What played on another device before the music came here.
+            .chain(self.prev_tracks().iter().map(|track| track.uri.as_str()))
             .collect();
+        let without = |those_that_played: bool| -> Vec<ProvidedTrack> {
+            let mut seen = HashSet::new();
+            songs
+                .iter()
+                .filter(|track| {
+                    let uri = track.uri.as_str();
+                    // One that couldn't be played before is passed over when its turn
+                    // comes. Alone it would count as something new and keep the rest out.
+                    !track.is_unavailable()
+                        && !here.contains(uri)
+                        && !(those_that_played && played.contains(uri))
+                        && seen.insert(uri)
+                })
+                .cloned()
+                .collect()
+        };
+        let new = without(true);
+        if !new.is_empty() {
+            return new;
+        }
+        let new = without(false);
         if new.is_empty() { songs } else { new }
     }
 
@@ -298,6 +325,18 @@ mod tests {
             player_state: MessageField::some(PlayerState::default()),
             ..Default::default()
         });
+        start(&mut state, list);
+        state
+    }
+
+    /// Other music starts: the first of these songs plays from a list of them. In a player
+    /// that played before, it is as when a song is played from search while nothing plays.
+    fn start(state: &mut ConnectState, list: &[&str]) {
+        state.reset_context(crate::state::context::ResetContext::Completely);
+        state.set_next_tracks(Vec::new());
+        state.clear_prev_track();
+        state.active_context = ContextType::Default;
+        state.fill_up_context = ContextType::Default;
         let tracks: Vec<ProvidedTrack> = list
             .iter()
             .enumerate()
@@ -321,8 +360,36 @@ mod tests {
         });
         state.player_mut().context_uri = "spotify:web-api".to_string();
         state.set_track(first);
+        state.hears_the_song_playing();
         state.fill_up_next_tracks().unwrap();
-        state
+    }
+
+    /// A queue another device sends whole, naming the revision of the rows it was made from.
+    fn queue_sent(songs: &[&str], made_from: &str) -> crate::core::dealer::protocol::SetQueueCommand {
+        use crate::core::dealer::protocol::{LoggingParams, SetQueueCommand};
+        SetQueueCommand {
+            next_tracks: songs
+                .iter()
+                .enumerate()
+                .map(|(at, name)| ProvidedTrack { uri: song(name), uid: format!("s{at}"), ..Default::default() })
+                .collect(),
+            prev_tracks: Vec::new(),
+            queue_revision: made_from.to_string(),
+            logging_params: LoggingParams {
+                interaction_ids: None,
+                device_identifier: None,
+                command_initiated_time: None,
+                page_instance_ids: None,
+                command_id: None,
+            },
+        }
+    }
+
+    /// Next, as the player goes on to a song and loads it.
+    fn goes_on(state: &mut ConnectState) -> String {
+        state.next_track().unwrap();
+        state.hears_the_song_playing();
+        state.current_track(|track| name(&track.uri))
     }
 
     /// A song's address from a short name. Spotify's ids are 22 characters long.
@@ -562,23 +629,7 @@ mod tests {
 
     #[test]
     fn a_queue_sent_whole_lifts_the_emptying_only_if_made_after_it() {
-        use crate::core::dealer::protocol::{LoggingParams, SetQueueCommand};
-        let sent = |songs: &[&str], made_from: &str| SetQueueCommand {
-            next_tracks: songs
-                .iter()
-                .enumerate()
-                .map(|(at, name)| ProvidedTrack { uri: song(name), uid: format!("s{at}"), ..Default::default() })
-                .collect(),
-            prev_tracks: Vec::new(),
-            queue_revision: made_from.to_string(),
-            logging_params: LoggingParams {
-                interaction_ids: None,
-                device_identifier: None,
-                command_initiated_time: None,
-                page_instance_ids: None,
-                command_id: None,
-            },
-        };
+        let sent = queue_sent;
         let mut state = playing(&["a", "b", "c"]);
         state.update_queue_revision();
         let before_the_emptying = state.player().queue_revision.clone();
@@ -592,11 +643,16 @@ mod tests {
         assert!(coming_up(&state).is_empty(), "what was emptied isn't put back");
         assert!(state.ended_by_hand());
 
-        // One that names older rows long after is taken, as an app may not name them as
-        // they were given. It still lifts nothing.
+        // One that names rows never here is taken: an app may not name them as given.
+        assert_eq!(state.handle_set_queue(sent(&["c"], "0")), SentQueue::TakenFromOtherRows);
+        assert_eq!(coming_up(&state), ["c"]);
+        assert!(state.ended_by_hand(), "it lifts nothing");
+        state.set_upcoming(&[song("c")], &[]);
+
+        // Long after, so is one that names the rows from before the emptying.
         let long_after = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let older = state.set_queue_at(sent(&["c", "b"], &before_the_emptying), long_after);
-        assert_eq!(older, SentQueue::TakenThoughOlder);
+        assert_eq!(older, SentQueue::TakenFromOtherRows);
         assert_eq!(coming_up(&state), ["c", "b"]);
         assert!(state.ended_by_hand(), "it knew nothing of the emptying");
 
@@ -608,18 +664,71 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_made_before_the_emptying_is_left_out_after_songs_were_put_back_too() {
+        let mut state = playing(&["a", "b", "c"]);
+        let before_the_emptying = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b"), song("c")], &[]);
+        state.set_upcoming(&[], &[song("q")]);
+        let with_q = state.player().queue_revision.clone();
+
+        let late = state.handle_set_queue(queue_sent(&["c", "b"], &before_the_emptying));
+        assert_eq!(late, SentQueue::TooLate);
+        assert_eq!(coming_up(&state), ["q"]);
+
+        // The phone adds r to the rows with q in them, as the player goes on to q. It
+        // names rows that are no longer the ones here, but not the ones from before.
+        assert_eq!(goes_on(&mut state), "q");
+        assert_ne!(state.player().queue_revision, with_q);
+        let added = state.handle_set_queue(queue_sent(&["r"], &with_q));
+        assert_eq!(added, SentQueue::TakenFromOtherRows);
+        assert_eq!(coming_up(&state), ["r"]);
+    }
+
+    #[test]
+    fn a_row_picked_elsewhere_that_isnt_coming_up_changes_nothing() {
+        let mut state = playing(&["a", "b", "c", "d"]);
+        assert!(!state.next_track_to(&song("z")).unwrap());
+        assert_eq!(state.current_track(|track| name(&track.uri)), "a");
+        assert_eq!(coming_up(&state), ["b", "c", "d"]);
+
+        // With repeat on the rows never run out, and it was looked for without end.
+        state.handle_set_repeat_context(true).unwrap();
+        assert!(!state.next_track_to(&song("z")).unwrap());
+        assert_eq!(state.current_track(|track| name(&track.uri)), "a");
+
+        assert!(state.next_track_to(&song("c")).unwrap());
+        assert_eq!(state.current_track(|track| name(&track.uri)), "c");
+        assert_eq!(coming_up(&state)[..1], ["d"]);
+    }
+
+    #[test]
+    fn a_song_passed_over_on_the_way_to_a_row_isnt_one_that_played() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y", "z"], None);
+        // The row with z is picked, and z is what the player loads.
+        assert!(state.next_track_to(&song("z")).unwrap());
+        state.hears_the_song_playing();
+        state.clear_prev_track();
+        state.end_similar_songs();
+        // Had x and y counted as played, n alone were new and they were left out.
+        state.add_similar_songs(answer(&["x", "z", "y", "n"], None)).unwrap();
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(play_to_the_end(&mut state), ["x", "y", "n"]);
+    }
+
+    #[test]
     fn a_similar_song_that_played_doesnt_come_again_for_the_next_song_put_on() {
         let mut state = playing(&["a"]);
         similar_songs_come(&mut state, &["x", "y", "z"], None);
-        state.next_track().unwrap();
-        state.next_track().unwrap();
-        assert_eq!(state.current_track(|track| name(&track.uri)), "y");
+        assert_eq!(goes_on(&mut state), "x");
+        assert_eq!(goes_on(&mut state), "y");
 
         // Next up is emptied and a song from search played, which lets x, y and z go.
         state.set_upcoming(&[song("z")], &[]);
         state.set_upcoming(&[], &[song("q")]);
-        state.next_track().unwrap();
-        assert_eq!(state.current_track(|track| name(&track.uri)), "q");
+        assert_eq!(goes_on(&mut state), "q");
+        // Not for being among the last ten played either.
+        state.clear_prev_track();
         // Songs like q: itself, two that played, one that never did, and new ones.
         similar_songs_come(&mut state, &["q", "x", "m", "y", "z", "a", "n"], None);
         assert_eq!(play_to_the_end(&mut state), ["m", "z", "n"]);
@@ -629,22 +738,61 @@ mod tests {
     fn a_song_that_played_doesnt_come_again_after_other_music_started() {
         let mut state = playing(&["a"]);
         similar_songs_come(&mut state, &["x", "y"], None);
-        state.next_track().unwrap();
-        assert_eq!(state.current_track(|track| name(&track.uri)), "x");
+        assert_eq!(goes_on(&mut state), "x");
 
-        // Other music, as a song played from search when nothing was playing.
-        state.reset_context(crate::state::context::ResetContext::Completely);
-        let mut other = playing(&["b"]);
-        other.heard = std::mem::take(&mut state.heard);
-        other.is_heard(&song("b"));
-        similar_songs_come(&mut other, &["x", "a", "y"], None);
-        assert_eq!(play_to_the_end(&mut other), ["y"]);
+        // Other music in the same player, as a song played from search when nothing plays.
+        start(&mut state, &["b"]);
+        assert!(state.prev_tracks().is_empty(), "only what is remembered tells of x");
+        similar_songs_come(&mut state, &["x", "a", "y"], None);
+        assert_eq!(play_to_the_end(&mut state), ["y"]);
+    }
 
-        // With nothing else to play, they do.
-        let mut other = playing(&["b"]);
-        other.is_heard(&song("x"));
-        similar_songs_come(&mut other, &["x"], None);
-        assert_eq!(play_to_the_end(&mut other), ["x"]);
+    #[test]
+    fn songs_that_played_come_again_rather_than_nothing() {
+        let mut state = playing(&["b"]);
+        state.is_heard(&song("x"));
+        similar_songs_come(&mut state, &["x"], None);
+        assert_eq!(play_to_the_end(&mut state), ["x"]);
+
+        // A new one that can't be played is nothing, too.
+        let mut state = playing(&["b"]);
+        state.is_heard(&song("x"));
+        state.unavailable_uri.push(song("u"));
+        similar_songs_come(&mut state, &["u", "x"], None);
+        assert_eq!(play_to_the_end(&mut state), ["x"]);
+    }
+
+    #[test]
+    fn what_played_on_the_device_the_music_came_from_doesnt_come_again() {
+        let mut state = playing(&["a"]);
+        state.set_prev_tracks(vec![ProvidedTrack { uri: song("p"), ..Default::default() }]);
+        similar_songs_come(&mut state, &["p", "m"], None);
+        assert_eq!(play_to_the_end(&mut state), ["m"]);
+    }
+
+    #[test]
+    fn more_that_all_played_or_are_here_bring_back_the_played_ones_once() {
+        let mut state = playing(&["a"]);
+        state.is_heard(&song("h"));
+        similar_songs_come(&mut state, &["x", "y", "z"], None);
+        assert_eq!(goes_on(&mut state), "x");
+
+        // Nothing new: y and z wait here already, x plays, and h played earlier today.
+        let joined = state.add_similar_songs(answer(&["y", "h", "x", "z", "h"], None)).unwrap();
+        assert_eq!(joined, 1, "h alone, and once");
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(play_to_the_end(&mut state), ["y", "z", "h"]);
+    }
+
+    #[test]
+    fn more_leave_out_the_songs_that_played() {
+        let mut state = playing(&["a"]);
+        state.is_heard(&song("h"));
+        similar_songs_come(&mut state, &["x", "y"], None);
+        assert_eq!(goes_on(&mut state), "x");
+        assert_eq!(state.add_similar_songs(answer(&["h", "v", "x", "w"], None)).unwrap(), 2);
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(play_to_the_end(&mut state), ["y", "v", "w"]);
     }
 
     #[test]

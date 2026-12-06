@@ -18,9 +18,10 @@ const ON_ITS_WAY: Duration = Duration::from_secs(5);
 pub enum SentQueue {
     /// It was made from the rows as they are here now.
     Taken,
-    /// It was made from rows that have changed here since, and taken all the same.
-    TakenThoughOlder,
-    /// It was made from the rows before they were emptied here a moment ago, and left out.
+    /// It names other rows than the ones here now, and was taken all the same.
+    TakenFromOtherRows,
+    /// It was made from the rows as they were before they were emptied here a moment ago,
+    /// and left out.
     TooLate,
 }
 
@@ -62,13 +63,15 @@ impl ConnectState {
         // after it names an older revision, and lifts nothing.
         let made_from_these_rows = set_queue.queue_revision == self.player().queue_revision;
         // Such a reorder was also taken, which put back the rows just emptied. It is left
-        // out now, for the moment one can be on its way. Not for longer: whether every app
-        // names the revision as it was given isn't known, and one that doesn't would never
-        // get a queue in here again.
-        let just_emptied = self
-            .emptied_at
-            .is_some_and(|at| now.saturating_duration_since(at) < ON_ITS_WAY);
-        if !made_from_these_rows && just_emptied {
+        // out now: a queue that names the rows as they were just before the emptying, for
+        // the moment one can be on its way. One that names any other rows is taken, so an
+        // app that doesn't name the revision as it was given loses nothing, and neither
+        // does a song added to rows that have changed again since.
+        let from_before_the_emptying = self.emptied.as_ref().is_some_and(|(at, rows_then)| {
+            now.saturating_duration_since(*at) < ON_ITS_WAY
+                && *rows_then == set_queue.queue_revision
+        });
+        if !made_from_these_rows && from_before_the_emptying {
             return SentQueue::TooLate;
         }
         if made_from_these_rows && !set_queue.next_tracks.is_empty() {
@@ -77,7 +80,7 @@ impl ConnectState {
         self.set_next_tracks(set_queue.next_tracks);
         self.set_prev_tracks(set_queue.prev_tracks);
         self.update_queue_revision();
-        if made_from_these_rows { SentQueue::Taken } else { SentQueue::TakenThoughOlder }
+        if made_from_these_rows { SentQueue::Taken } else { SentQueue::TakenFromOtherRows }
     }
 
     pub fn handle_set_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {

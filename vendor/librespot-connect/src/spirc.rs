@@ -1582,13 +1582,13 @@ impl SpircTask {
                         target: "spotlight",
                         "Another device set what comes up: {songs} songs, made from the rows as they are here"
                     ),
-                    SentQueue::TakenThoughOlder => info!(
+                    SentQueue::TakenFromOtherRows => info!(
                         target: "spotlight",
-                        "Another device set what comes up: {songs} songs, made from older rows"
+                        "Another device set what comes up: {songs} songs, naming other rows than are here now"
                     ),
                     SentQueue::TooLate => info!(
                         target: "spotlight",
-                        "Another device set what comes up from the rows before they were emptied here: left out"
+                        "Another device set what comes up from the rows as they were before they were emptied here: left out"
                     ),
                 }
             }
@@ -2355,15 +2355,19 @@ impl SpircTask {
             matches!(track_uri, Some(ref track_uri) if current_uri == track_uri);
 
         if !has_next_track {
-            has_next_track = loop {
-                let index = self.connect_state.next_track()?;
-
-                let current_uri = self.connect_state.current_track(|t| &t.uri);
-                if matches!(track_uri, Some(ref track_uri) if current_uri != track_uri) {
-                    continue;
-                } else {
-                    break index.is_some();
+            has_next_track = match track_uri {
+                // Spotlight: a row picked on another device that isn't coming up here, as
+                // when Next up was emptied here a moment before. It was looked for song
+                // after song without end, and no command was taken after it.
+                Some(ref uri) if !self.connect_state.next_track_to(uri)? => {
+                    info!(
+                        target: "spotlight",
+                        "Another device skipped to a song that isn't coming up here. The song plays on"
+                    );
+                    return Ok(());
                 }
+                Some(_) => true,
+                None => self.connect_state.next_track()?.is_some(),
             };
         };
 
@@ -2587,6 +2591,8 @@ impl SpircTask {
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
         self.player.load(id, start_playing, position_ms);
+        // Spotlight: remembered, so it doesn't come back as a similar song.
+        self.connect_state.hears_the_song_playing();
 
         self.connect_state
             .update_position(position_ms, self.now_ms());
