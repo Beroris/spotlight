@@ -102,6 +102,9 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
   can control your other devices too. It never takes over playback on its own.
 - **Fits into Windows**: the media controls by the volume and on the lock screen, play and skip
   buttons on the taskbar preview, media keys and your own global shortcuts.
+- **Assistants can drive it**: switch on control from other apps and Claude, or any assistant that
+  speaks MCP, can play what you ask for ("play NF"), skip, pause and tell you what's on.
+  [Control from other apps](docs/control-from-other-apps.md) has the setup.
 
 ## A hub at home
 

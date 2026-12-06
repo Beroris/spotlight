@@ -71,6 +71,12 @@ pub struct AppConfig {
     /// The hub at home that keeps every device's listening log together.
     #[serde(default)]
     pub hub: Option<crate::hub::HubLink>,
+    /// Other apps, such as an assistant, may control Spotlight over the home network.
+    #[serde(default)]
+    pub remote_control: bool,
+    /// What they have to show to. Made when the control is first switched on.
+    #[serde(default)]
+    pub remote_key: String,
     /// Resume the last session on this PC when Spotlight opens. Off by default
     /// so launching the app never takes over playback from another device.
     #[serde(default)]

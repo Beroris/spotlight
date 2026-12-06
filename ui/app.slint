@@ -3598,6 +3598,12 @@ export component AppWindow inherits Window {
     in-out property <string> hub_note: "";
     callback connect_hub(string);
     callback disconnect_hub();
+    // Other apps controlling Spotlight. `remote_link` is empty while it's off.
+    in-out property <bool> remote_control: false;
+    in-out property <string> remote_link: "";
+    in-out property <string> remote_note: "";
+    callback remote_control_changed(bool);
+    callback new_remote_key();
     callback check_for_update();
     callback install_update();
     callback open_update_notes();
@@ -8332,6 +8338,42 @@ export component AppWindow inherits Window {
                                                         }
                                                     }
                                                 }
+
+                                                // Assistants such as Claude or Mia, over the home network.
+                                                SettingsGroup {
+                                                    title: "Other apps";
+                                                    SettingToggle {
+                                                        label: "Control from other apps";
+                                                        description: "Let assistants like Claude play, pause and choose music here, from this computer or another on your network.";
+                                                        checked <=> root.remote_control;
+                                                        toggled => { root.remote_control_changed(root.remote_control); }
+                                                    }
+                                                    if root.remote_control : SettingRow {
+                                                        property <bool> copied: false;
+                                                        label: "Link";
+                                                        description: root.remote_note != "" ? root.remote_note
+                                                            : self.copied ? "Copied. Paste it into the app; anyone with it can control Spotlight."
+                                                            : "Give this link to the app. New link stops the old one working.";
+                                                        control-width: 192px;
+                                                        TextButton {
+                                                            x: 0px;
+                                                            text: "Copy";
+                                                            primary: true;
+                                                            button-width: 88px;
+                                                            clicked => { parent.copied = root.copy_text(root.remote_link); }
+                                                        }
+                                                        TextButton {
+                                                            x: 96px;
+                                                            text: "New link";
+                                                            button-width: 96px;
+                                                            clicked => {
+                                                                parent.copied = false;
+                                                                root.new_remote_key();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
                                             }
 
                                             // ── Account ──

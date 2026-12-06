@@ -24,6 +24,7 @@ mod memory_trim;
 mod mix;
 mod models;
 mod playback;
+mod remote;
 mod scrobble;
 mod spotify;
 mod startup_entry;
@@ -51,6 +52,8 @@ slint::include_modules!();
 const SEARCH_RESULTS_URI: &str = "spotlight:search-results";
 /// Recently played as the right column shows it.
 const RECENT_URI: &str = "spotlight:recent";
+/// A song another app asked for, played on its own like one picked from search.
+const ASKED_URI: &str = "spotlight:asked";
 /// The whole of Recently played, of which the right column shows the first `recent_limit`.
 const RECENT_ALL_URI: &str = "spotlight:recent-all";
 /// Counts the times the right column has asked for Recently played, so only the newest answer
@@ -74,10 +77,10 @@ struct YearShown {
     every_device: bool,
 }
 
-/// A song from search, or from the right column's Recently played, starts that song, not the
-/// rest of its list.
+/// A song from search, from the right column's Recently played or asked for by another app
+/// starts that song, not the rest of its list.
 fn plays_alone(list_uri: &str) -> bool {
-    list_uri == SEARCH_RESULTS_URI || list_uri == RECENT_URI
+    list_uri == SEARCH_RESULTS_URI || list_uri == RECENT_URI || list_uri == ASKED_URI
 }
 const MAX_EAGER_PLAYLIST_ARTWORK_ROWS: usize = 500;
 const PLAYLIST_ARTWORK_WARM_LIMIT: usize = 100;
@@ -832,6 +835,34 @@ fn main() -> Result<()> {
         Arc::clone(&hotkeys_guard),
     );
     bind_updates(&ui, &runtime, spotify_api.http().clone(), state.lock().unwrap().config.check_for_updates && updates::OFFERED_HERE);
+
+    // Other apps, such as an assistant, playing and choosing music here.
+    apply_remote_control(&ui, &runtime, &state, &spotify_api);
+    ui.on_remote_control_changed({
+        let (ui_weak, runtime, state, spotify_api) = (ui.as_weak(), Arc::clone(&runtime), Arc::clone(&state), spotify_api.clone());
+        move |on| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            {
+                let mut guard = state.lock().unwrap();
+                guard.config.remote_control = on;
+                config::save_config_background(&guard.config);
+            }
+            apply_remote_control(&ui, &runtime, &state, &spotify_api);
+        }
+    });
+    ui.on_new_remote_key({
+        let (ui_weak, runtime, state, spotify_api) = (ui.as_weak(), Arc::clone(&runtime), Arc::clone(&state), spotify_api.clone());
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            {
+                let mut guard = state.lock().unwrap();
+                guard.config.remote_key = remote::new_key();
+                config::save_config_background(&guard.config);
+            }
+            file_log("Remote: a new link was made, so the old one no longer works");
+            apply_remote_control(&ui, &runtime, &state, &spotify_api);
+        }
+    });
 
     {
         let ui_weak = ui.as_weak();
@@ -3093,45 +3124,8 @@ fn bind_callbacks(
         let spotify_api = spotify_api.clone();
         let ui_weak = ui.as_weak();
         move |section, card| {
-            static LATEST_PRESS: AtomicU64 = AtomicU64::new(0);
-            let chosen = home_card_at(section, card);
-            let Some((chosen, _)) = chosen else { return };
-            let library_index = library_index_of(&chosen, &state);
-            let press = LATEST_PRESS.fetch_add(1, Ordering::SeqCst) + 1;
-            let session = state.lock().unwrap().session;
-            let ui_weak = ui_weak.clone();
-            let player_runtime = Arc::clone(&runtime);
-            let state = Arc::clone(&state);
-            let spotify_api = spotify_api.clone();
-            runtime.spawn(async move {
-                let loaded = match library_index {
-                    Some(index) => library_playlist_songs(index as usize, &state, &spotify_api).await.map(|_| ()),
-                    None => home_card_songs(&chosen, &state, &spotify_api).await.map(|_| ()),
-                };
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = ui_weak.upgrade() else { return };
-                    // Pressed again since, or by an account that has since signed out.
-                    if LATEST_PRESS.load(Ordering::SeqCst) != press || state.lock().unwrap().session != session {
-                        return;
-                    }
-                    match (loaded, library_index) {
-                        (Ok(()), Some(index)) => ui.invoke_activate_playlist(index),
-                        (Ok(()), None) => {
-                            // In shuffle it starts anywhere, as Spotify's own apps do.
-                            let shuffled = state.lock().unwrap().config.play_modes.for_list(&chosen.uri).is_some_and(|modes| modes.shuffle);
-                            let songs = state.lock().unwrap().playlist_track_cache.get(&chosen.uri).map_or(0, Vec::len);
-                            let first = if shuffled && songs > 0 { rand::thread_rng().gen_range(0..songs) } else { 0 };
-                            let source = home_card_source(&state.lock().unwrap(), &chosen);
-                            note_playing_source(&state, source);
-                            play_from_list(&ui_weak, &player_runtime, &state, &spotify_api, chosen.uri, first, false)
-                        }
-                        (Err(error), _) => {
-                            append_log(&ui, &format!("Couldn't play {}: {error}", chosen.title));
-                            show_toast(&ui, "Couldn't play that", true);
-                        }
-                    }
-                });
-            });
+            let Some((chosen, _)) = home_card_at(section, card) else { return };
+            play_card(ui_weak.clone(), &runtime, &state, &spotify_api, chosen, None);
         }
     });
 
@@ -4940,6 +4934,65 @@ async fn load_detail_page(
             Ok((card.title, kicker, songs, cover))
         }
     }
+}
+
+/// Plays a card's songs, as its Play button does: a playlist in the library as the sidebar
+/// plays it, anything else (an artist, an album, a playlist from elsewhere) from its own songs.
+/// `done` hears how it went, once the music has been sent on its way.
+fn play_card(
+    ui_weak: slint::Weak<AppWindow>,
+    runtime: &Arc<Runtime>,
+    state: &Arc<StateMutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    chosen: home::HomeCard,
+    done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+) {
+    static LATEST_PRESS: AtomicU64 = AtomicU64::new(0);
+    let library_index = library_index_of(&chosen, state);
+    let press = LATEST_PRESS.fetch_add(1, Ordering::SeqCst) + 1;
+    let session = state.lock().unwrap().session;
+    let player_runtime = Arc::clone(runtime);
+    let state = Arc::clone(state);
+    let spotify_api = spotify_api.clone();
+    runtime.spawn(async move {
+        let loaded = match library_index {
+            Some(index) => library_playlist_songs(index as usize, &state, &spotify_api).await.map(|_| ()),
+            None => home_card_songs(&chosen, &state, &spotify_api).await.map(|_| ()),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let tell = |result: Result<(), String>| {
+                if let Some(done) = done {
+                    let _ = done.send(result);
+                }
+            };
+            let Some(ui) = ui_weak.upgrade() else { return tell(Err("Spotlight is closing".into())) };
+            // Pressed again since, or by an account that has since signed out.
+            if LATEST_PRESS.load(Ordering::SeqCst) != press || state.lock().unwrap().session != session {
+                return tell(Err("something else was asked for meanwhile".into()));
+            }
+            match (loaded, library_index) {
+                (Ok(()), Some(index)) => {
+                    ui.invoke_activate_playlist(index);
+                    tell(Ok(()));
+                }
+                (Ok(()), None) => {
+                    // In shuffle it starts anywhere, as Spotify's own apps do.
+                    let shuffled = state.lock().unwrap().config.play_modes.for_list(&chosen.uri).is_some_and(|modes| modes.shuffle);
+                    let songs = state.lock().unwrap().playlist_track_cache.get(&chosen.uri).map_or(0, Vec::len);
+                    let first = if shuffled && songs > 0 { rand::thread_rng().gen_range(0..songs) } else { 0 };
+                    let source = home_card_source(&state.lock().unwrap(), &chosen);
+                    note_playing_source(&state, source);
+                    play_from_list(&ui_weak, &player_runtime, &state, &spotify_api, chosen.uri, first, false);
+                    tell(Ok(()));
+                }
+                (Err(error), _) => {
+                    append_log(&ui, &format!("Couldn't play {}: {error}", chosen.title));
+                    show_toast(&ui, "Couldn't play that", true);
+                    tell(Err(error.to_string()));
+                }
+            }
+        });
+    });
 }
 
 /// A Home card's songs, from the cache or fetched and kept there under the card's link, which
@@ -11277,6 +11330,467 @@ fn connect_hub(runtime: &tokio::runtime::Runtime, state: &Arc<StateMutex<AppStat
             hub_exchange(&state, &ui_weak, HubState::Unknown).await;
         }
     });
+}
+
+// ── Control from other apps ──────────────────────────────────────────────────────────────
+
+/// Shows the control's switch and link, and starts or stops listening to match the setting.
+fn apply_remote_control(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi) {
+    let key = {
+        let mut guard = state.lock().unwrap();
+        if guard.config.remote_control && guard.config.remote_key.is_empty() {
+            guard.config.remote_key = remote::new_key();
+            config::save_config_background(&guard.config);
+        }
+        guard.config.remote_control.then(|| guard.config.remote_key.clone())
+    };
+    ui.set_remote_control(key.is_some());
+    ui.set_remote_link(key.as_deref().map(remote::link).unwrap_or_default().into());
+    ui.set_remote_note(SharedString::new());
+    let handler = remote_handler(ui.as_weak(), Arc::clone(runtime), Arc::clone(state), spotify_api.clone());
+    let ui_weak = ui.as_weak();
+    runtime.spawn(async move {
+        let on = key.is_some();
+        let result = remote::serve(key, handler).await;
+        match &result {
+            Ok(()) if on => file_log(&format!("Remote: other apps can control Spotlight on port {}", remote::PORT)),
+            Ok(()) => {}
+            Err(error) => file_log(&format!("Remote: couldn't listen ({error})")),
+        }
+        let note = match result {
+            Ok(()) => String::new(),
+            Err(error) => format!("Other apps can't reach Spotlight: {error}."),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_remote_note(note.into());
+            }
+        });
+    });
+}
+
+fn remote_handler(
+    ui_weak: slint::Weak<AppWindow>,
+    runtime: Arc<Runtime>,
+    state: Arc<StateMutex<AppState>>,
+    spotify_api: spotify::SpotifyApi,
+) -> remote::Handler {
+    Arc::new(move |request| {
+        let ui_weak = ui_weak.clone();
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        Box::pin(async move {
+            if request != remote::Request::NowPlaying {
+                file_log(&format!("Remote: {request:?}"));
+            }
+            let answer = remote_request(ui_weak, runtime, state, spotify_api, request).await;
+            if let Err(error) = &answer {
+                file_log(&format!("Remote: couldn't ({error})"));
+            }
+            answer
+        })
+    })
+}
+
+/// Runs `f` on the window's thread, where the player bar lives, and brings back its answer.
+async fn on_ui<T: Send + 'static>(ui_weak: &slint::Weak<AppWindow>, f: impl FnOnce(&AppWindow) -> T + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ui_weak = ui_weak.clone();
+    slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let _ = tx.send(f(&ui));
+        }
+    })
+    .map_err(|_| "Spotlight is closing.".to_string())?;
+    rx.await.map_err(|_| "Spotlight is closing.".to_string())
+}
+
+/// What an app asked to play, once found.
+enum Asked {
+    Song(FullTrack),
+    Card(home::HomeCard),
+}
+
+impl Asked {
+    /// How the answer names it.
+    fn said(&self) -> String {
+        match self {
+            Self::Song(track) => format!("{} by {}", track.name, track.artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")),
+            Self::Card(card) => match card.kind {
+                home::CardKind::Artist => format!("songs by {}", card.title),
+                home::CardKind::Album => format!("the album {}", card.title),
+                _ => format!("the playlist {}", card.title),
+            },
+        }
+    }
+}
+
+fn asked_card(kind: home::CardKind, uri: String, title: String) -> Asked {
+    Asked::Card(home::HomeCard { title, subtitle: String::new(), uri, image_url: None, kind })
+}
+
+/// One of the user's own playlists, by name: the same name, or with `loosely`, one that holds
+/// the words asked for.
+fn own_playlist(state: &StateMutex<AppState>, query: &str, loosely: bool) -> Option<(String, String)> {
+    let wanted = remote::playlist_words(query);
+    let said = remote::plain(query);
+    if wanted.len() < 2 {
+        return None;
+    }
+    let guard = state.lock().unwrap();
+    let playlists = &guard.config.library_snapshot.playlists;
+    let exact = playlists.iter().find(|playlist| {
+        let name = remote::plain(&playlist.name);
+        name == wanted || name == said
+    });
+    let near = || loosely.then(|| playlists.iter().find(|playlist| remote::plain(&playlist.name).contains(&wanted))).flatten();
+    exact.or_else(near).map(|playlist| (playlist.uri.clone(), playlist.name.clone()))
+}
+
+fn plain_error(error: anyhow::Error) -> String {
+    error.to_string()
+}
+
+/// Works out what `query` asks for. Links are exact; the user's own playlists come before
+/// Spotify's catalogue; and with no kind given, an artist whose name is the query wins, then
+/// the best song.
+async fn find_asked(
+    state: &Arc<StateMutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    token: &TokenStore,
+    query: &str,
+    kind: remote::Kind,
+) -> Result<Asked, String> {
+    use home::CardKind;
+    use remote::Kind;
+    if let Some((what, id)) = remote::spotify_link(query) {
+        return Ok(match what {
+            "track" => Asked::Song(spotify_api.track(token, id).await.map_err(plain_error)?),
+            "artist" => asked_card(CardKind::Artist, format!("spotify:artist:{id}"), spotify_api.artist_name(token, id).await.map_err(plain_error)?),
+            "album" => asked_card(CardKind::Album, format!("spotify:album:{id}"), "from the link".into()),
+            _ => asked_card(CardKind::Playlist, format!("spotify:playlist:{id}"), "from the link".into()),
+        });
+    }
+    if matches!(kind, Kind::Any | Kind::Playlist) {
+        if remote::means_liked_songs(query) {
+            return Ok(asked_card(CardKind::LikedSongs, LIKED_SONGS_PLAYLIST_URI.into(), "Liked Songs".into()));
+        }
+        if let Some((uri, name)) = own_playlist(state, query, kind == Kind::Playlist) {
+            return Ok(asked_card(CardKind::Playlist, uri, name));
+        }
+    }
+    let types = match kind {
+        Kind::Any => "track,artist,album,playlist",
+        Kind::Song => "track",
+        Kind::Artist => "artist",
+        Kind::Album => "album",
+        Kind::Playlist => "playlist",
+    };
+    // "Animals by Maroon 5" finds more as "Animals Maroon 5".
+    let words = format!(" {query} ").replace(" by ", " ");
+    let found = spotify_api.search_everything(token, words.trim(), types, 5).await.map_err(plain_error)?;
+    let wanted = remote::plain(query);
+    let artist = |exact_only: bool| {
+        let exact = found.artists.iter().find(|artist| remote::plain(&artist.name) == wanted);
+        exact.or(if exact_only { None } else { found.artists.first() }).map(|artist| asked_card(CardKind::Artist, artist.uri.clone(), artist.name.clone()))
+    };
+    let album = || found.albums.first().map(|album| asked_card(CardKind::Album, album.uri.clone(), album.name.clone()));
+    let playlist = || found.playlists.first().map(|playlist| asked_card(CardKind::Playlist, playlist.uri.clone(), playlist.name.clone()));
+    let song = || found.tracks.first().cloned().map(Asked::Song);
+    let chosen = match kind {
+        Kind::Any => artist(true).or_else(song).or_else(|| artist(false)).or_else(album).or_else(playlist),
+        Kind::Song => song(),
+        Kind::Artist => artist(false),
+        Kind::Album => album(),
+        Kind::Playlist => playlist(),
+    };
+    chosen.ok_or_else(|| format!("Nothing on Spotify matches \"{query}\"."))
+}
+
+/// A song for the queue: from a link, or the best match.
+async fn find_song(spotify_api: &spotify::SpotifyApi, token: &TokenStore, query: &str) -> Result<FullTrack, String> {
+    if let Some(("track", id)) = remote::spotify_link(query) {
+        return spotify_api.track(token, id).await.map_err(plain_error);
+    }
+    let words = format!(" {query} ").replace(" by ", " ");
+    let found = spotify_api.search_tracks(token, words.trim(), 1).await.map_err(plain_error)?;
+    found.into_iter().next().ok_or_else(|| format!("No song on Spotify matches \"{query}\"."))
+}
+
+fn song_line(track: &FullTrack) -> String {
+    format!("{} – {}", track.name, track.artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", "))
+}
+
+/// The player bar as it stands, and what comes next.
+async fn now_playing_answer(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>) -> Result<serde_json::Value, String> {
+    let shown = on_ui(ui_weak, |ui| {
+        let device = Some(ui.get_playing_device_name()).filter(|name| !name.is_empty()).unwrap_or_else(|| ui.get_active_device_name());
+        serde_json::json!({
+            "uri": ui.get_current_track_uri().to_string(),
+            "song": ui.get_track_title().to_string(),
+            "artists": ui.get_track_artists().iter().map(|artist| artist.to_string()).filter(|artist| !artist.is_empty()).collect::<Vec<_>>(),
+            "album": ui.get_track_album().to_string(),
+            "playing": ui.get_is_playing(),
+            "position": format_time(ui.get_progress_ms()),
+            "length": format_time(ui.get_progress_max_ms()),
+            "device": device.to_string(),
+            "volume": ui.get_volume_percent(),
+            "shuffle": ui.get_shuffle_enabled(),
+            "repeat": match ui.get_repeat_mode().as_str() { "context" => "list", "track" => "song", _ => "off" },
+            "liked": ui.get_track_liked(),
+        })
+    })
+    .await?;
+    if shown["uri"].as_str().unwrap_or_default().is_empty() {
+        return Ok(serde_json::json!({ "playing": false, "song": null, "note": "Nothing is playing or paused in Spotlight." }));
+    }
+    let mut shown = shown;
+    let next: Vec<String> = current_queue_tracks(state).iter().take(5).map(song_line).collect();
+    shown["next_up"] = serde_json::json!(next);
+    Ok(shown)
+}
+
+/// The player bar once a change has had a moment to show: until the song differs from
+/// `before`, or a couple of seconds at most.
+async fn now_playing_after(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>, before: Option<String>) -> Result<serde_json::Value, String> {
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let uri = on_ui(ui_weak, |ui| ui.get_current_track_uri().to_string()).await?;
+        if before.as_ref().map_or(true, |before| *before != uri) {
+            break;
+        }
+    }
+    now_playing_answer(ui_weak, state).await
+}
+
+async fn remote_request(
+    ui_weak: slint::Weak<AppWindow>,
+    runtime: Arc<Runtime>,
+    state: Arc<StateMutex<AppState>>,
+    spotify_api: spotify::SpotifyApi,
+    request: remote::Request,
+) -> Result<serde_json::Value, String> {
+    use remote::{Control, Request};
+    use serde_json::json;
+    if request == Request::NowPlaying {
+        return now_playing_answer(&ui_weak, &state).await;
+    }
+    if state.lock().unwrap().token.is_none() {
+        return Err("Spotlight isn't connected to Spotify. Connect it in Settings → Account.".into());
+    }
+    let token = || async { current_token(&state).await.map_err(plain_error) };
+    let current_uri = || on_ui(&ui_weak, |ui| ui.get_current_track_uri().to_string());
+    match request {
+        Request::NowPlaying => unreachable!(),
+        Request::Play { query, kind } => {
+            let asked = find_asked(&state, &spotify_api, &token().await?, &query, kind).await?;
+            let said = asked.said();
+            let before = current_uri().await?;
+            match asked {
+                Asked::Song(track) => {
+                    let (state, runtime, spotify_api) = (Arc::clone(&state), Arc::clone(&runtime), spotify_api.clone());
+                    on_ui(&ui_weak, move |ui| {
+                        state.lock().unwrap().playlist_track_cache.insert(ASKED_URI.to_string(), vec![track]);
+                        note_playing_source(&state, None);
+                        play_from_list(&ui.as_weak(), &runtime, &state, &spotify_api, ASKED_URI.to_string(), 0, false);
+                    })
+                    .await?;
+                }
+                Asked::Card(card) => {
+                    let (done, started) = tokio::sync::oneshot::channel();
+                    let (state, runtime, spotify_api) = (Arc::clone(&state), Arc::clone(&runtime), spotify_api.clone());
+                    on_ui(&ui_weak, move |ui| play_card(ui.as_weak(), &runtime, &state, &spotify_api, card, Some(done))).await?;
+                    started.await.map_err(|_| "Spotlight is closing.".to_string())??;
+                }
+            }
+            Ok(json!({ "started": said, "now": now_playing_after(&ui_weak, &state, Some(before)).await? }))
+        }
+        Request::Control(Control::Next(times)) => {
+            let before = current_uri().await?;
+            for time in 0..times {
+                if time > 0 {
+                    // A moment between, so each skip lands on the song the last one reached.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                on_ui(&ui_weak, |ui| ui.invoke_next_track()).await?;
+            }
+            Ok(json!({ "done": format!("Skipped {times}"), "now": now_playing_after(&ui_weak, &state, Some(before)).await? }))
+        }
+        Request::Control(Control::Previous) => {
+            let before = current_uri().await?;
+            on_ui(&ui_weak, |ui| ui.invoke_previous_track()).await?;
+            Ok(json!({ "done": "Went back", "now": now_playing_after(&ui_weak, &state, Some(before)).await? }))
+        }
+        Request::Control(control) => {
+            let done = on_ui(&ui_weak, move |ui| -> Result<String, String> {
+                let has_song = !ui.get_current_track_uri().is_empty();
+                Ok(match control {
+                    Control::Pause => {
+                        if ui.get_is_playing() {
+                            ui.invoke_play_pause();
+                        }
+                        "Paused".into()
+                    }
+                    Control::Resume | Control::PlayPause => {
+                        let playing = ui.get_is_playing();
+                        if control == Control::PlayPause || !playing {
+                            ui.invoke_play_pause();
+                        }
+                        if control == Control::PlayPause && playing { "Paused".into() } else { "Playing".into() }
+                    }
+                    Control::Shuffle(on) => {
+                        if ui.get_shuffle_enabled() != on {
+                            ui.invoke_toggle_shuffle();
+                        }
+                        format!("Shuffle {}", if on { "on" } else { "off" })
+                    }
+                    Control::Repeat(mode) => {
+                        for _ in 0..3 {
+                            if ui.get_repeat_mode().as_str() == mode {
+                                break;
+                            }
+                            ui.invoke_cycle_repeat();
+                        }
+                        format!("Repeat {}", match mode { "context" => "the list", "track" => "the song", _ => "off" })
+                    }
+                    Control::Like(like) => {
+                        if !has_song {
+                            return Err("Nothing is playing to like.".into());
+                        }
+                        if ui.get_track_liked() != like {
+                            ui.invoke_toggle_like();
+                        }
+                        if like { "Liked".into() } else { "Taken out of Liked Songs".into() }
+                    }
+                    Control::Next(_) | Control::Previous => unreachable!(),
+                })
+            })
+            .await??;
+            Ok(json!({ "done": done }))
+        }
+        Request::Volume { percent, change } => {
+            let volume = on_ui(&ui_weak, move |ui| {
+                let target = percent.unwrap_or_else(|| ui.get_volume_percent() + change.unwrap_or(0)).clamp(0, 100);
+                ui.set_volume_percent(target);
+                ui.set_muted(target == 0);
+                ui.invoke_set_volume(target);
+                target
+            })
+            .await?;
+            Ok(json!({ "volume": volume }))
+        }
+        Request::Seek { seconds } => {
+            let at = on_ui(&ui_weak, move |ui| -> Result<i32, String> {
+                if ui.get_current_track_uri().is_empty() {
+                    return Err("Nothing is playing.".into());
+                }
+                let ms = ((seconds * 1000.0) as i32).min(ui.get_progress_max_ms());
+                ui.set_progress_ms(ms);
+                ui.set_elapsed(format_time(ms).into());
+                ui.invoke_seek_to(ms);
+                Ok(ms)
+            })
+            .await??;
+            Ok(json!({ "position": format_time(at) }))
+        }
+        Request::Queue { query, next } => {
+            let token = token().await?;
+            let track = find_song(&spotify_api, &token, &query).await?;
+            let line = song_line(&track);
+            let (here, device_id) = {
+                let guard = state.lock().unwrap();
+                (guard.local_is_active(), guard.device_id.clone())
+            };
+            if here {
+                let state = Arc::clone(&state);
+                on_ui(&ui_weak, move |ui| {
+                    edit_queue(ui, &state, |tracks, _| if next { tracks.insert(0, track) } else { tracks.push(track) });
+                })
+                .await?;
+            } else if next {
+                return Err("Play next only works while Spotlight itself is playing. Add it to the end instead.".into());
+            } else {
+                within(REMOTE_COMMAND_LIMIT, spotify_api.add_to_queue(&token, device_id.as_deref(), &track.uri)).await.map_err(plain_error)?;
+            }
+            Ok(json!({ "queued": line, "next": next }))
+        }
+        Request::Search { query, kind } => {
+            use remote::Kind;
+            let types = match kind {
+                Kind::Any => "track,artist,album,playlist",
+                Kind::Song => "track",
+                Kind::Artist => "artist",
+                Kind::Album => "album",
+                Kind::Playlist => "playlist",
+            };
+            let found = spotify_api.search_everything(&token().await?, &query, types, 5).await.map_err(plain_error)?;
+            let listed = |items: &[spotify::FoundItem]| -> Vec<serde_json::Value> {
+                items.iter().map(|item| json!({ "name": item.name, "by": item.by, "uri": item.uri })).collect()
+            };
+            let yours: Vec<serde_json::Value> = if matches!(kind, Kind::Any | Kind::Playlist) {
+                let wanted = remote::playlist_words(&query);
+                let guard = state.lock().unwrap();
+                guard
+                    .config
+                    .library_snapshot
+                    .playlists
+                    .iter()
+                    .filter(|playlist| !wanted.is_empty() && remote::plain(&playlist.name).contains(&wanted))
+                    .take(5)
+                    .map(|playlist| json!({ "name": playlist.name, "uri": playlist.uri }))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "songs": found.tracks.iter().map(|track| json!({ "name": track.name, "by": song_line(track).split_once(" – ").map(|(_, by)| by.to_string()), "album": track.album.name, "uri": track.uri })).collect::<Vec<_>>(),
+                "artists": listed(&found.artists),
+                "albums": listed(&found.albums),
+                "playlists": listed(&found.playlists),
+                "your_playlists": yours,
+            }))
+        }
+        Request::Devices => {
+            let guard = state.lock().unwrap();
+            let devices: Vec<serde_json::Value> = guard
+                .available_device_ids
+                .iter()
+                .zip(&guard.available_device_names)
+                .map(|(id, name)| {
+                    json!({
+                        "name": name,
+                        "playing_here": guard.active_device_id.as_ref() == Some(id),
+                        "this_computer": *name == guard.config.device_name,
+                    })
+                })
+                .collect();
+            Ok(json!({ "devices": devices }))
+        }
+        Request::SwitchDevice { name } => {
+            let (index, chosen) = {
+                let guard = state.lock().unwrap();
+                let wanted = remote::plain(&name);
+                let this_computer = matches!(wanted.as_str(), "this computer" | "here" | "this pc" | "computer" | "pc" | "spotlight");
+                let names = &guard.available_device_names;
+                let index = if this_computer {
+                    names.iter().position(|known| *known == guard.config.device_name)
+                } else {
+                    names
+                        .iter()
+                        .position(|known| remote::plain(known) == wanted)
+                        .or_else(|| names.iter().position(|known| remote::plain(known).contains(&wanted) || wanted.contains(&remote::plain(known))))
+                };
+                let Some(index) = index else {
+                    let known = names.join(", ");
+                    return Err(format!("No device called \"{name}\". Spotify lists: {known}."));
+                };
+                (index, names[index].clone())
+            };
+            on_ui(&ui_weak, move |ui| ui.invoke_activate_device(index as i32)).await?;
+            Ok(json!({ "moving_to": chosen }))
+        }
+    }
 }
 
 /// Sends the plays that waited, as when the last ones went while offline.
