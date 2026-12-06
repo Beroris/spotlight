@@ -237,15 +237,16 @@ Now:
     by songs like. A local file is passed over.
   - `add_similar_songs`: more of them join the similar songs, and the link to the ones
     after is kept (`more_similar_songs_at`).
-  - `not_here_yet`: a song of the list, a similar one already here, or one that has played
-    doesn't come again. If nothing else came, the ones that played are let back in, and
-    if that leaves nothing either they are all kept. A song that couldn't be played before
-    doesn't count as something else. The songs that played are remembered (`is_heard`,
-    the latest 500), also when other music starts: `src/spirc.rs` notes each when the
-    player says it plays, by the song the player names, so one passed over on the way to a
-    row picked further down isn't noted, nor one loaded paused and never played. Before, the similar songs let go when Next up was
-    emptied took with them which of them had played, and the ones that came for the next
-    song put on could bring back one heard minutes earlier.
+  - `not_here_yet`: a song of the list, a similar one already here, the song playing or
+    one that has played doesn't come again. If nothing else came, the ones that played
+    are let back in, and if that leaves nothing either they are all kept. A song that
+    couldn't be played before doesn't count as something else. The songs that played are
+    remembered (`is_heard`, the latest 500), also when other music starts: `src/spirc.rs`
+    notes each when the player says it plays, by the song the player names, so one
+    passed over on the way to a row picked further down isn't noted, nor one loaded
+    paused and never played. Before, the similar songs let go when Next up was emptied
+    took with them which of them had played, and the ones that came for the next song
+    put on could bring back one heard minutes earlier.
   - `page_of_more`: reads what Spotify sends for the link.
   - `end_similar_songs`: takes them out of what comes up when they are turned off. One
     that is playing plays on as the last. During a queued song that followed a similar
