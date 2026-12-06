@@ -225,14 +225,18 @@ impl ConnectState {
         }
 
         self.more_similar_songs_at = None;
-        if self.playing_a_similar_song() {
-            // Its list is kept, as the song playing is looked up in it, with nothing after.
-            let playing = self.player().track.uid.clone();
-            if let Some(similar) = self.autoplay_context.as_mut() {
+        // During a similar song its list is kept, as the song playing is looked up in it,
+        // with nothing after. One gone back to from similar songs let go earlier isn't in
+        // the list there is now, which then goes whole: kept empty, the next similar songs
+        // to come were taken for music just started.
+        let playing = self.player().track.uid.clone();
+        let kept = self.playing_a_similar_song()
+            && self.autoplay_context.as_mut().is_some_and(|similar| {
                 similar.tracks.retain(|track| track.uid == playing);
                 similar.index.track = similar.tracks.len() as u32;
-            }
-        } else {
+                !similar.tracks.is_empty()
+            });
+        if !kept {
             self.autoplay_context = None;
             // The list itself was filled from to its end before the similar songs began.
             self.fill_up_context = ContextType::Default;
@@ -639,6 +643,35 @@ mod tests {
         state.set_upcoming(&[song("y")], &[song("p"), song("y")]);
         state.next_track().unwrap();
         assert_eq!(state.end_similar_songs(), 1);
+        assert_eq!(state.active_context, ContextType::Default);
+    }
+
+    #[test]
+    fn an_old_similar_song_gone_back_to_keeps_no_empty_list_of_the_newer_ones() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        state.next_track().unwrap();
+        state.set_upcoming(&[song("y")], &[song("p"), song("y")]);
+        state.next_track().unwrap();
+        // Next up emptied during p and q played from search: x's list goes.
+        state.set_upcoming(&[song("y")], &[]);
+        state.set_upcoming(&[], &[song("q")]);
+        state.next_track().unwrap();
+        similar_songs_come(&mut state, &["m", "n"], None);
+        state.next_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "m");
+        assert_eq!(state.active_context, ContextType::Autoplay);
+
+        // Previous back to x, which the newer list doesn't have, and they are let go again.
+        for _ in 0..4 {
+            if state.current_track(|track| name(&track.uri)) != "x" {
+                state.prev_track().unwrap();
+            }
+        }
+        assert_eq!(state.current_track(|track| name(&track.uri)), "x");
+        assert!(state.playing_a_similar_song());
+        state.end_similar_songs();
+        assert!(state.autoplay_context.is_none(), "not kept with nothing in it");
         assert_eq!(state.active_context, ContextType::Default);
     }
 
