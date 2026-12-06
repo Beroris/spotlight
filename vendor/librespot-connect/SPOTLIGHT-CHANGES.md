@@ -243,17 +243,22 @@ Now:
   - `end_similar_songs`: takes them out of what comes up when they are turned off. One
     that is playing plays on as the last.
   - `ended_by_hand`: every song coming up was taken off by hand, which ends the music after
-    the song playing. No similar songs are asked for until other music starts.
+    the song playing. No similar songs are asked for until other music starts, or a song is
+    put back by hand, as when one is played from search: the app puts it first in what
+    comes up and skips to it.
+  - `list_ended_by_hand`: the list was ended that way at some time. Songs put back after
+    that are followed by songs like the last of them, not like the list.
   - Its tests are in the same file.
 - `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the two fields
-  the above keeps (`more_similar_songs_at`, `ended_by_hand`). `reset_playback_to_position`
+  the above keeps (`more_similar_songs_at`, `ended_by_hand`, `list_ended_by_hand`). `reset_playback_to_position`
   hands the similar songs out from their first again when it rebuilds what comes up for
   the list: turning repeat on and off again left the list with nothing after it.
 - `src/state/context.rs`: `update_context` keeps the link and leaves out the songs already
   in the list when the first similar songs come. `reset_context` forgets the link with the
   list, and a list ended by hand when other music starts.
 - `src/state/tracks.rs`:
-  - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it.
+  - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it. Songs
+    put into the emptied rows lift that again, and the old similar songs are let go.
   - `next_track` goes back to the list when a song of it follows a similar one, as after a
     similar song was moved up by hand.
   - `preview_next_track` passes over the marker where similar songs take over or a list
@@ -264,7 +269,7 @@ Now:
   `next_is_similar_songs` says which kind is next and `forget_similar_songs` drops the asks.
 - `src/spirc.rs`:
   - `add_autoplay_resolving_when_required` goes by the app's setting, asks for songs like
-    the last song when the list has no real name, and for more by the link, or like the
+    the last song when the list has no real name or was ended by hand, and for more by the link, or like the
     last similar song once the link has run out.
   - `handle_next_context` asks again at once when the link gives nothing, and says in the
     app's log how many similar songs came, or that Spotify gave none.

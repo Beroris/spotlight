@@ -115,6 +115,7 @@ impl ConnectState {
         // repeating the list (`DefaultIndex`) is the same music still.
         if !matches!(reset_as, ResetContext::DefaultIndex) {
             self.ended_by_hand = false;
+            self.list_ended_by_hand = false;
         }
 
         match reset_as {

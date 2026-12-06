@@ -2243,8 +2243,11 @@ impl SpircTask {
         } else {
             // A playlist or album is asked for by its name. A plain list of songs has a
             // made-up one, which Spotify turns down, so it is followed by songs like its
-            // last song.
-            let like = if HandedOver::can_be_asked_for(list) {
+            // last song. So are songs put back by hand after the list was ended by hand:
+            // they aren't the list's.
+            let like = if HandedOver::can_be_asked_for(list)
+                && !self.connect_state.list_ended_by_hand()
+            {
                 Some(list.clone())
             } else {
                 self.connect_state.song_to_be_like()

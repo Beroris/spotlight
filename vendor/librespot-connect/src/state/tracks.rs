@@ -426,8 +426,16 @@ impl<'ct> ConnectState {
     /// Spotlight: puts the songs coming up in a new order. A song already coming up keeps
     /// its place in the playlist, so the previous button still goes back through it, and a
     /// new one joins as a queued song. Songs that were never rows stay behind the rows.
-    /// Emptying the rows ends the list: nothing else from the playlist follows.
+    /// Emptying the rows ends the list: nothing else from the playlist follows. Songs put
+    /// into rows that were emptied are music again, and similar songs follow them.
     pub fn set_upcoming(&mut self, rows_before: &[String], rows_after: &[String]) {
+        if self.ended_by_hand && !rows_after.is_empty() {
+            // As when a song is played from search after Next up was emptied: it goes to the
+            // front of the rows and is skipped to. The similar songs from before were like
+            // the list that was ended, so they go, and new ones are asked for.
+            self.ended_by_hand = false;
+            self.end_similar_songs();
+        }
         let mut waiting = std::mem::take(self.next_tracks_mut());
         let mut upcoming = Vec::with_capacity(rows_after.len() + waiting.len());
         for uri in rows_after {
@@ -457,6 +465,7 @@ impl<'ct> ConnectState {
                 }
             }
             self.ended_by_hand = true;
+            self.list_ended_by_hand = true;
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));
             upcoming.append(&mut waiting);

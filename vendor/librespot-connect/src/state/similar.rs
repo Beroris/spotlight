@@ -119,10 +119,16 @@ impl ConnectState {
             .filter(|link| !link.is_empty());
     }
 
-    /// Whether the songs coming up were all taken off by hand since this music started. That
+    /// Whether the songs coming up were all taken off by hand, and none put back since. That
     /// ends the music after the song playing, and similar songs would undo it.
     pub fn ended_by_hand(&self) -> bool {
         self.ended_by_hand
+    }
+
+    /// Whether the list was ended by hand at some time since this music started. Songs put
+    /// back after that are followed by songs like the last of them, not like the list.
+    pub fn list_ended_by_hand(&self) -> bool {
+        self.list_ended_by_hand
     }
 
     /// `songs` without those of the list or the similar songs already here, so nothing comes
@@ -453,6 +459,52 @@ mod tests {
         assert!(state.ended_by_hand(), "shuffle and repeat are no new music");
         state.reset_context(crate::state::context::ResetContext::Completely);
         assert!(!state.ended_by_hand());
+    }
+
+    #[test]
+    fn a_song_put_back_by_hand_is_followed_again() {
+        let mut state = playing(&["a", "b"]);
+        similar_songs_come(&mut state, &["x", "y"], Some("hm://more/2"));
+        let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
+        state.set_upcoming(&rows, &[]);
+        assert!(state.ended_by_hand());
+
+        // As a song played from search goes in: to the front of the rows, then Next.
+        state.set_upcoming(&[], &[song("q")]);
+        assert!(!state.ended_by_hand(), "music again");
+        assert!(state.list_ended_by_hand(), "but not the list's");
+        assert!(!state.has_similar_songs(), "the ones like the list went with it");
+        assert_eq!(state.more_similar_songs_at(), None);
+        assert_eq!(coming_up(&state), ["q"]);
+        assert_eq!(state.song_to_be_like(), Some(song("q")));
+
+        state.next_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "q");
+        assert!(coming_up(&state).is_empty(), "nothing of the list comes back");
+        assert_eq!(state.song_to_be_like(), Some(song("q")));
+        similar_songs_come(&mut state, &["m", "n"], None);
+        assert_eq!(play_to_the_end(&mut state), ["m", "n"]);
+
+        state.reset_context(crate::state::context::ResetContext::Completely);
+        assert!(!state.list_ended_by_hand(), "other music has its own list to be like");
+    }
+
+    #[test]
+    fn a_song_put_back_during_a_similar_one_is_followed_too() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y", "z"], Some("hm://more/2"));
+        state.next_track().unwrap();
+        assert!(state.playing_a_similar_song());
+        let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
+        state.set_upcoming(&rows, &[]);
+        state.set_upcoming(&[], &[song("q")]);
+
+        assert!(state.has_similar_songs(), "the one playing");
+        assert_eq!(state.more_similar_songs_at(), None, "more are like q, not from the old link");
+        assert_eq!(state.song_to_be_like(), Some(song("q")));
+        state.add_similar_songs(answer(&["m", "y", "n"], None)).unwrap();
+        state.fill_up_next_tracks().unwrap();
+        assert_eq!(play_to_the_end(&mut state), ["q", "m", "y", "n"]);
     }
 
     #[test]

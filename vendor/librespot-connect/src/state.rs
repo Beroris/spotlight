@@ -145,8 +145,13 @@ pub(super) struct ConnectState {
     /// said so. See `state/similar.rs`.
     more_similar_songs_at: Option<String>,
     /// Spotlight: the songs coming up were all taken off by hand, which ends the music after
-    /// the song playing. No similar songs follow until other music starts.
+    /// the song playing. No similar songs follow until other music starts, or songs are put
+    /// back by hand.
     ended_by_hand: bool,
+    /// Spotlight: the list was ended that way at some time since this music started, though
+    /// songs may have been put back since. What follows those is like the last of them, not
+    /// like the list they took the place of.
+    list_ended_by_hand: bool,
 
     /// The volume adjustment per step when handling individual volume adjustments.
     pub volume_step_size: u16,
