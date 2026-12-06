@@ -36,7 +36,7 @@ use protobuf::{EnumOrUnknown, MessageField};
 use std::{
     collections::{VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -155,10 +155,10 @@ pub(super) struct ConnectState {
     /// Spotlight: the revisions of the rows as they were last sent to Spotify, the latest
     /// last. Another device can only have made a queue from one of these.
     rows_sent: VecDeque<String>,
-    /// Spotlight: when the songs coming up were last all taken off by hand, and `rows_sent`
-    /// as it was then. A whole queue another device made from one of those can arrive just
-    /// after, and is left out. See `handle_set_queue`.
-    emptied: Option<(Instant, Vec<String>)>,
+    /// Spotlight: the last time the songs coming up were all taken off by hand. A whole
+    /// queue another device made from the rows before that can arrive just after, and only
+    /// what is new in it is taken. See `handle_set_queue`.
+    emptied: Option<handle::Emptied>,
     /// Spotlight: how many times they were taken off so. It goes into the revision, so the
     /// same songs put back after an emptying aren't taken for the rows from before it.
     times_emptied: u64,

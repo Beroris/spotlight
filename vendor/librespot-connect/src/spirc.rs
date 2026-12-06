@@ -1179,10 +1179,8 @@ impl SpircTask {
         // song. Not when loaded: one loaded paused may never be played. And by the song
         // the player names, not the one in the state, which may have moved on by the time
         // the word of a song skipped away from at once gets here.
-        if let PlayerEvent::Playing { track_id, .. } = &event {
-            if let Ok(uri) = track_id.to_uri() {
-                self.connect_state.is_heard(&uri);
-            }
+        if let Some(uri) = song_that_sounds(&event) {
+            self.connect_state.is_heard(&uri);
         }
 
         let is_current_track = matches! {
@@ -1599,6 +1597,10 @@ impl SpircTask {
                     SentQueue::TooLate => info!(
                         target: "spotlight",
                         "Another device set what comes up from rows sent before they were emptied here: left out"
+                    ),
+                    SentQueue::TooLateButFor(added) => info!(
+                        target: "spotlight",
+                        "Another device set what comes up from rows sent before they were emptied here: {added} songs added in it are queued, the rest left out"
                     ),
                 }
             }
@@ -2671,9 +2673,27 @@ impl Drop for SpircTask {
     }
 }
 
+/// Spotlight: the song the player says plays, if that is what it says.
+fn song_that_sounds(event: &PlayerEvent) -> Option<String> {
+    match event {
+        PlayerEvent::Playing { track_id, .. } => track_id.to_uri().ok(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_song_that_sounds_is_the_one_the_player_names() {
+        let uri = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+        let track_id = SpotifyUri::from_uri(uri).unwrap();
+        let plays = PlayerEvent::Playing { play_request_id: 1, track_id: track_id.clone(), position_ms: 0 };
+        assert_eq!(song_that_sounds(&plays).as_deref(), Some(uri));
+        let paused = PlayerEvent::Paused { play_request_id: 1, track_id, position_ms: 0 };
+        assert_eq!(song_that_sounds(&paused), None, "loaded paused, it hasn't sounded");
+    }
 
     fn songs(uris: &[&str]) -> Vec<ContextTrack> {
         uris.iter()

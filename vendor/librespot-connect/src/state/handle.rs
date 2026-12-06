@@ -1,13 +1,18 @@
 use crate::{
     core::{Error, dealer::protocol::SetQueueCommand},
+    protocol::player::ProvidedTrack,
     state::{
         ConnectState,
         context::{ContextType, ResetContext},
         metadata::Metadata,
+        provider::IsProvider,
     },
 };
 use protobuf::MessageField;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 /// How long after the songs coming up were emptied by hand a queue made from the rows
 /// before that can still be on its way here.
@@ -27,6 +32,19 @@ pub enum SentQueue {
     /// It was made from rows sent out before they were emptied here a moment ago, and left
     /// out.
     TooLate,
+    /// It was made from such rows, with this many songs queued in it that weren't in them.
+    /// Those were added, and the rest left out.
+    TooLateButFor(usize),
+}
+
+/// Spotlight: the songs coming up being all taken off by hand.
+#[derive(Debug)]
+pub(super) struct Emptied {
+    pub(super) at: Instant,
+    /// The revisions of the rows last sent to Spotify before it.
+    pub(super) rows_sent: Vec<String>,
+    /// The songs taken off.
+    pub(super) songs: HashSet<String>,
 }
 
 impl ConnectState {
@@ -84,12 +102,20 @@ impl ConnectState {
         // given loses nothing, and neither does a song added to rows changed again since.
         // Rows made after the emptying never have a revision from before it, whatever
         // songs are in them (`times_emptied`).
-        let from_before_the_emptying = self.emptied.as_ref().is_some_and(|(at, rows_then)| {
-            now.saturating_duration_since(*at) < ON_ITS_WAY
-                && rows_then.contains(&set_queue.queue_revision)
+        let from_before_the_emptying = self.emptied.as_ref().is_some_and(|emptied| {
+            now.saturating_duration_since(emptied.at) < ON_ITS_WAY
+                && emptied.rows_sent.contains(&set_queue.queue_revision)
         });
         if !made_from_these_rows && from_before_the_emptying {
-            return SentQueue::TooLate;
+            // It may be a song added, not a reorder: the two come the same way. A song
+            // queued in it that wasn't in the rows taken off, and isn't here either, was
+            // added on the other device, and is queued here as one added there is.
+            let added = self.added_in(set_queue.next_tracks);
+            let songs = added.len();
+            for track in added {
+                self.queue_by_hand(track);
+            }
+            return if songs > 0 { SentQueue::TooLateButFor(songs) } else { SentQueue::TooLate };
         }
         if made_from_these_rows && !set_queue.next_tracks.is_empty() {
             self.songs_are_put_back();
@@ -98,6 +124,31 @@ impl ConnectState {
         self.set_prev_tracks(set_queue.prev_tracks);
         self.update_queue_revision();
         if made_from_these_rows { SentQueue::Taken } else { SentQueue::TakenFromOtherRows }
+    }
+
+    /// Spotlight: the queued songs in rows made before the emptying that were neither in
+    /// the rows taken off nor are playing, played or coming up here now.
+    fn added_in(&self, rows: Vec<ProvidedTrack>) -> Vec<ProvidedTrack> {
+        let Some(emptied) = self.emptied.as_ref() else {
+            return Vec::new();
+        };
+        let here: HashSet<&str> = self
+            .next_tracks()
+            .iter()
+            .chain(self.prev_tracks())
+            .chain(self.player().track.as_ref())
+            .map(|track| track.uri.as_str())
+            .collect();
+        let mut seen = HashSet::new();
+        rows.into_iter()
+            .filter(|track| track.is_queue() || track.is_from_queue())
+            .filter(|track| {
+                !track.uri.is_empty()
+                    && !emptied.songs.contains(&track.uri)
+                    && !here.contains(track.uri.as_str())
+                    && seen.insert(track.uri.clone())
+            })
+            .collect()
     }
 
     pub fn handle_set_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {

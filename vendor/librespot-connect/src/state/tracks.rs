@@ -4,6 +4,7 @@ use crate::{
     state::{
         ConnectState, SPOTIFY_MAX_NEXT_TRACKS_SIZE, SPOTIFY_MAX_PREV_TRACKS_SIZE, StateError,
         context::ContextType,
+        handle::Emptied,
         metadata::Metadata,
         provider::{IsProvider, Provider},
     },
@@ -497,8 +498,11 @@ impl<'ct> ConnectState {
             // Rows already empty aren't emptied again: that would make the empty rows,
             // which a song may be added to on another device, ones from before it.
             if !waiting.is_empty() {
-                let rows_then = self.rows_sent.iter().cloned().collect();
-                self.emptied = Some((Instant::now(), rows_then));
+                self.emptied = Some(Emptied {
+                    at: Instant::now(),
+                    rows_sent: self.rows_sent.iter().cloned().collect(),
+                    songs: waiting.iter().map(|track| track.uri.clone()).collect(),
+                });
                 self.times_emptied += 1;
             }
         } else {

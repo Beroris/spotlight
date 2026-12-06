@@ -661,7 +661,7 @@ mod tests {
         state.rows_are_sent();
         let before_the_emptying = state.player().queue_revision.clone();
         state.set_upcoming(&[song("b"), song("c")], &[]);
-        let emptied_at = state.emptied.as_ref().unwrap().0;
+        let emptied_at = state.emptied.as_ref().unwrap().at;
         let after = |seconds: f32| emptied_at + std::time::Duration::from_secs_f32(seconds);
 
         let late = state.set_queue_at(queue_sent(&["c", "b"], &before_the_emptying), after(4.9));
@@ -740,6 +740,48 @@ mod tests {
         let added = state.handle_set_queue(queue_sent(&["c", "d"], &made_again));
         assert_eq!(added, SentQueue::TakenFromOtherRows);
         assert_eq!(coming_up(&state), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_song_added_to_the_rows_from_before_the_emptying_is_queued_alone() {
+        let queued = |name: &str| {
+            let mut track = ProvidedTrack {
+                uri: song(name),
+                provider: Provider::Queue.to_string(),
+                ..Default::default()
+            };
+            track.set_from_queue(true);
+            track
+        };
+        // z was queued here, and b, c, d of the list follow. The phone has those rows.
+        let mut state = playing(&["a", "b", "c", "d"]);
+        state.set_upcoming(&[song("b"), song("c"), song("d")], &[song("z"), song("b"), song("c"), song("d")]);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        // z begins, unsent, and Next up is emptied here.
+        assert_eq!(goes_on(&mut state), "z");
+        state.set_upcoming(&[song("b"), song("c"), song("d")], &[]);
+        assert!(state.ended_by_hand());
+
+        // The phone adds q to the rows it has, and r twice.
+        let mut sent = queue_sent(&["b", "c", "d"], &the_phone_has);
+        sent.next_tracks.splice(0..0, [queued("z"), queued("q"), queued("r"), queued("r")]);
+        assert_eq!(state.handle_set_queue(sent), SentQueue::TooLateButFor(2));
+        assert_eq!(coming_up(&state), ["q", "r"], "not z, which plays, nor the rows taken off");
+        assert!(state.next_tracks().iter().all(|track| track.is_queue()));
+        assert!(!state.ended_by_hand(), "a song added is music again");
+
+        // A reorder alone, with a queued song that was among the rows taken off.
+        let mut state = playing(&["a", "b", "c"]);
+        state.set_upcoming(&[song("b"), song("c")], &[song("z"), song("b"), song("c")]);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("z"), song("b"), song("c")], &[]);
+        let mut sent = queue_sent(&["c", "b"], &the_phone_has);
+        sent.next_tracks.push(queued("z"));
+        assert_eq!(state.handle_set_queue(sent), SentQueue::TooLate);
+        assert!(coming_up(&state).is_empty());
+        assert!(state.ended_by_hand());
     }
 
     #[test]
