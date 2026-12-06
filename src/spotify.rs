@@ -125,7 +125,7 @@ fn later_pages(from: usize, first_read: usize, count: usize, total: usize, more:
 }
 
 /// Runs `tasks` together and gives their results in the order the tasks came in.
-async fn join_in_order<F: std::future::Future>(tasks: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+pub(crate) async fn join_in_order<F: std::future::Future>(tasks: impl IntoIterator<Item = F>) -> Vec<F::Output> {
     let mut tasks: Vec<_> = tasks.into_iter().map(|task| (Box::pin(task), None)).collect();
     std::future::poll_fn(|context| {
         let mut waiting = false;

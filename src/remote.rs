@@ -198,7 +198,10 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Spotlight is a Spotify player on the user's computer. Use play for any \
 request to hear something (\"play NF\", \"put on my gym playlist\", \"play Let You Down\"): pass the \
 words as query, and type when the user said which kind. Use control for pause, resume, skip and \
-the like, and now_playing to say what's on. Answer the user briefly; music starts a moment later.";
+the like, and now_playing to say what's on. Keep \"my\" in the query when the user says it (\"my nf \
+playlist\"): it means one of their own playlists, and when none has that name, play answers with \
+choices instead of playing: offer them and play the one picked by its uri. Answer the user \
+briefly; music starts a moment later.";
 
 async fn mcp(State(shared): State<Arc<Shared>>, headers: HeaderMap, Query(query): Query<KeyQuery>, body: Bytes) -> Response {
     if !allowed(&shared, &headers, &query) {
@@ -278,7 +281,7 @@ pub fn tools() -> Value {
         {
             "name": "play",
             "title": "Play something",
-            "description": "Finds and plays a song, an artist's songs, an album or a playlist (the user's own playlists and Liked Songs included). Replaces what's playing.",
+            "description": "Finds and plays a song, an artist's songs, an album or a playlist (the user's own playlists and Liked Songs included). Replaces what's playing. For \"my … playlist\" with no playlist of that name, nothing plays: the answer lists `choices` (playlists named like it, or holding the most songs by an artist of that name) to offer the user.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -477,9 +480,38 @@ pub fn playlist_words(query: &str) -> String {
     words.strip_suffix(" playlist").unwrap_or(words).to_string()
 }
 
+/// Whether a request asks for one of the user's own lists: "my nf playlist".
+pub fn says_mine(query: &str) -> bool {
+    plain(query).starts_with("my ")
+}
+
+/// Whether a request says it wants a playlist: "the nf playlist", "my playlists with nf".
+pub fn says_playlist(query: &str) -> bool {
+    plain(query).split(' ').any(|word| word == "playlist" || word == "playlists")
+}
+
+/// Whether a playlist's name holds the words asked for as whole words: "NF mix" and "best of
+/// nf" are near "nf", "Infinity" isn't.
+pub fn name_is_near(name: &str, wanted: &str) -> bool {
+    !wanted.is_empty() && format!(" {} ", plain(name)).contains(&format!(" {wanted} "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_playlists_are_asked_for_by_whole_words() {
+        assert!(says_mine("My NF playlist"));
+        assert!(!says_mine("nf playlist"));
+        assert!(says_playlist("the NF playlist"));
+        assert!(!says_playlist("Playlistic"));
+        assert_eq!(playlist_words("my nf playlist"), "nf");
+        assert!(name_is_near("NF mix", "nf"));
+        assert!(name_is_near("Best of N.F.", "nf"));
+        assert!(!name_is_near("Infinity", "nf"));
+        assert!(!name_is_near("Conference calls", "nf"));
+    }
 
     #[test]
     fn links_and_uris_are_read() {
