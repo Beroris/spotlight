@@ -6,30 +6,30 @@ alone it all but disappears: no frames drawn, next to no CPU, and its idle memor
 
 ## Install
 
-Download **`Spotlight-1.9.1-Setup.exe`** from the
+Download **`Spotlight-1.10.0-Setup.exe`** from the
 [latest release](https://github.com/Beroris/spotlight/releases/latest) and run it. It installs for
 your account, adds Spotlight to the Start menu and can start it in the tray when you sign in.
 Uninstall it from Settings → Apps.
 
-Rather not install anything? Take **`Spotlight-1.9.1-Portable.exe`** instead. It runs from
+Rather not install anything? Take **`Spotlight-1.10.0-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
 You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
 
 ### On a Mac
 
-Download **`Spotlight-1.9.1-macOS.zip`**, open it and drag Spotlight into Applications. It's for
+Download **`Spotlight-1.10.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
 Macs with Apple silicon (M1 or later) on macOS 11 or later. The app isn't signed by Apple, so the
 first time, macOS refuses to open it: go to System Settings → Privacy & Security and press
 **Open Anyway** beside Spotlight.
 
 ### On Linux
 
-Download **`Spotlight-1.9.1-Linux-x86_64.tar.gz`**, unpack it and run its install script:
+Download **`Spotlight-1.10.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
 
 ```sh
-tar -xzf Spotlight-1.9.1-Linux-x86_64.tar.gz
-Spotlight-1.9.1/install.sh
+tar -xzf Spotlight-1.10.0-Linux-x86_64.tar.gz
+Spotlight-1.10.0/install.sh
 ```
 
 It installs for your user, without root, and adds Spotlight to your app launcher. Settings live in
