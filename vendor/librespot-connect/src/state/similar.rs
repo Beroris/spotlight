@@ -217,6 +217,14 @@ impl ConnectState {
             self.autoplay_context = None;
             // The list itself was filled from to its end before the similar songs began.
             self.fill_up_context = ContextType::Default;
+            // A queued song that follows a similar one leaves the similar songs as the list
+            // played from. They are gone, so it is the list itself again. Left as it was,
+            // the next similar songs to come were taken for music just started: what had
+            // played was forgotten, and they began at their second.
+            if matches!(self.active_context, ContextType::Autoplay) {
+                self.set_active_context(ContextType::Default);
+                self.update_restrictions();
+            }
         }
 
         if taken > 0 {
@@ -505,6 +513,38 @@ mod tests {
         state.add_similar_songs(answer(&["m", "y", "n"], None)).unwrap();
         state.fill_up_next_tracks().unwrap();
         assert_eq!(play_to_the_end(&mut state), ["q", "m", "y", "n"]);
+    }
+
+    #[test]
+    fn a_song_put_back_after_a_queued_one_doesnt_leave_the_old_similar_songs_as_the_list() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y", "z"], None);
+        state.next_track().unwrap();
+        // A song from search plays ahead of the similar ones, then Next up is emptied
+        // during it, and another song from search is played.
+        state.set_upcoming(&[song("y"), song("z")], &[song("p"), song("y"), song("z")]);
+        state.next_track().unwrap();
+        assert_eq!(state.active_context, ContextType::Autoplay, "a queued song changes no list");
+        state.set_upcoming(&[song("y"), song("z")], &[]);
+        state.set_upcoming(&[], &[song("q")]);
+
+        assert!(!state.has_similar_songs());
+        assert_eq!(state.active_context, ContextType::Default);
+        assert!(state.get_context(state.active_context).is_ok(), "a list that is there");
+        state.next_track().unwrap();
+        similar_songs_come(&mut state, &["m", "n"], None);
+        assert_eq!(play_to_the_end(&mut state), ["m", "n"]);
+    }
+
+    #[test]
+    fn turned_off_during_a_queued_song_the_list_is_the_list_again() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        state.next_track().unwrap();
+        state.set_upcoming(&[song("y")], &[song("p"), song("y")]);
+        state.next_track().unwrap();
+        assert_eq!(state.end_similar_songs(), 1);
+        assert_eq!(state.active_context, ContextType::Default);
     }
 
     #[test]

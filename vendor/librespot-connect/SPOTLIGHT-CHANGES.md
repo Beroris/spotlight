@@ -241,7 +241,8 @@ Now:
     unless nothing else came.
   - `page_of_more`: reads what Spotify sends for the link.
   - `end_similar_songs`: takes them out of what comes up when they are turned off. One
-    that is playing plays on as the last.
+    that is playing plays on as the last. During a queued song that followed a similar
+    one, the list played from is the list itself again.
   - `ended_by_hand`: every song coming up was taken off by hand, which ends the music after
     the song playing. No similar songs are asked for until other music starts, or a song is
     put back by hand, as when one is played from search: the app puts it first in what
