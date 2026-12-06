@@ -869,6 +869,97 @@ mod tests {
     }
 
     #[test]
+    fn the_same_song_added_late_on_two_devices_is_two_songs_added() {
+        let from = |state: &mut ConnectState, device: &str| {
+            state.request.last_command_sent_by_device_id = device.to_string();
+        };
+        let mut state = playing(&["a", "b", "c"]);
+        state.rows_are_sent();
+        let both_have = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b"), song("c")], &[]);
+
+        // The phone adds x, which is queued and then taken off here with the rest.
+        from(&mut state, "phone");
+        let phones = queue_with(&["x"], &["b", "c"], &both_have);
+        assert_eq!(state.handle_set_queue(phones), SentQueue::TooLateButFor(1));
+        state.rows_are_sent();
+        state.set_upcoming(&[song("x")], &[]);
+
+        // The tablet had added x too, to the same rows: not the phone's x over again.
+        from(&mut state, "tablet");
+        let tablets = queue_with(&["x"], &["b", "c"], &both_have);
+        assert_eq!(state.handle_set_queue(tablets.clone()), SentQueue::TooLateButFor(1));
+        assert_eq!(coming_up(&state), ["x"]);
+        // The phone's queue over again is, and so is the tablet's.
+        assert_eq!(state.handle_set_queue(tablets), SentQueue::TooLate);
+        from(&mut state, "phone");
+        let phones = queue_with(&["x"], &["b", "c"], &both_have);
+        assert_eq!(state.handle_set_queue(phones), SentQueue::TooLate);
+        assert_eq!(coming_up(&state), ["x"]);
+    }
+
+    #[test]
+    fn a_song_of_the_list_and_the_same_song_queued_arent_the_same_rows() {
+        // b, c, d of the list go out. Then b is moved into the queue on a device, which
+        // leaves the songs in the order they were.
+        let mut state = playing(&["a", "b", "c", "d"]);
+        state.rows_are_sent();
+        let with_b_of_the_list = state.player().queue_revision.clone();
+        let moved = queue_with(&["b"], &["c", "d"], &with_b_of_the_list);
+        assert_eq!(state.handle_set_queue(moved), SentQueue::Taken);
+        assert_eq!(coming_up(&state), ["b", "c", "d"]);
+        assert_ne!(state.player().queue_revision, with_b_of_the_list);
+        state.rows_are_sent();
+        state.set_upcoming(&[song("b"), song("c"), song("d")], &[]);
+
+        // Another device had added b to the rows as they first went out: its b of the
+        // list is told off against the one sent then, and the queued b is one added.
+        let late = queue_with(&["b"], &["b", "c", "d"], &with_b_of_the_list);
+        assert_eq!(state.handle_set_queue(late), SentQueue::TooLateButFor(1));
+        assert_eq!(coming_up(&state), ["b"]);
+    }
+
+    #[test]
+    fn a_song_twice_in_the_list_is_the_row_the_device_names() {
+        // a is in the list twice: the rows are a, b, a, d, e.
+        let mut state = playing(&["x", "a", "b", "a", "d", "e"]);
+        let second_a = state.next_tracks()[2].uid.clone();
+        assert_ne!(state.next_tracks()[0].uid, second_a);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        state.set_upcoming(&["a", "b", "a", "d", "e"].map(song), &[]);
+
+        // The phone moved the first a and b into the queue, and sends back the list as
+        // far as the second a. That a is the third row, so the two before it were moved.
+        let mut moved = queue_with(&["a", "b"], &["a"], &the_phone_has);
+        moved.next_tracks[2].uid = second_a;
+        assert_eq!(state.handle_set_queue(moved), SentQueue::TooLate);
+        assert!(coming_up(&state).is_empty());
+    }
+
+    #[test]
+    fn a_song_added_late_that_finds_the_rows_full_isnt_one_queued() {
+        let mut state = playing(&["a", "b"]);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b")], &[]);
+        // As many songs as the rows hold, less one, are queued here.
+        let many: Vec<String> = (0..79).map(|at| song(&format!("m{at}"))).collect();
+        state.set_upcoming(&[], &many);
+        assert_eq!(state.next_tracks().len(), 79);
+
+        // The phone had added x and y. There is room for x.
+        let late = queue_with(&["x", "y"], &["b"], &the_phone_has);
+        assert_eq!(state.handle_set_queue(late.clone()), SentQueue::TooLateButFor(1));
+        assert_eq!(coming_up(&state).len(), 80);
+        assert_eq!(coming_up(&state)[79], "x");
+        // Once there is room again, y is still one to add, and x isn't.
+        assert_eq!(goes_on(&mut state), "m0");
+        assert_eq!(state.handle_set_queue(late), SentQueue::TooLateButFor(1));
+        assert_eq!(coming_up(&state)[78..], ["x", "y"]);
+    }
+
+    #[test]
     fn a_song_added_is_told_from_one_moved_by_the_rows_sent_back() {
         let emptied = || {
             let mut state = playing(&["a", "b", "c", "d", "e", "f"]);
@@ -919,8 +1010,9 @@ mod tests {
 
         // The phone moves the last row into the queue, and sends the rest without the
         // hidden row: that doesn't make it a phone that sent back fewer rows.
+        // A hidden row it marks as queued is no song added either.
         let (last, rest) = rows.split_last().unwrap();
-        let mut moved = queue_with(&[last.uri.as_str()], &[], &the_phone_has);
+        let mut moved = queue_with(&[last.uri.as_str(), "spotify:delimiter"], &[], &the_phone_has);
         let songs = rest.iter().filter(|track| !track.uid.starts_with(IDENTIFIER_DELIMITER));
         moved.next_tracks.extend(songs.map(|track| ProvidedTrack {
             uri: track.uri.clone(),

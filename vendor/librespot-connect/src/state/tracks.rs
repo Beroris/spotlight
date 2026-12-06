@@ -16,6 +16,11 @@ use std::time::Instant;
 // identifier used as part of the uid
 pub const IDENTIFIER_DELIMITER: &str = "delimiter";
 
+/// Spotlight: the hidden row a device puts where its list begins again.
+pub(super) fn is_marker(track: &ProvidedTrack) -> bool {
+    track.uid.starts_with(IDENTIFIER_DELIMITER) || track.uri.ends_with(IDENTIFIER_DELIMITER)
+}
+
 impl<'ct> ConnectState {
     fn new_delimiter(iteration: i64) -> ProvidedTrack {
         let mut delimiter = ProvidedTrack {

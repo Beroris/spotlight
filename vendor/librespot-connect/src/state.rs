@@ -438,9 +438,12 @@ impl ConnectState {
         let mut state = DefaultHasher::new();
         // Spotlight: see `times_emptied`.
         self.times_emptied.hash(&mut state);
-        self.next_tracks()
-            .iter()
-            .for_each(|t| t.uri.hash(&mut state));
+        self.next_tracks().iter().for_each(|t| {
+            t.uri.hash(&mut state);
+            // Spotlight: a song of the list and the same song queued aren't the same row,
+            // and rows are told apart by that when a late queue is read (`RowSent`).
+            handle::is_queued(t).hash(&mut state);
+        });
         self.player_mut().queue_revision = state.finish().to_string()
     }
 

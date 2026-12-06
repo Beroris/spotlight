@@ -2,11 +2,11 @@ use crate::{
     core::{Error, dealer::protocol::SetQueueCommand},
     protocol::player::ProvidedTrack,
     state::{
-        ConnectState,
+        ConnectState, SPOTIFY_MAX_NEXT_TRACKS_SIZE,
         context::{ContextType, ResetContext},
         metadata::Metadata,
         provider::IsProvider,
-        tracks::IDENTIFIER_DELIMITER,
+        tracks::is_marker,
     },
 };
 use protobuf::MessageField;
@@ -34,8 +34,8 @@ pub enum SentQueue {
     /// It was made from rows sent out before they were emptied here a moment ago, and left
     /// out.
     TooLate,
-    /// It was made from such rows, with this many songs queued in it that weren't in them.
-    /// Those were added, and the rest left out.
+    /// It was made from such rows, with this many songs queued in it that weren't in them,
+    /// nor queued here from such a queue already. Those were added, and the rest left out.
     TooLateButFor(usize),
 }
 
@@ -43,6 +43,8 @@ pub enum SentQueue {
 #[derive(Debug, Clone)]
 pub(super) struct RowSent {
     pub(super) uri: String,
+    /// What the row is known by, which tells it from another row with the same song.
+    pub(super) uid: String,
     /// Whether it was queued, and not a song of the list or one like it.
     pub(super) queued: bool,
 }
@@ -52,10 +54,11 @@ pub(super) struct RowSent {
 pub(super) struct RowsSent {
     pub(super) revision: String,
     pub(super) songs: Vec<RowSent>,
-    /// How many times each song was queued here since, from a queue another device made
-    /// from rows sent before an emptying, as these were. Its next queue from such rows
-    /// may hold those songs again, and they aren't queued again for that.
-    pub(super) added: HashMap<String, usize>,
+    /// How many times each song was queued here since, from a queue a device made from
+    /// rows sent before an emptying, as these were: by the device that sent it, then by
+    /// song. Its next queue from such rows may hold those songs again, and they aren't
+    /// queued again for that. The same song from another device is another one added.
+    pub(super) added: HashMap<String, HashMap<String, usize>>,
 }
 
 /// Spotlight: the songs coming up being all taken off by hand.
@@ -66,44 +69,55 @@ pub(super) struct Emptied {
     pub(super) rows_sent: Vec<RowsSent>,
 }
 
-fn is_queued(track: &ProvidedTrack) -> bool {
+pub(super) fn is_queued(track: &ProvidedTrack) -> bool {
     track.is_queue() || track.is_from_queue()
 }
 
-/// The hidden row where a list begins again.
-fn is_marker(track: &ProvidedTrack) -> bool {
-    track.uid.starts_with(IDENTIFIER_DELIMITER) || track.uri.ends_with(IDENTIFIER_DELIMITER)
-}
-
-/// Spotlight: the queued songs in `rows`, a queue another device made from `rows_then`
-/// before the emptying, that weren't in those: the ones added there. Less as many of each
-/// as were queued here from such a queue already.
-fn added_in(rows: &[ProvidedTrack], rows_then: &RowsSent) -> Vec<ProvidedTrack> {
+/// Spotlight: the queued songs in `rows`, a queue the device `sent_by` made from
+/// `rows_then` before the emptying, that weren't in those: the ones added there. Less as
+/// many of each as were queued here from such a queue of its already.
+fn added_in(rows: &[ProvidedTrack], rows_then: &RowsSent, sent_by: &str) -> Vec<ProvidedTrack> {
     let then = &rows_then.songs;
     // The rows it had are told off against the ones it sends, one for one.
     let mut told_off = vec![false; then.len()];
-    let mut one_it_had = |uri: &str, queued: bool, among: Range<usize>| {
-        let is_it = |at: &usize| !told_off[*at] && then[*at].queued == queued && then[*at].uri == uri;
+    let mut one_it_had = |uri: &str, uid: Option<&str>, queued: bool, among: Range<usize>| {
+        let is_it = |at: &usize| {
+            let row = &then[*at];
+            let same_row = uid.is_none_or(|uid| !uid.is_empty() && row.uid == uid);
+            !told_off[*at] && row.queued == queued && row.uri == uri && same_row
+        };
         let at = among.into_iter().find(is_it)?;
         told_off[at] = true;
         Some(at)
     };
     // The songs of the list first: one that was also added is in the queue twice, and
-    // the queued one is the one over.
+    // the queued one is the one over. A list may hold a song twice, so each is the row
+    // it is known by where the device names it as given, and only then the first row
+    // with that song.
+    let list: Vec<&ProvidedTrack> =
+        rows.iter().filter(|track| !is_queued(track) && !is_marker(track)).collect();
+    let mut found = vec![false; list.len()];
     let mut sent_back_to = 0;
-    for track in rows.iter().filter(|track| !is_queued(track) && !is_marker(track)) {
-        if let Some(at) = one_it_had(&track.uri, false, 0..then.len()) {
-            sent_back_to = sent_back_to.max(at + 1);
+    for by_row in [true, false] {
+        for (track, found) in list.iter().zip(found.iter_mut()) {
+            let uid = by_row.then_some(track.uid.as_str());
+            if *found {
+                continue;
+            }
+            if let Some(at) = one_it_had(&track.uri, uid, false, 0..then.len()) {
+                *found = true;
+                sent_back_to = sent_back_to.max(at + 1);
+            }
         }
     }
     // A queued song was queued then too, or was a song of the list moved into the queue
     // there, which leaves a gap among the ones sent back. Else it may be one added.
     let mut may_be_added: Vec<&ProvidedTrack> = rows
         .iter()
-        .filter(|track| is_queued(track) && !track.uri.is_empty())
+        .filter(|track| is_queued(track) && !is_marker(track) && !track.uri.is_empty())
         .filter(|track| {
-            one_it_had(&track.uri, true, 0..then.len()).is_none()
-                && one_it_had(&track.uri, false, 0..sent_back_to).is_none()
+            one_it_had(&track.uri, None, true, 0..then.len()).is_none()
+                && one_it_had(&track.uri, None, false, 0..sent_back_to).is_none()
         })
         .collect();
     // The songs of the list after the last one sent back: the device moved them into the
@@ -122,7 +136,7 @@ fn added_in(rows: &[ProvidedTrack], rows_then: &RowsSent) -> Vec<ProvidedTrack> 
         let mut moved = moved.into_iter();
         may_be_added.retain(|_| !moved.next().unwrap_or_default());
     }
-    let mut added_before = rows_then.added.clone();
+    let mut added_before = rows_then.added.get(sent_by).cloned().unwrap_or_default();
     may_be_added
         .into_iter()
         .filter(|track| {
@@ -167,35 +181,50 @@ impl ConnectState {
         if revision.is_empty() {
             return;
         }
-        // Sent again, they keep what was noted with them.
+        // Sent again, as they are with every state that goes out, they are the latest.
         let sent_before = self.rows_sent.iter().position(|sent| sent.revision == revision);
-        let added = sent_before
-            .and_then(|at| self.rows_sent.remove(at))
-            .map(|sent| sent.added)
-            .unwrap_or_default();
+        if let Some(sent) = sent_before.and_then(|at| self.rows_sent.remove(at)) {
+            self.rows_sent.push_back(sent);
+            return;
+        }
         let songs = self
             .next_tracks()
             .iter()
             .filter(|track| !is_marker(track))
-            .map(|track| RowSent { uri: track.uri.clone(), queued: is_queued(track) })
+            .map(|track| RowSent {
+                uri: track.uri.clone(),
+                uid: track.uid.clone(),
+                queued: is_queued(track),
+            })
             .collect();
-        self.rows_sent.push_back(RowsSent { revision, songs, added });
+        self.rows_sent.push_back(RowsSent { revision, songs, added: HashMap::new() });
         if self.rows_sent.len() > ROWS_SENT_KEPT {
             self.rows_sent.pop_front();
         }
     }
 
-    /// Spotlight: notes a song queued from a queue made before the emptying, with all the
-    /// rows sent before it: the ones kept too, which the next emptying takes its from.
-    fn is_added_late(&mut self, uri: &str) {
+    /// Spotlight: notes a song queued from a queue `sent_by` made before the emptying,
+    /// with all the rows sent before it: the ones kept too, which the next emptying takes
+    /// its from.
+    fn is_added_late(&mut self, sent_by: &str, uri: &str) {
         let Some(emptied) = self.emptied.as_mut() else { return };
+        let one_more = |sent: &mut RowsSent| {
+            let by_it = sent.added.entry(sent_by.to_string()).or_default();
+            *by_it.entry(uri.to_string()).or_default() += 1;
+        };
         for sent in emptied.rows_sent.iter_mut() {
-            *sent.added.entry(uri.to_string()).or_default() += 1;
+            one_more(sent);
             let kept = self.rows_sent.iter_mut().find(|kept| kept.revision == sent.revision);
             if let Some(kept) = kept {
-                *kept.added.entry(uri.to_string()).or_default() += 1;
+                one_more(kept);
             }
         }
+    }
+
+    /// Spotlight: whether a song queued now stays. Rows full of queued songs take no more.
+    fn has_room_for_a_queued_song(&self) -> bool {
+        let rows = self.next_tracks();
+        rows.len() < SPOTIFY_MAX_NEXT_TRACKS_SIZE || rows.iter().any(|track| !track.is_queue())
     }
 
     pub fn handle_set_queue(&mut self, set_queue: SetQueueCommand) -> SentQueue {
@@ -230,11 +259,16 @@ impl ConnectState {
             // It may be a song added, not a reorder: the two come the same way. A queued
             // song in it that wasn't in the rows it was made from was added on the other
             // device, and is queued here as one added there is.
-            let added = added_in(&set_queue.next_tracks, &rows_then);
-            let songs = added.len();
-            for track in added {
-                self.is_added_late(&track.uri);
+            let sent_by = self.request.last_command_sent_by_device_id.clone();
+            let mut songs = 0;
+            for track in added_in(&set_queue.next_tracks, &rows_then, &sent_by) {
+                // One that wouldn't stay isn't one queued, for the next such queue.
+                if !self.has_room_for_a_queued_song() {
+                    break;
+                }
+                self.is_added_late(&sent_by, &track.uri);
                 self.queue_by_hand(track);
+                songs += 1;
             }
             return if songs > 0 { SentQueue::TooLateButFor(songs) } else { SentQueue::TooLate };
         }
