@@ -443,8 +443,13 @@ impl ConnectState {
             // Spotlight: a song of the list and the same song queued aren't the same row,
             // nor are two rows of a list that holds a song twice. Rows are told apart by
             // both when a late queue is read (`RowSent`), so the revision is one of rows.
-            handle::is_queued(t).hash(&mut state);
-            t.uid.hash(&mut state);
+            // Not by what a queued song is known by: it is named anew each time a queue
+            // is taken whole, and the same queue taken twice is the same rows.
+            let queued = handle::is_queued(t);
+            queued.hash(&mut state);
+            if !queued {
+                t.uid.hash(&mut state);
+            }
         });
         self.player_mut().queue_revision = state.finish().to_string()
     }

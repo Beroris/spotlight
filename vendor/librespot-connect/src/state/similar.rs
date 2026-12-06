@@ -963,6 +963,26 @@ mod tests {
     }
 
     #[test]
+    fn the_same_queue_taken_twice_is_the_same_rows() {
+        // Next up is emptied, and a device sends q queued, twice over.
+        let mut state = playing(&["a", "b"]);
+        state.set_upcoming(&[song("b")], &[]);
+        let sent = queue_with(&["q"], &[], "");
+        assert_eq!(state.handle_set_queue(sent.clone()), SentQueue::TakenFromOtherRows);
+        let the_phone_has = state.player().queue_revision.clone();
+        let known_by = state.next_tracks()[0].uid.clone();
+        assert_eq!(state.handle_set_queue(sent), SentQueue::TakenFromOtherRows);
+        assert_ne!(state.next_tracks()[0].uid, known_by, "it is named anew");
+        assert_eq!(state.player().queue_revision, the_phone_has);
+
+        // So r, added on the phone to the rows it has, is a song added just now.
+        assert!(state.ended_by_hand());
+        let added = queue_with(&["q", "r"], &[], &the_phone_has);
+        assert_eq!(state.handle_set_queue(added), SentQueue::Taken);
+        assert!(!state.ended_by_hand());
+    }
+
+    #[test]
     fn a_song_added_late_that_finds_the_rows_full_isnt_one_queued() {
         let mut state = playing(&["a", "b"]);
         state.rows_are_sent();
