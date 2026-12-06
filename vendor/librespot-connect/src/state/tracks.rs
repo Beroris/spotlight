@@ -494,8 +494,12 @@ impl<'ct> ConnectState {
             }
             self.ended_by_hand = true;
             self.list_ended_by_hand = true;
-            let rows_then = self.rows_sent.iter().cloned().collect();
-            self.emptied = Some((Instant::now(), rows_then));
+            // Rows already empty aren't emptied again: that would make the empty rows,
+            // which a song may be added to on another device, ones from before it.
+            if !waiting.is_empty() {
+                let rows_then = self.rows_sent.iter().cloned().collect();
+                self.emptied = Some((Instant::now(), rows_then));
+            }
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));
             upcoming.append(&mut waiting);

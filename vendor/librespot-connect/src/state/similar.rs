@@ -748,9 +748,39 @@ mod tests {
         assert!(!state.next_track_to(&song("z")).unwrap());
         assert_eq!(state.current_track(|track| name(&track.uri)), "a");
 
+        // The marker where the list begins again is a row, but no song to go to.
+        let marker = state
+            .next_tracks()
+            .iter()
+            .find(|track| track.uid.starts_with(IDENTIFIER_DELIMITER))
+            .map(|track| track.uri.clone())
+            .expect("repeat is on");
+        assert!(!state.next_track_to(&marker).unwrap());
+        assert_eq!(state.current_track(|track| name(&track.uri)), "a");
+
         assert!(state.next_track_to(&song("c")).unwrap());
         assert_eq!(state.current_track(|track| name(&track.uri)), "c");
         assert_eq!(coming_up(&state)[..1], ["d"]);
+    }
+
+    #[test]
+    fn emptying_rows_already_empty_doesnt_make_them_rows_from_before() {
+        let mut state = playing(&["a", "b"]);
+        state.rows_are_sent();
+        let before_the_emptying = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b")], &[]);
+        state.rows_are_sent();
+        let emptied = state.player().queue_revision.clone();
+        state.set_upcoming(&[], &[]);
+
+        // A song is put on here, and one added on the phone to the empty rows it had.
+        state.set_upcoming(&[], &[song("q")]);
+        let added = state.handle_set_queue(queue_sent(&["r"], &emptied));
+        assert_eq!(added, SentQueue::TakenFromOtherRows);
+        // The reorder from before the first emptying is still left out.
+        let late = state.handle_set_queue(queue_sent(&["b"], &before_the_emptying));
+        assert_eq!(late, SentQueue::TooLate);
+        assert_eq!(coming_up(&state), ["r"]);
     }
 
     #[test]
