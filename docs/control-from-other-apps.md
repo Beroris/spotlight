@@ -51,6 +51,12 @@ With `type` left as `any`, `play` picks an artist whose name is exactly what you
 then one of your playlists with that name, then the best matching song. "NF" plays NF; "Let You
 Down" plays the song.
 
+A playlist is always looked for among yours first. "My NF playlist" means one of your own and
+never a stranger's. If none is called NF, nothing plays: the answer lists
+your playlists with names like it ("NF mix", "Best of NF") and the ones with the most NF songs,
+so the assistant can ask which you meant. Looking through your playlists the first time takes a
+few seconds; after that Spotlight remembers them until they change.
+
 ## Without MCP
 
 Every tool is also at `POST /api/tool/<name>`, with its arguments as a JSON body and the key in

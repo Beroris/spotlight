@@ -11410,12 +11410,15 @@ async fn on_ui<T: Send + 'static>(ui_weak: &slint::Weak<AppWindow>, f: impl FnOn
 enum Asked {
     Song(FullTrack),
     Card(home::HomeCard),
+    /// Nothing is sure enough to play: these are offered instead, for the app to ask which.
+    Choose { note: String, choices: Vec<serde_json::Value> },
 }
 
 impl Asked {
     /// How the answer names it.
     fn said(&self) -> String {
         match self {
+            Self::Choose { note, .. } => note.clone(),
             Self::Song(track) => format!("{} by {}", track.name, track.artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")),
             Self::Card(card) => match card.kind {
                 home::CardKind::Artist => format!("songs by {}", card.title),
@@ -11430,8 +11433,8 @@ fn asked_card(kind: home::CardKind, uri: String, title: String) -> Asked {
     Asked::Card(home::HomeCard { title, subtitle: String::new(), uri, image_url: None, kind })
 }
 
-/// One of the user's own playlists, by name: the same name, or with `loosely`, one that holds
-/// the words asked for.
+/// One of the user's own playlists, by name: the same name, or with `loosely`, the only one
+/// whose name holds the words asked for.
 fn own_playlist(state: &StateMutex<AppState>, query: &str, loosely: bool) -> Option<(String, String)> {
     let wanted = remote::playlist_words(query);
     let said = remote::plain(query);
@@ -11444,8 +11447,93 @@ fn own_playlist(state: &StateMutex<AppState>, query: &str, loosely: bool) -> Opt
         let name = remote::plain(&playlist.name);
         name == wanted || name == said
     });
-    let near = || loosely.then(|| playlists.iter().find(|playlist| remote::plain(&playlist.name).contains(&wanted))).flatten();
+    let near = || {
+        let mut near = playlists.iter().filter(|playlist| remote::name_is_near(&playlist.name, &wanted));
+        let first = near.next();
+        first.filter(|_| loosely && near.next().is_none())
+    };
     exact.or_else(near).map(|playlist| (playlist.uri.clone(), playlist.name.clone()))
+}
+
+/// The artists of each song in the library's playlists, as `remote::plain` names, kept by
+/// playlist and the version it was read at, so "my NF playlist" reads each playlist once.
+static PLAYLIST_ARTISTS: Mutex<Option<HashMap<String, (String, Vec<Vec<String>>)>>> = Mutex::new(None);
+
+fn artists_of(songs: &[FullTrack]) -> Vec<Vec<String>> {
+    songs.iter().map(|song| song.artists.iter().map(|artist| remote::plain(&artist.name)).collect()).collect()
+}
+
+/// Each library playlist's songs' artists: from the songs already loaded when they're all
+/// there, else from what was read for an earlier request, else read now, a few at a time.
+async fn playlist_artists(
+    state: &Arc<StateMutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    token: &TokenStore,
+) -> Vec<(String, String, Vec<Vec<String>>)> {
+    let mut known = Vec::new();
+    let mut missing = Vec::new();
+    {
+        let guard = state.lock().unwrap();
+        let kept = PLAYLIST_ARTISTS.lock().unwrap();
+        for playlist in &guard.config.library_snapshot.playlists {
+            let version = playlist.snapshot_id.clone().unwrap_or_default();
+            let loaded = guard.playlist_track_cache.get(&playlist.uri).filter(|songs| playlist.track_count.is_some_and(|total| songs.len() >= total as usize));
+            let earlier = kept.as_ref().and_then(|kept| kept.get(&playlist.uri)).filter(|(at, _)| !version.is_empty() && *at == version);
+            match (loaded, earlier) {
+                (Some(songs), _) => known.push((playlist.uri.clone(), playlist.name.clone(), artists_of(songs))),
+                (None, Some((_, artists))) => known.push((playlist.uri.clone(), playlist.name.clone(), artists.clone())),
+                (None, None) => missing.push((playlist.uri.clone(), playlist.name.clone(), version)),
+            }
+        }
+    }
+    // Reading 100 playlists takes a few seconds the first time; more would keep the app waiting.
+    missing.truncate(100);
+    for group in missing.chunks(4) {
+        let read = spotify::join_in_order(group.iter().map(|(uri, _, _)| async move {
+            let id = uri.rsplit(':').next().unwrap_or_default();
+            spotify_api.playlist_tracks(token, id, 0, 1000).await.map(|part| artists_of(&part.items))
+        }))
+        .await;
+        let mut kept = PLAYLIST_ARTISTS.lock().unwrap();
+        let kept = kept.get_or_insert_with(HashMap::new);
+        for ((uri, name, version), artists) in group.iter().zip(read) {
+            match artists {
+                Ok(artists) => {
+                    kept.insert(uri.clone(), (version.clone(), artists.clone()));
+                    known.push((uri.clone(), name.clone(), artists));
+                }
+                Err(error) => file_log(&format!("Remote: couldn't read the songs of the playlist {name}: {error}")),
+            }
+        }
+    }
+    known
+}
+
+/// For "my NF playlist" when no playlist has that name: the user's playlists whose names hold
+/// the words, then those with the most songs by an artist of that name, for the app to offer.
+async fn own_playlist_choices(
+    state: &Arc<StateMutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    token: &TokenStore,
+    query: &str,
+) -> Result<Asked, String> {
+    let wanted = remote::playlist_words(query);
+    let playlists = playlist_artists(state, spotify_api, token).await;
+    let by = |artists: &Vec<Vec<String>>| artists.iter().filter(|song| song.iter().any(|artist| *artist == wanted)).count();
+    let mut choices: Vec<serde_json::Value> = Vec::new();
+    for (uri, name, artists) in playlists.iter().filter(|(_, name, _)| remote::name_is_near(name, &wanted)).take(5) {
+        choices.push(serde_json::json!({ "name": name, "uri": uri, "why": "its name", "songs_by_artist": by(artists), "songs": artists.len() }));
+    }
+    let mut most = playlists.iter().map(|(uri, name, artists)| (by(artists), uri, name, artists.len())).filter(|(count, ..)| *count > 0).collect::<Vec<_>>();
+    most.sort_by(|a, b| b.0.cmp(&a.0));
+    for (count, uri, name, songs) in most.into_iter().filter(|(_, uri, ..)| !playlists.iter().any(|(near, name, _)| near == *uri && remote::name_is_near(name, &wanted))).take(5) {
+        choices.push(serde_json::json!({ "name": name, "uri": uri, "why": "songs by the artist", "songs_by_artist": count, "songs": songs }));
+    }
+    if choices.is_empty() {
+        return Err(format!("There's no playlist called \"{wanted}\" in the library, and none of its playlists has a name like it or songs by an artist called that."));
+    }
+    let note = format!("There's no playlist called \"{wanted}\" in the library. These might be the one meant: ask which, then play it by its uri.");
+    Ok(Asked::Choose { note, choices })
 }
 
 fn plain_error(error: anyhow::Error) -> String {
@@ -11476,8 +11564,19 @@ async fn find_asked(
         if remote::means_liked_songs(query) {
             return Ok(asked_card(CardKind::LikedSongs, LIKED_SONGS_PLAYLIST_URI.into(), "Liked Songs".into()));
         }
-        if let Some((uri, name)) = own_playlist(state, query, kind == Kind::Playlist) {
+        let mine = remote::says_mine(query);
+        let a_playlist = kind == Kind::Playlist || remote::says_playlist(query);
+        if let Some((uri, name)) = own_playlist(state, query, a_playlist && !mine) {
             return Ok(asked_card(CardKind::Playlist, uri, name));
+        }
+        // A playlist asked for is looked for among the user's own first: the owner wants
+        // theirs, and "my NF playlist" never means a stranger's of that name.
+        if a_playlist {
+            match own_playlist_choices(state, spotify_api, token, query).await {
+                Ok(choices) => return Ok(choices),
+                Err(error) if mine => return Err(error),
+                Err(_) => {}
+            }
         }
     }
     let types = match kind {
@@ -11586,6 +11685,9 @@ async fn remote_request(
         Request::Play { query, kind } => {
             let asked = find_asked(&state, &spotify_api, &token().await?, &query, kind).await?;
             let said = asked.said();
+            if let Asked::Choose { choices, .. } = &asked {
+                return Ok(json!({ "started": null, "not_played": said, "choices": choices }));
+            }
             let before = current_uri().await?;
             match asked {
                 Asked::Song(track) => {
@@ -11603,6 +11705,7 @@ async fn remote_request(
                     on_ui(&ui_weak, move |ui| play_card(ui.as_weak(), &runtime, &state, &spotify_api, card, Some(done))).await?;
                     started.await.map_err(|_| "Spotlight is closing.".to_string())??;
                 }
+                Asked::Choose { .. } => {}
             }
             Ok(json!({ "started": said, "now": now_playing_after(&ui_weak, &state, Some(before)).await? }))
         }
@@ -11736,7 +11839,7 @@ async fn remote_request(
                     .library_snapshot
                     .playlists
                     .iter()
-                    .filter(|playlist| !wanted.is_empty() && remote::plain(&playlist.name).contains(&wanted))
+                    .filter(|playlist| remote::name_is_near(&playlist.name, &wanted))
                     .take(5)
                     .map(|playlist| json!({ "name": playlist.name, "uri": playlist.uri }))
                     .collect()
