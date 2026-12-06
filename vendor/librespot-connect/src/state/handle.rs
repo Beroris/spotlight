@@ -76,6 +76,11 @@ impl ConnectState {
     /// Spotlight: notes the revision of the rows as the state goes to Spotify.
     pub(super) fn rows_are_sent(&mut self) {
         let revision = self.player().queue_revision.clone();
+        // Before any music the rows have no revision, and a queue that names none isn't
+        // one made from rows sent before.
+        if revision.is_empty() {
+            return;
+        }
         self.rows_sent.retain(|sent| *sent != revision);
         self.rows_sent.push_back(revision);
         if self.rows_sent.len() > ROWS_SENT_KEPT {

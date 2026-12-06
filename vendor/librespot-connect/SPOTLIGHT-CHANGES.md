@@ -261,7 +261,8 @@ Now:
   - Its tests are in the same file.
 - `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the fields
   the above keeps (`more_similar_songs_at`, `ended_by_hand`, `list_ended_by_hand`,
-  `rows_sent`, `emptied`, `heard`). `send_state` notes the rows it sends.
+  `rows_sent`, `emptied`, `times_emptied`, `heard`). `send_state` notes the rows it
+  sends, and `update_queue_revision` takes in the number of emptyings.
   `reset_playback_to_position`
   hands the similar songs out from their first again when it rebuilds what comes up for
   the list: turning repeat on and off again left the list with nothing after it.

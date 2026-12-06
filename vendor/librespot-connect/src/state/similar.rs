@@ -835,7 +835,8 @@ mod tests {
     fn a_song_passed_over_on_the_way_to_a_row_isnt_one_that_played() {
         let mut state = playing(&["a"]);
         similar_songs_come(&mut state, &["x", "y", "z"], None);
-        // The row with z is picked, and z is what sounds.
+        // The row with z is picked, and z is what sounds: the player is given z alone to
+        // load (`handle_next` in `spirc.rs`), and names only that as playing.
         assert!(state.next_track_to(&song("z")).unwrap());
         sounds(&mut state);
         assert!(state.prev_tracks().iter().any(|track| track.uri == song("x")), "passed over");
