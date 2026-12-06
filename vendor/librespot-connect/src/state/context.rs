@@ -111,11 +111,19 @@ impl ConnectState {
             ctx.tracks.unshuffle()
         }
 
+        // Spotlight: other music starts, so a list ended by hand is behind us. Shuffling or
+        // repeating the list (`DefaultIndex`) is the same music still.
+        if !matches!(reset_as, ResetContext::DefaultIndex) {
+            self.ended_by_hand = false;
+            self.list_ended_by_hand = false;
+        }
+
         match reset_as {
             ResetContext::WhenDifferent(_) => debug!("context didn't change, no reset"),
             ResetContext::Completely => {
                 self.context = None;
                 self.autoplay_context = None;
+                self.more_similar_songs_at = None;
 
                 let player = self.player_mut();
                 player.context_uri.clear();
@@ -261,14 +269,22 @@ impl ConnectState {
                 self.player_mut().context_uri = context.uri.take().unwrap_or_default();
             }
             ContextType::Autoplay => {
-                self.autoplay_context = Some(self.state_context_from_page(
+                // Spotlight: the link to more of them was dropped, and a song of the list
+                // could come straight back as a similar one. See `state/similar.rs`.
+                self.keep_where_more_similar_songs_are(&page);
+                let mut similar = self.state_context_from_page(
                     page,
                     context.metadata,
                     context.restrictions.take(),
                     context.uri.as_deref(),
                     None,
                     Some(Provider::Autoplay),
-                ))
+                );
+                // Those before are replaced, so they don't count as here already.
+                self.autoplay_context = None;
+                let songs = std::mem::take(&mut similar.tracks).into_iter().collect();
+                similar.tracks = self.not_here_yet(songs).into();
+                self.autoplay_context = Some(similar)
             }
         }
 

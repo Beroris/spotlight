@@ -4,15 +4,22 @@ use crate::{
     state::{
         ConnectState, SPOTIFY_MAX_NEXT_TRACKS_SIZE, SPOTIFY_MAX_PREV_TRACKS_SIZE, StateError,
         context::ContextType,
+        handle::Emptied,
         metadata::Metadata,
         provider::{IsProvider, Provider},
     },
 };
 use protobuf::MessageField;
 use rand::Rng;
+use std::time::Instant;
 
 // identifier used as part of the uid
 pub const IDENTIFIER_DELIMITER: &str = "delimiter";
+
+/// Spotlight: the hidden row a device puts where its list begins again.
+pub(super) fn is_marker(track: &ProvidedTrack) -> bool {
+    track.uid.starts_with(IDENTIFIER_DELIMITER) || track.uri.ends_with(IDENTIFIER_DELIMITER)
+}
 
 impl<'ct> ConnectState {
     fn new_delimiter(iteration: i64) -> ProvidedTrack {
@@ -138,9 +145,20 @@ impl<'ct> ConnectState {
         let update_index = if new_track.is_queue() {
             None
         } else if new_track.is_autoplay() {
-            self.set_active_context(ContextType::Autoplay);
+            // Spotlight: only while there are similar songs to play from. One gone back to
+            // and played again after they were let go has no list of its own any more, and
+            // made the similar songs the list played from all the same.
+            if self.autoplay_context.is_some() {
+                self.set_active_context(ContextType::Autoplay);
+            }
             None
         } else {
+            // Spotlight: a similar song moved up by hand plays among the list's songs, and
+            // the one after it is the list's again. Before, the similar songs stayed the
+            // list being played from here on.
+            if matches!(self.active_context, ContextType::Autoplay) && new_track.is_context() {
+                self.set_active_context(ContextType::Default);
+            }
             match new_track.get_context_index() {
                 Some(new_index) => Some(new_index as u32),
                 None => {
@@ -219,6 +237,30 @@ impl<'ct> ConnectState {
         self.update_restrictions();
 
         Ok(Some(self.current_track(|t| t)))
+    }
+
+    /// Spotlight: moves on to the song with this address among those coming up, as when a
+    /// row is picked on another device, passing over the ones before it. Says whether it
+    /// is coming up: if not, as when the rows shown there were out of date, nothing is
+    /// changed. Going on song after song to find it never ended then, and with it the
+    /// player took no more commands.
+    pub fn next_track_to(&mut self, uri: &str) -> Result<bool, Error> {
+        let is_it = |track: &ProvidedTrack| {
+            track.uri == uri
+                && !track.is_unavailable()
+                && !track.uid.starts_with(IDENTIFIER_DELIMITER)
+        };
+        let Some(rows_before_it) = self.next_tracks().iter().position(is_it) else {
+            return Ok(false);
+        };
+        // Each step takes a row at least, so this many reach it.
+        for _ in 0..=rows_before_it {
+            let moved_on = self.next_track()?.is_some();
+            if !moved_on || self.current_track(|track| track.uri == uri) {
+                break;
+            }
+        }
+        Ok(true)
     }
 
     pub fn current_track<F: Fn(&'ct MessageField<ProvidedTrack>) -> R, R>(
@@ -356,7 +398,13 @@ impl<'ct> ConnectState {
         let next = if self.repeat_track() {
             self.current_track(|t| &t.uri)
         } else {
-            &self.next_tracks().first()?.uri
+            // Spotlight: the marker where a list begins again, or where similar songs take
+            // over, is no song. With it first, nothing was loaded ahead, and the next song
+            // began after a gap and without the crossfade.
+            let a_song = |track: &&ProvidedTrack| {
+                !track.uid.starts_with(IDENTIFIER_DELIMITER) && !track.is_unavailable()
+            };
+            &self.next_tracks().iter().find(a_song)?.uri
         };
 
         SpotifyUri::from_uri(next).ok()
@@ -414,8 +462,14 @@ impl<'ct> ConnectState {
     /// Spotlight: puts the songs coming up in a new order. A song already coming up keeps
     /// its place in the playlist, so the previous button still goes back through it, and a
     /// new one joins as a queued song. Songs that were never rows stay behind the rows.
-    /// Emptying the rows ends the list: nothing else from the playlist follows.
+    /// Emptying the rows ends the list: nothing else from the playlist follows. Songs put
+    /// into rows that were emptied are music again, and similar songs follow them.
     pub fn set_upcoming(&mut self, rows_before: &[String], rows_after: &[String]) {
+        if !rows_after.is_empty() {
+            // As when a song is played from search after Next up was emptied: it goes to the
+            // front of the rows and is skipped to.
+            self.songs_are_put_back();
+        }
         let mut waiting = std::mem::take(self.next_tracks_mut());
         let mut upcoming = Vec::with_capacity(rows_after.len() + waiting.len());
         for uri in rows_after {
@@ -436,11 +490,24 @@ impl<'ct> ConnectState {
         }
 
         if rows_after.is_empty() {
-            let end = self
-                .get_context(self.fill_up_context)
-                .map(|context| context.tracks.len());
-            if let Ok(end) = end {
-                let _ = self.update_context_index(self.fill_up_context, end);
+            // Neither the list nor the similar songs after it have anything left to give,
+            // and no new similar songs are asked for (`ended_by_hand`).
+            for list in [ContextType::Default, ContextType::Autoplay] {
+                let end = self.get_context(list).map(|context| context.tracks.len());
+                if let Ok(end) = end {
+                    let _ = self.update_context_index(list, end);
+                }
+            }
+            self.ended_by_hand = true;
+            self.list_ended_by_hand = true;
+            // Rows already empty aren't emptied again: that would make the empty rows,
+            // which a song may be added to on another device, ones from before it.
+            if !waiting.is_empty() {
+                self.emptied = Some(Emptied {
+                    at: Instant::now(),
+                    rows_sent: self.rows_sent.iter().cloned().collect(),
+                });
+                self.times_emptied += 1;
             }
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));

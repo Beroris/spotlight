@@ -213,3 +213,142 @@ that are no real list (`can_be_asked_for`). Spotify gives them to plain lists of
 started through its public API, by Spotlight on another device or by any other app, and
 asking for the list by that name failed with a 400 on every such start before the songs
 that came with the command were played.
+
+## Similar songs when the music runs out (Autoplay)
+
+librespot can carry on with songs like the list once it ends, as Spotify's Autoplay does,
+but in Spotlight it never did. Checked against Spotify on 2026-12-05:
+
+- It asked for songs like the list by the list's name. A plain list of songs, which is how
+  Spotlight starts most music, plays under the made-up name `spotify:web-api`, and Spotify
+  answers that with "400 Bad Request" (21 times in one PC's log). Asked for songs like a
+  song, it sends fifty.
+- With the fifty comes a link to fifty more (`next_page_url`), which librespot dropped. The
+  link works once more and then answers "404 Not Found".
+- Songs that did come later were added to the list, behind its end, where nothing played
+  them, so the music ended after the first fifty either way.
+- Whether any of this was tried went by the Spotify account's own Autoplay setting, which
+  Spotlight can neither show nor change.
+
+Now:
+
+- `src/state/similar.rs` (new) says what was wrong and holds the state's side of it:
+  - `song_to_be_like`: the last song there is, which a list with no real name is followed
+    by songs like. A local file is passed over.
+  - `add_similar_songs`: more of them join the similar songs, and the link to the ones
+    after is kept (`more_similar_songs_at`).
+  - `not_here_yet`: a song of the list, a similar one already here, the song playing or
+    one that has played doesn't come again. If nothing else came, the ones that played
+    are let back in, and if that leaves nothing either they are all kept. A song that
+    couldn't be played before doesn't count as something else. The songs that played are
+    remembered (`is_heard`, the latest 500), also when other music starts: `src/spirc.rs`
+    notes each when the player says it plays, by the song the player names, so one
+    passed over on the way to a row picked further down isn't noted, nor one loaded
+    paused and never played. Before, the similar songs let go when Next up was emptied
+    took with them which of them had played, and the ones that came for the next song
+    put on could bring back one heard minutes earlier.
+  - `page_of_more`: reads what Spotify sends for the link.
+  - `end_similar_songs`: takes them out of what comes up when they are turned off. One
+    that is playing plays on as the last. During a queued song that followed a similar
+    one, or a similar song from ones let go before, the list played from is the list
+    itself again.
+  - `ended_by_hand`: every song coming up was taken off by hand, which ends the music after
+    the song playing. No similar songs are asked for until other music starts, or a song is
+    put back by hand, as when one is played from search: the app puts it first in what
+    comes up and skips to it.
+  - `list_ended_by_hand`: the list was ended that way at some time. Songs put back after
+    that are followed by songs like the last of them, not like the list.
+  - Its tests are in the same file.
+- `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the fields
+  the above keeps (`more_similar_songs_at`, `ended_by_hand`, `list_ended_by_hand`,
+  `rows_sent`, `emptied`, `times_emptied`, `heard`). `send_state` notes the rows it
+  sends, and `update_queue_revision` takes in the number of emptyings.
+  `reset_playback_to_position`
+  hands the similar songs out from their first again when it rebuilds what comes up for
+  the list: turning repeat on and off again left the list with nothing after it.
+- `src/state/context.rs`: `update_context` keeps the link and leaves out the songs already
+  in the list when the first similar songs come. `reset_context` forgets the link with the
+  list, and a list ended by hand when other music starts.
+- `src/state/tracks.rs`:
+  - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it. Songs
+    put into the emptied rows lift that again, and the old similar songs are let go
+    (`songs_are_put_back` in `similar.rs`). A song another device adds does the same
+    (`queue_by_hand`, for `AddToQueue` in `src/spirc.rs`), and so does a whole queue it
+    sends (`SetQueue`, how Spotify's phone app adds a song) when it names the revision of
+    the rows as they are now (`handle_set_queue` in `src/state/handle.rs`). One that
+    names an older revision was made before the emptying and lifts nothing, nor do the
+    queued songs a handover brings.
+  - A whole queue that names a revision of the rows sent to Spotify before the emptying
+    (`rows_sent`, `emptied`) and that arrives within five seconds of it is left out. The
+    number of emptyings goes into the revision (`times_emptied`), so the same songs put
+    back afterwards never have a revision from before. Such a queue was a reorder on its
+    way here, and taking it put back the rows just emptied. It may also be a song added
+    there, which comes the same way: a queued song in it that wasn't in the rows it was
+    made from, which are kept with their revision, is queued as one added on another
+    device is (`added_in`). The rows are kept with whether each was queued, which goes
+    into the revision too, as does what each row of the list is known by (`uid`), so a
+    song of the list and the same song queued never share one, nor do two rows with the
+    same song that changed places. They are told off one for one: a queued song is one
+    added unless it was queued then too, or is a song of the list moved into the queue
+    there. A moved one leaves a gap among the songs of the list sent back. A song the list
+    holds twice is the row the device names (`uid`), where it names one of them. For the
+    songs after the last one sent back, they were moved if queued songs account for every
+    one of them. If not, the device sent back fewer rows than it was sent, and a queued
+    song that is also one of those was added. The hidden row where a list begins again
+    counts as no row. Each song queued this way is counted with the rows sent before the
+    emptying, for the device that sent it (`RowsSent::added`), and that device's next such
+    queue, which may hold it again, queues only what is over that count: the same song
+    added twice is queued twice, and the same queue twice queues nothing twice. The count
+    stays with the rows through another emptying, so a song queued late and then taken off
+    isn't put back by the next late queue. A song that finds the rows full of queued songs
+    isn't queued or counted. One that names any other revision is taken as before, as is
+    one that comes later, since it isn't known that every app names the revision as it was
+    given. `handle_set_queue` says which of these it was (`SentQueue`), and `src/spirc.rs`
+    writes it to the app's log.
+  - `next_track_to` moves on to a row picked on another device, for `handle_next` in
+    `src/spirc.rs`. A row that isn't coming up, as when the rows shown there were out
+    of date, changes nothing and the song plays on. Before, it was looked for song after
+    song without end, and the player took no more commands.
+  - `next_track` goes back to the list when a song of it follows a similar one, as after a
+    similar song was moved up by hand. A similar song played again after they were let
+    go doesn't make them the list played from.
+  - `preview_next_track` passes over the marker where similar songs take over or a list
+    begins again. With the marker first nothing was loaded ahead, so the next song began
+    after a gap and without the crossfade.
+- `src/context_resolver.rs`: a link is fetched as a page of more (`get_next_context`), and
+  more similar songs go to `add_similar_songs` (`apply_next_context`).
+  `next_is_similar_songs` says which kind is next and `forget_similar_songs` drops the asks.
+- `src/spirc.rs`:
+  - `add_autoplay_resolving_when_required` goes by the app's setting, asks for songs like
+    the last song when the list has no real name or was ended by hand, and for more by the link, or like the
+    last similar song once the link has run out.
+  - `handle_next_context` asks again at once when the link gives nothing, and says in the
+    app's log how many similar songs came, or that Spotify gave none.
+  - `SpircCommand::SetSimilarSongs`, `Spirc::set_similar_songs` and
+    `follow_with_similar_songs` turn it on or off while the player runs.
+  - `Spirc::playing_a_similar_song` tells the app that a similar song is playing. Spotify
+    takes no shuffle or repeat meanwhile (`update_restrictions`, unchanged), and the app
+    says so instead of sending a command that is turned down.
+  - `handle_next_pressed` passes over a press of Next when nothing is left to move on to
+    while the similar songs are still on their way, as in the moment after one song was put
+    on. Before, the music stopped and the songs arrived to a silent player.
+    The app drops its sound for the next song at the press and waits for the player to
+    move, so a press made in the app comes with the number of that skip
+    (`Spirc::next_after_skip`) and is answered with `a_skip_moved_nothing` (in
+    librespot-playback) for that number: the song goes on, less what was dropped between
+    the press and the answer, which is what the app held (about 300 ms) and what was
+    decoded until this was reached. The app's sink drops at about the speed the song plays
+    (for each dropped packet it sleeps the packet's playing time, kept within 2 to
+    25 ms), so that is about as long as the answer took. A skip made since isn't ended
+    by it. "Repeat this song" goes off, as Next always does.
+  - Taking every song off what comes up (`SetUpcoming`) lets go of similar songs still
+    being asked for, which would have put songs back.
+  - `handle_transfer` asks for them when a plain list came over near its end: the ones the
+    other device had lined up don't come with it.
+  - Similar songs that come back unusable count as not had (`mark_next_unavailable`), so
+    the same ones aren't asked for again with every song.
+
+All are marked with a `Spotlight:` comment. Not changed: the account's Autoplay setting is
+still read and its changes still noted, but nothing goes by them any more.
+
+Run its tests with `cargo test -p librespot-connect similar`.

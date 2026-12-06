@@ -18,7 +18,7 @@ use crate::{
         context::ContextType,
         metadata::Metadata,
         provider::{IsProvider, Provider},
-        tracks::IDENTIFIER_DELIMITER,
+        tracks::{IDENTIFIER_DELIMITER, is_marker},
     },
 };
 use std::collections::HashSet;
@@ -373,11 +373,6 @@ fn names(track: &ContextTrack) -> impl Iterator<Item = &[u8]> {
 /// Whether two entries are the same song by any of those.
 fn same_entry(a: &ContextTrack, b: &ContextTrack) -> bool {
     names(a).any(|name| names(b).any(|other| other == name))
-}
-
-/// The hidden entry a device puts where its list begins again.
-fn is_marker(track: &ProvidedTrack) -> bool {
-    track.uid.starts_with(IDENTIFIER_DELIMITER) || track.uri.ends_with(IDENTIFIER_DELIMITER)
 }
 
 fn is_page_marker(track: &ContextTrack) -> bool {

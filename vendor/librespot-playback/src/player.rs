@@ -112,6 +112,18 @@ static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// place, so the sink can tell what to drop without waiting for the event to be read.
 pub static POSITION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Spotlight: the last of the app's skips that turned out to move nothing, by the number the
+/// app gave it, or 0. The sink drops what comes after a skip until the player moves. For this
+/// one no move comes, the song playing goes on, and the sink is to hear it from here on. A
+/// skip made since has another number and isn't ended by this.
+pub static SKIP_THAT_MOVED_NOTHING: AtomicU64 = AtomicU64::new(0);
+
+/// The numbers only go up, and two presses can be answered out of order: the answer to the
+/// earlier one doesn't take the place of the later one's.
+pub fn a_skip_moved_nothing(skip: u64) {
+    SKIP_THAT_MOVED_NOTHING.fetch_max(skip, Ordering::SeqCst);
+}
+
 enum PlayerCommand {
     Load {
         track_id: SpotifyUri,

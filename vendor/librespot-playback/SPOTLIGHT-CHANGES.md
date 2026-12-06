@@ -52,7 +52,7 @@ move with the very next packet.
   - In `poll`, packets come through the `tail` while there is one for the song playing.
   - `normalise`, moved out of `handle_packet` so both songs can be normalised, and the mixing in `handle_packet`.
   - `drop_tail`, and the `fading` and `tail` lines in `handle_player_stop`, `handle_play`, `handle_pause`, `handle_command_load` and `handle_command_seek`.
-  - `POSITION_GENERATION`, and the two lines that raise it, before `PlayRequestIdChanged` in `handle_command_load` and before `Seeked` in `handle_command_seek`.
+  - `POSITION_GENERATION`, and the two lines that raise it, before `PlayRequestIdChanged` in `handle_command_load` and before `Seeked` in `handle_command_seek`. `SKIP_THAT_MOVED_NOTHING` and `a_skip_moved_nothing` are for a Next that the Connect side passes over (see its notes, "Similar songs"): no move comes, so the app's sink is told which of its skips that was, stops dropping and the song goes on.
   - Everything is marked with a `Spotlight:` comment.
 
 The dynamic normalisation method keeps a limiter's state from sample to sample. During a fade

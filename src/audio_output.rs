@@ -234,6 +234,9 @@ static USER_VOLUME_AT: AtomicU64 = AtomicU64::new(0);
 static SKIPPING: AtomicBool = AtomicBool::new(false);
 static SKIP_AT: AtomicU64 = AtomicU64::new(0);
 static SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Held while a skip begins and while one is ended for having moved nothing, so that the
+/// second can't end a skip begun after it looked.
+static SKIP_GATE: Mutex<()> = Mutex::new(());
 /// Where the player was in the music when the skip began. Once it has moved on, everything
 /// it hands over is from the new place, even before the app has read the news.
 static SKIP_FROM_POSITION: AtomicU64 = AtomicU64::new(0);
@@ -241,6 +244,9 @@ static SKIP_FROM_POSITION: AtomicU64 = AtomicU64::new(0);
 /// How much audio to keep ready. Enough to ride out a busy moment on the player
 /// thread. Pause, volume and skips don't wait for it.
 const BUFFER_MS: usize = 300;
+/// The longest the player is held for one packet dropped during a skip. It hears of the
+/// load or seek it is waited on for only after that, so this stays short.
+const DROPPED_PACKET_WAIT_MAX: Duration = Duration::from_millis(25);
 /// Fades that keep pause, mute and skips from clicking. Shorter ones can tick on loud bass,
 /// where they cut a low note off in under half a cycle.
 const FADE_MS: f32 = 6.0;
@@ -286,14 +292,32 @@ fn clear_queue() {
 }
 
 /// Drops what's buffered, because the user asked for a different place in the
-/// music. Silence lasts until `end_skip`, when the player has moved.
-pub fn begin_skip() {
-    SKIP_FROM_POSITION.store(player_position_generation(), Ordering::SeqCst);
-    SKIP_AT.store(clock_ms(), Ordering::SeqCst);
-    SKIPPING.store(true, Ordering::SeqCst);
-    SKIP_COUNT.fetch_add(1, Ordering::SeqCst);
+/// music. Silence lasts until `end_skip`, when the player has moved. Gives the skip's number,
+/// for the player to say that this one moved nothing.
+pub fn begin_skip() -> u64 {
+    let skip = {
+        let _gate = SKIP_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        SKIP_FROM_POSITION.store(player_position_generation(), Ordering::SeqCst);
+        SKIP_AT.store(clock_ms(), Ordering::SeqCst);
+        let skip = SKIP_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        SKIPPING.store(true, Ordering::SeqCst);
+        skip
+    };
     clear_queue();
     wake_player();
+    skip
+}
+
+/// Ends the skip if the player said that it, the newest one, moved nothing: a Next passed
+/// over, with the song playing on. A skip begun since is another one and stays.
+fn end_a_skip_that_moved_nothing() -> bool {
+    let _gate = SKIP_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let moved_nothing = librespot_playback::player::SKIP_THAT_MOVED_NOTHING.load(Ordering::SeqCst);
+    if moved_nothing != SKIP_COUNT.load(Ordering::SeqCst) {
+        return false;
+    }
+    end_skip();
+    true
 }
 
 pub fn end_skip() {
@@ -639,22 +663,28 @@ impl HighQualitySink {
     }
 
     /// Whether this packet was decoded before a skip took effect. A packet from
-    /// after it can get here just before the news does, so it waits a moment.
-    fn is_from_before_a_skip(&self) -> bool {
+    /// after it can get here just before the news does, so it waits a moment: as long as
+    /// the packet would have played for. Dropped any faster, the player runs through the
+    /// song at many times its speed, and a skip that turns out to move nothing (a Next
+    /// passed over) would come back seconds further on.
+    fn is_from_before_a_skip(&self, playing_time: Duration) -> bool {
         if !SKIPPING.load(Ordering::SeqCst) {
             return false;
         }
         // The player has moved, so this is from the new place. Waiting for the app to hear
-        // of it instead would drop real music, about ten times faster than it plays.
+        // of it instead would drop real music from there.
         if player_position_generation() != SKIP_FROM_POSITION.load(Ordering::SeqCst) {
             end_skip();
+            return false;
+        }
+        if end_a_skip_that_moved_nothing() {
             return false;
         }
         if clock_ms().saturating_sub(SKIP_AT.load(Ordering::SeqCst)) >= SKIP_TIMEOUT_MS {
             end_skip();
             return false;
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(playing_time.clamp(Duration::from_millis(2), DROPPED_PACKET_WAIT_MAX));
         SKIPPING.load(Ordering::SeqCst)
     }
 
@@ -773,7 +803,10 @@ impl Sink for HighQualitySink {
             self.seen_skip = skips;
             self.resampler.reset();
         }
-        if self.is_from_before_a_skip() {
+        let playing_time = packet.samples().map_or(Duration::ZERO, |samples| {
+            Duration::from_secs_f64((samples.len() / CHANNELS) as f64 / SOURCE_RATE as f64)
+        });
+        if self.is_from_before_a_skip(playing_time) {
             return Ok(());
         }
         let samples = packet.samples().map_err(|error| SinkError::OnWrite(error.to_string()))?;

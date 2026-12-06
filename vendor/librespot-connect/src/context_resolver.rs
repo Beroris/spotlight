@@ -4,7 +4,11 @@ use crate::{
         autoplay_context_request::AutoplayContextRequest, context::Context,
         transfer_state::TransferState,
     },
-    state::{ConnectState, context::ContextType},
+    state::{
+        ConnectState,
+        context::ContextType,
+        similar::{LINK_TO_MORE, page_of_more},
+    },
 };
 use std::{
     cmp::PartialEq,
@@ -26,6 +30,17 @@ enum Resolve {
 pub(super) enum ContextAction {
     Append,
     Replace,
+}
+
+/// Spotlight: which similar songs are being asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SimilarSongs {
+    /// The first of them, to follow the list.
+    First,
+    /// More, by the link Spotify gave with the ones before.
+    MoreByLink,
+    /// More, by asking for songs like one of those before.
+    MoreLike,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -214,6 +229,32 @@ impl ContextResolver {
         })
     }
 
+    /// Spotlight: whether the next one to be had is the similar songs that follow a list, and
+    /// if so whether it is more of them by Spotify's link, not an ask for songs like
+    /// something. See `state/similar.rs`.
+    pub fn next_is_similar_songs(&self) -> Option<SimilarSongs> {
+        let (next, resolve_uri, _) = self.find_next()?;
+        (next.update == ContextType::Autoplay).then(|| {
+            if resolve_uri.starts_with(LINK_TO_MORE) {
+                SimilarSongs::MoreByLink
+            } else if next.action == ContextAction::Append {
+                SimilarSongs::MoreLike
+            } else {
+                SimilarSongs::First
+            }
+        })
+    }
+
+    /// Spotlight: asks for no more similar songs, as when they are turned off.
+    pub fn forget_similar_songs(&mut self) {
+        self.queue.retain(|resolve| resolve.update != ContextType::Autoplay);
+    }
+
+    /// Spotlight: whether similar songs are being asked for and haven't come yet.
+    pub fn asks_for_similar_songs(&self) -> bool {
+        self.queue.iter().any(|resolve| resolve.update == ContextType::Autoplay)
+    }
+
     /// Spotlight: whether `resolve` failed before and so isn't asked for again: `add` leaves
     /// it out without a word.
     pub fn gave_up_on(&self, resolve: &ResolveContext) -> bool {
@@ -245,6 +286,13 @@ impl ContextResolver {
                     ))?
                 }
 
+                // Spotlight: more of the similar songs already here, by the link the last of
+                // them came with. It was never followed, so they ended after fifty.
+                if resolve_uri.starts_with(LINK_TO_MORE) {
+                    let answer = self.session.spclient().get_next_page(resolve_uri).await?;
+                    return page_of_more(&answer);
+                }
+
                 let request = AutoplayContextRequest {
                     context_uri: Some(resolve_uri.to_string()),
                     recent_track_uri: recent_track_uri(),
@@ -270,6 +318,11 @@ impl ContextResolver {
         let (next, _, _) = self.find_next().ok_or(ContextResolverError::NoNext)?;
 
         let remaining = match next.action {
+            // Spotlight: more similar songs join the similar songs. They were added to the
+            // list instead, behind its end, where nothing ever played them.
+            ContextAction::Append if next.update == ContextType::Autoplay => {
+                state.add_similar_songs(context).map(|_| None)
+            }
             ContextAction::Append if context.pages.len() == 1 => state
                 .fill_context_from_page(context.pages.remove(0))
                 .map(|_| None),

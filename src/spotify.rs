@@ -56,6 +56,23 @@ pub struct Part<T> {
     pub more_from: Option<usize>,
 }
 
+/// What a search across every kind found.
+#[derive(Default)]
+pub struct Found {
+    pub tracks: Vec<FullTrack>,
+    pub artists: Vec<FoundItem>,
+    pub albums: Vec<FoundItem>,
+    pub playlists: Vec<FoundItem>,
+}
+
+/// An artist, album or playlist found: `by` is the album's artists or the playlist's owner.
+#[derive(Clone)]
+pub struct FoundItem {
+    pub name: String,
+    pub uri: String,
+    pub by: String,
+}
+
 /// A page of a list as Spotify sends it.
 trait Page {
     type Item;
@@ -436,6 +453,87 @@ impl SpotifyApi {
             )
             .await?;
         Ok(response.json::<SearchTracksResponse>().await?.tracks.items)
+    }
+
+    /// Songs, artists, albums and playlists for `query`, the few best of each `types` names
+    /// (Spotify's own words: "track,artist,album,playlist").
+    pub async fn search_everything(&self, token: &TokenStore, query: &str, types: &str, limit: u8) -> Result<Found> {
+        #[derive(serde::Deserialize)]
+        #[serde(bound = "T: serde::Deserialize<'de>")]
+        struct Page<T> {
+            // Spotify leaves gaps in playlist results: a `null` for each it can't show.
+            #[serde(default = "Vec::new")]
+            items: Vec<Option<T>>,
+        }
+        impl<T> Default for Page<T> {
+            fn default() -> Self {
+                Self { items: Vec::new() }
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct Named {
+            name: String,
+            uri: String,
+            #[serde(default)]
+            artists: Vec<crate::models::Artist>,
+            #[serde(default)]
+            owner: Option<Owner>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Owner {
+            #[serde(default)]
+            display_name: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Response {
+            #[serde(default)]
+            tracks: Option<Page<FullTrack>>,
+            #[serde(default)]
+            artists: Option<Page<Named>>,
+            #[serde(default)]
+            albums: Option<Page<Named>>,
+            #[serde(default)]
+            playlists: Option<Page<Named>>,
+        }
+        let url = format!(
+            "https://api.spotify.com/v1/search?q={}&type={}&limit={}",
+            urlencoding::encode(query),
+            types,
+            limit.clamp(1, 10)
+        );
+        let response = self.request(token, Method::GET, &url, None).await?.json::<Response>().await?;
+        let found = |page: Option<Page<Named>>| -> Vec<FoundItem> {
+            page.unwrap_or_default()
+                .items
+                .into_iter()
+                .flatten()
+                .map(|item| FoundItem {
+                    by: if item.artists.is_empty() {
+                        item.owner.and_then(|owner| owner.display_name).unwrap_or_default()
+                    } else {
+                        item.artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")
+                    },
+                    name: item.name,
+                    uri: item.uri,
+                })
+                .collect()
+        };
+        Ok(Found {
+            tracks: response.tracks.unwrap_or_default().items.into_iter().flatten().collect(),
+            artists: found(response.artists),
+            albums: found(response.albums),
+            playlists: found(response.playlists),
+        })
+    }
+
+    /// An artist's name, from their id.
+    pub async fn artist_name(&self, token: &TokenStore, artist_id: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Named {
+            name: String,
+        }
+        let url = format!("https://api.spotify.com/v1/artists/{}", urlencoding::encode(artist_id));
+        Ok(self.request(token, Method::GET, &url, None).await?.json::<Named>().await?.name)
     }
 
     pub async fn artist_image_url(&self, token: &TokenStore, artist_id: &str) -> Result<Option<String>> {

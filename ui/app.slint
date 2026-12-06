@@ -39,6 +39,15 @@ export struct YearEntry {
     art: image,
 }
 
+// One device's share of "Your year".
+export struct YearDevice {
+    name: string,
+    // How long, and how many songs, in words.
+    figure: string,
+    // Its time against the device that played most, 0 to 1.
+    share: float,
+}
+
 export struct SearchSuggestion {
     title: string,
     subtitle: string,
@@ -57,32 +66,33 @@ export global AppTheme {
     // pixels. At 125% or 150% the layout puts things on half pixels, so those scales
     // draw directly: sharp, at a higher CPU cost.
     in-out property <bool> can-cache: true;
-    in-out property <color> window-bg: #121214;
-    in-out property <color> card-bg: #18181b;
+    // The dark theme's grays are pure: red, green and blue alike, with no cool lean.
+    in-out property <color> window-bg: #121212;
+    in-out property <color> card-bg: #181818;
     in-out property <color> panel: #ffffff0d;
     in-out property <color> focus-ring: #ffffff3c;
-    in-out property <color> elevated-bg: #212125;
-    in-out property <color> border: #242429;
-    in-out property <color> hover-bg: #1f1f23;
-    in-out property <color> active-bg: #2c2c32;
-    in-out property <color> selected-bg: #28282e;
-    in-out property <color> pressed-bg: #323238;
-    in-out property <color> button-bg: #1e1e21;
-    in-out property <color> disabled-bg: #161618;
-    in-out property <color> disabled-border: #242429;
-    in-out property <color> text: #f5f5f7;
-    in-out property <color> secondary-text: #cdcdd2;
-    in-out property <color> subtle-text: #a0a0a8;
-    in-out property <color> muted-text: #76767e;
+    in-out property <color> elevated-bg: #212121;
+    in-out property <color> border: #242424;
+    in-out property <color> hover-bg: #1f1f1f;
+    in-out property <color> active-bg: #2c2c2c;
+    in-out property <color> selected-bg: #282828;
+    in-out property <color> pressed-bg: #323232;
+    in-out property <color> button-bg: #1e1e1e;
+    in-out property <color> disabled-bg: #161616;
+    in-out property <color> disabled-border: #242424;
+    in-out property <color> text: #f5f5f5;
+    in-out property <color> secondary-text: #cdcdcd;
+    in-out property <color> subtle-text: #a0a0a0;
+    in-out property <color> muted-text: #767676;
     in-out property <color> accent: #1ed760;
     in-out property <color> on-accent: #000000;
     in-out property <color> accent-soft: #1ed76028;
     in-out property <color> accent-border: #1ed7606e;
-    in-out property <color> track-bg: #3e3e44;
-    in-out property <color> control-fg: #f5f5f7;
+    in-out property <color> track-bg: #3e3e3e;
+    in-out property <color> control-fg: #f5f5f5;
     in-out property <color> warning: #f5a524;
     in-out property <color> danger: #e5484d;
-    in-out property <color> ambient: #18181b;
+    in-out property <color> ambient: #181818;
     in-out property <color> on-ambient: #ffffffe6;
     in-out property <color> on-ambient-soft: #ffffffa6;
     in-out property <bool> is-light: false;
@@ -184,8 +194,9 @@ component BarSurface inherits Rectangle {
     property <bool> glass: root.look == "Glass";
     // An island sits straight on the page, with no fade under it, so it has to hide more of it.
     property <bool> island: root.full-width > self.width + 1px;
-    // A gray with no color of its own. Without the blur it is all that hides the page.
-    property <color> pane: AppTheme.is-light ? #ffffff : (root.blurred ? #232328 : (root.docked ? #1c1c20 : #26262b));
+    // A pure gray with no color of its own, not even a cool lean. Without the blur it is all
+    // that hides the page.
+    property <color> pane: AppTheme.is-light ? #ffffff : (root.blurred ? #232323 : (root.docked ? #1c1c1c : #262626));
     // Smoked is plain, and so is the frosted look with album colors off.
     property <bool> plain: root.look == "Smoked" || (AppTheme.flat && !root.glass);
     // How much of the page each look hides. A docked bar has the page straight behind it,
@@ -1294,7 +1305,7 @@ component MiniWindow inherits Rectangle {
     property <color> ink: root.light ? #000000 : #ffffff;
     property <color> bar-ink: root.ink.with-alpha(root.light ? 0.5 : 0.6);
 
-    background: root.light ? #f1f1f3 : #0e0e10;
+    background: root.light ? #f1f1f3 : #0e0e0e;
 
     Rectangle {
         x: 6px;
@@ -3205,6 +3216,68 @@ component YearList inherits Rectangle {
     }
 }
 
+// How much each device played: its name and time, over a bar as long as its share of the
+// device that played most.
+component YearDevices inherits Rectangle {
+    in property <string> heading;
+    in property <[YearDevice]> devices;
+    Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        text: root.heading;
+        color: AppTheme.text;
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: -0.2px;
+        overflow: elide;
+    }
+    for device[i] in root.devices : Rectangle {
+        x: 0px;
+        y: 44px + i * 52px;
+        width: parent.width;
+        height: 52px;
+        amount := Text {
+            x: parent.width - self.width;
+            y: 0px;
+            height: 22px;
+            text: device.figure;
+            color: AppTheme.subtle-text;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 0px;
+            y: 0px;
+            width: parent.width - amount.width - 16px;
+            // Roomier than the words are tall: a line that doesn't fit its box whole isn't drawn.
+            height: 22px;
+            text: device.name;
+            color: AppTheme.text;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            x: 0px;
+            y: 28px;
+            width: parent.width;
+            height: 4px;
+            border-radius: 2px;
+            background: AppTheme.text.with-alpha(0.1);
+        }
+        Rectangle {
+            x: 0px;
+            y: 28px;
+            width: max(4px, round(parent.width * device.share / 1px) * 1px);
+            height: 4px;
+            border-radius: 2px;
+            background: AppTheme.text.with-alpha(device.share >= 1 ? 0.6 : 0.26);
+        }
+    }
+}
+
 // The year month by month: a bar for each, as tall as its share of the fullest month.
 component YearMonths inherits Rectangle {
     in property <string> heading;
@@ -3525,6 +3598,12 @@ export component AppWindow inherits Window {
     in-out property <string> hub_note: "";
     callback connect_hub(string);
     callback disconnect_hub();
+    // Other apps controlling Spotlight. `remote_link` is empty while it's off.
+    in-out property <bool> remote_control: false;
+    in-out property <string> remote_link: "";
+    in-out property <string> remote_note: "";
+    callback remote_control_changed(bool);
+    callback new_remote_key();
     callback check_for_update();
     callback install_update();
     callback open_update_notes();
@@ -3542,6 +3621,8 @@ export component AppWindow inherits Window {
     in-out property <bool> output_device_missing: false;
     in-out property <bool> normalize_volume: true;
     in-out property <bool> autoplay_similar: true;
+    // Autoplay: songs like it carry on when the music runs out.
+    in-out property <bool> similar_songs: true;
     // Seconds a song fades into the next as it ends. Zero is off.
     in-out property <int> crossfade_seconds: 0;
     in-out property <bool> remember_volume: true;
@@ -3617,6 +3698,8 @@ export component AppWindow inherits Window {
     in-out property <[YearEntry]> year_top_albums: [];
     // Twelve, or none for all time.
     in-out property <[float]> year_months: [];
+    // Each device's share, when more than one played. Only with a home hub.
+    in-out property <[YearDevice]> year_devices: [];
     in-out property <string> year_note: "";
     // Asked for the numbers of one of year_choices.
     callback year_wanted(int);
@@ -4201,7 +4284,7 @@ export component AppWindow inherits Window {
         }
     }
     function home-clicked() {
-        if (root.signed_in && root.show_home && !root.show_settings && !root.stage_open && !root.lyrics_open) {
+        if (root.signed_in && root.show_home && !root.year_open && !root.show_settings && !root.stage_open && !root.lyrics_open) {
             // Back to the top, as a Home button does, and nothing rises or fades. Rows that arrive on
             // an empty page still come in as usual. A new list reached from further down could open on
             // a different section, since the list can only estimate where the old place was.
@@ -5303,7 +5386,11 @@ export component AppWindow inherits Window {
                                     property <length> artists-y: self.wide ? self.lists-y : self.lists-y + self.songs-h + 32px;
                                     property <length> second-row-y: self.wide ? self.lists-y + max(self.songs-h, self.artists-h) + 36px : self.artists-y + self.artists-h + 32px;
                                     property <length> months-y: self.wide ? self.second-row-y : self.second-row-y + self.albums-h + 32px;
-                                    property <length> note-y: (self.wide ? self.second-row-y + max(self.albums-h, self.months-h) : self.months-y + self.months-h) + 28px;
+                                    property <length> devices-h: root.year_devices.length > 0 ? 44px + root.year_devices.length * 52px : 0px;
+                                    // Under the months, or in their place for all time, which has none.
+                                    property <length> devices-y: self.months-y + (self.months-h > 0 ? self.months-h + 32px : 0px);
+                                    property <length> right-h: self.months-h + (self.devices-h > 0 && self.months-h > 0 ? 32px : 0px) + self.devices-h;
+                                    property <length> note-y: (self.wide ? self.second-row-y + max(self.albums-h, self.right-h) : self.months-y + self.right-h) + 28px;
                                     // Another year starts from its top.
                                     property <int> choice: root.year_choice;
                                     changed choice => { self.viewport-y = 0px; }
@@ -5402,6 +5489,14 @@ export component AppWindow inherits Window {
                                             height: year-page.months-h;
                                             heading: "Month by month";
                                             shares: root.year_months;
+                                        }
+                                        if root.year_devices.length > 0 : YearDevices {
+                                            x: year-page.second-x;
+                                            y: year-page.devices-y;
+                                            width: min(year-page.column, 520px);
+                                            height: year-page.devices-h;
+                                            heading: "By device";
+                                            devices: root.year_devices;
                                         }
                                         Text {
                                             x: year-page.side;
@@ -7981,6 +8076,7 @@ export component AppWindow inherits Window {
                                                 SettingsGroup {
                                                     title: "What plays";
                                                     SettingToggle { label: "Keep playing the list"; description: "After the song you pick, carry on with the rest of the list."; checked <=> root.autoplay_similar; toggled => { root.save_settings(); } }
+                                                    SettingToggle { label: "Autoplay"; description: "When your music runs out, carry on with songs like it."; checked <=> root.similar_songs; toggled => { root.save_settings(); } }
                                                     SettingToggle { label: "Resume when Spotlight opens"; description: "Picks up where you left off, even if another device is playing."; checked <=> root.resume_on_startup; toggled => { root.save_settings(); } }
                                                 }
                                             }
@@ -8242,6 +8338,42 @@ export component AppWindow inherits Window {
                                                         }
                                                     }
                                                 }
+
+                                                // Assistants such as Claude or Mia, over the home network.
+                                                SettingsGroup {
+                                                    title: "Other apps";
+                                                    SettingToggle {
+                                                        label: "Control from other apps";
+                                                        description: "Let assistants like Claude play, pause and choose music here, from this computer or another on your network.";
+                                                        checked <=> root.remote_control;
+                                                        toggled => { root.remote_control_changed(root.remote_control); }
+                                                    }
+                                                    if root.remote_control : SettingRow {
+                                                        property <bool> copied: false;
+                                                        label: "Link";
+                                                        description: root.remote_note != "" ? root.remote_note
+                                                            : self.copied ? "Copied. Paste it into the app; anyone with it can control Spotlight."
+                                                            : "Give this link to the app. New link stops the old one working.";
+                                                        control-width: 192px;
+                                                        TextButton {
+                                                            x: 0px;
+                                                            text: "Copy";
+                                                            primary: true;
+                                                            button-width: 88px;
+                                                            clicked => { parent.copied = root.copy_text(root.remote_link); }
+                                                        }
+                                                        TextButton {
+                                                            x: 96px;
+                                                            text: "New link";
+                                                            button-width: 96px;
+                                                            clicked => {
+                                                                parent.copied = false;
+                                                                root.new_remote_key();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
                                             }
 
                                             // ── Account ──

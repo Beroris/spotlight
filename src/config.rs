@@ -104,6 +104,7 @@ pub fn new_config() -> AppConfig {
         audio_quality: "Normal".into(),
         normalize_volume: true,
         autoplay_similar: true,
+        similar_songs: true,
         remember_volume: true,
         volume_from: "Any".into(),
         song_cache_gb: crate::models::default_song_cache_gb(),

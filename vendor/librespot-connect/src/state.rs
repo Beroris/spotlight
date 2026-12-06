@@ -1,5 +1,5 @@
 pub(super) mod context;
-mod handle;
+pub(super) mod handle;
 mod metadata;
 mod options;
 pub(super) mod provider;
@@ -8,6 +8,8 @@ mod tracks;
 mod transfer;
 // Spotlight: reads the list another device hands over. See SPOTLIGHT-CHANGES.md.
 pub(super) mod handed_over;
+// Spotlight: the songs that follow when the music runs out.
+pub(super) mod similar;
 
 use crate::{
     core::{
@@ -32,7 +34,7 @@ use crate::{
 use log::LevelFilter;
 use protobuf::{EnumOrUnknown, MessageField};
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -95,6 +97,10 @@ pub struct ConnectConfig {
     /// Spotlight: takes a volume from another device or app only when it comes marked as
     /// asked for by one of Spotlight's apps, see `mark_for_volume` (default: false)
     pub only_marked_volume: bool,
+    /// Spotlight: when the music runs out, carries on with songs like it, as Spotify's
+    /// Autoplay does. This is the app's own setting: the account's isn't looked at. Changed
+    /// while the player runs with `Spirc::set_similar_songs` (default: true)
+    pub similar_songs: bool,
 }
 
 impl Default for ConnectConfig {
@@ -107,6 +113,7 @@ impl Default for ConnectConfig {
             disable_volume: false,
             volume_steps: 64,
             only_marked_volume: false,
+            similar_songs: true,
         }
     }
 }
@@ -134,6 +141,31 @@ pub(super) struct ConnectState {
 
     /// a context to keep track of the autoplay context
     autoplay_context: Option<StateContext>,
+    /// Spotlight: where Spotify has more of the similar songs in `autoplay_context`, if it
+    /// said so. See `state/similar.rs`.
+    more_similar_songs_at: Option<String>,
+    /// Spotlight: the songs coming up were all taken off by hand, which ends the music after
+    /// the song playing. No similar songs follow until other music starts, or songs are put
+    /// back by hand.
+    ended_by_hand: bool,
+    /// Spotlight: the list was ended that way at some time since this music started, though
+    /// songs may have been put back since. What follows those is like the last of them, not
+    /// like the list they took the place of.
+    list_ended_by_hand: bool,
+    /// Spotlight: the rows as they were last sent to Spotify, the latest last. Another
+    /// device can only have made a queue from one of these.
+    rows_sent: VecDeque<handle::RowsSent>,
+    /// Spotlight: the last time the songs coming up were all taken off by hand. A whole
+    /// queue another device made from the rows before that can arrive just after, and only
+    /// what is new in it is taken. See `handle_set_queue`.
+    emptied: Option<handle::Emptied>,
+    /// Spotlight: how many times they were taken off so. It goes into the revision, so the
+    /// same songs put back after an emptying aren't taken for the rows from before it.
+    times_emptied: u64,
+    /// Spotlight: the songs that have played here, the latest last, so that none of them
+    /// comes back as a similar song. Kept when other music starts: what follows that isn't
+    /// what was heard a while ago either. See `state/similar.rs`.
+    heard: VecDeque<String>,
 
     /// The volume adjustment per step when handling individual volume adjustments.
     pub volume_step_size: u16,
@@ -404,9 +436,21 @@ impl ConnectState {
 
     pub fn update_queue_revision(&mut self) {
         let mut state = DefaultHasher::new();
-        self.next_tracks()
-            .iter()
-            .for_each(|t| t.uri.hash(&mut state));
+        // Spotlight: see `times_emptied`.
+        self.times_emptied.hash(&mut state);
+        self.next_tracks().iter().for_each(|t| {
+            t.uri.hash(&mut state);
+            // Spotlight: a song of the list and the same song queued aren't the same row,
+            // nor are two rows of a list that holds a song twice. Rows are told apart by
+            // both when a late queue is read (`RowSent`), so the revision is one of rows.
+            // Not by what a queued song is known by: it is named anew each time a queue
+            // is taken whole, and the same queue taken twice is the same rows.
+            let queued = handle::is_queued(t);
+            queued.hash(&mut state);
+            if !queued {
+                t.uid.hash(&mut state);
+            }
+        });
         self.player_mut().queue_revision = state.finish().to_string()
     }
 
@@ -444,6 +488,14 @@ impl ConnectState {
         }
 
         self.clear_next_tracks();
+        // Spotlight: the similar songs that were coming up after the list went with the
+        // rest just now, so they are handed out from their first again. Before, turning
+        // repeat on and off again left the list with nothing after it.
+        if matches!(self.active_context, ContextType::Default) {
+            if let Some(similar) = self.autoplay_context.as_mut() {
+                similar.index.track = 0;
+            }
+        }
         self.fill_up_next_tracks()?;
         self.update_restrictions();
 
@@ -511,7 +563,11 @@ impl ConnectState {
     }
 
     /// Sends the connect state for the connect session to the remote server
-    pub async fn send_state(&self, session: &Session) -> SpClientResult {
+    pub async fn send_state(&mut self, session: &Session) -> SpClientResult {
+        // Spotlight: what another device makes a queue from, see `handle_set_queue`. Noted
+        // whether or not it arrives: one that didn't is named by no one, and one left out
+        // that did would let a late reorder through.
+        self.rows_are_sent();
         session
             .spclient()
             .put_connect_state_request(&self.request)

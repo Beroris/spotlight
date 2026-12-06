@@ -42,8 +42,13 @@ pub struct AppConfig {
     pub output_device: String,
     #[serde(default = "default_true")]
     pub normalize_volume: bool,
+    /// "Keep playing the list": after the song picked, the rest of its list plays. The name is
+    /// from before Autoplay, which is `similar_songs`.
     #[serde(default = "default_true")]
     pub autoplay_similar: bool,
+    /// Autoplay: when the music runs out, songs like it carry on.
+    #[serde(default = "default_true")]
+    pub similar_songs: bool,
     /// Seconds a song fades into the next as it ends. Zero is off.
     #[serde(default)]
     pub crossfade_seconds: u32,
@@ -66,6 +71,12 @@ pub struct AppConfig {
     /// The hub at home that keeps every device's listening log together.
     #[serde(default)]
     pub hub: Option<crate::hub::HubLink>,
+    /// Other apps, such as an assistant, may control Spotlight over the home network.
+    #[serde(default)]
+    pub remote_control: bool,
+    /// What they have to show to. Made when the control is first switched on.
+    #[serde(default)]
+    pub remote_key: String,
     /// Resume the last session on this PC when Spotlight opens. Off by default
     /// so launching the app never takes over playback from another device.
     #[serde(default)]

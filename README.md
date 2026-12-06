@@ -82,6 +82,9 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
 - **Mix lists together**: right-click a playlist, artist or album and add it to the mix, and
   Spotlight shuffles all their songs into one list, carrying on from the song playing. Drag
   the lists in the mix into order: the higher one is, the more of its songs come up.
+- **Never runs dry**: put on one song, or play a list to its end, and Spotlight carries on
+  with songs like it for as long as you let it. That is Spotify's Autoplay, and Settings can
+  turn it off.
 - **Synced lyrics**, big in the middle of the window, that follow the song. Click a line to
   jump to it.
 - **Picks up where you left off**: open Spotlight and the last song is there, paused at the same
@@ -99,6 +102,9 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
   can control your other devices too. It never takes over playback on its own.
 - **Fits into Windows**: the media controls by the volume and on the lock screen, play and skip
   buttons on the taskbar preview, media keys and your own global shortcuts.
+- **Assistants can drive it**: switch on control from other apps and Claude, or any assistant that
+  speaks MCP, can play what you ask for ("play NF"), skip, pause and tell you what's on.
+  [Control from other apps](docs/control-from-other-apps.md) has the setup.
 
 ## A hub at home
 
