@@ -35,6 +35,15 @@ impl ConnectState {
     }
 
     pub fn handle_set_queue(&mut self, set_queue: SetQueueCommand) {
+        // Spotlight: Spotify's phone app adds a song by sending the queue whole. The command
+        // names the revision of the rows it was made from. Made from the rows as they are
+        // now, with songs in it, it is a song added just now, which lifts the mark left by
+        // emptying what comes up here. A reorder made before the emptying and arriving
+        // after it names an older revision, and lifts nothing.
+        let made_from_these_rows = set_queue.queue_revision == self.player().queue_revision;
+        if made_from_these_rows && !set_queue.next_tracks.is_empty() {
+            self.songs_are_put_back();
+        }
         self.set_next_tracks(set_queue.next_tracks);
         self.set_prev_tracks(set_queue.prev_tracks);
         self.update_queue_revision();

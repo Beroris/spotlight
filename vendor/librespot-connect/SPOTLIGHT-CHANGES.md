@@ -261,9 +261,11 @@ Now:
   - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it. Songs
     put into the emptied rows lift that again, and the old similar songs are let go
     (`songs_are_put_back` in `similar.rs`). A song another device adds does the same
-    (`queue_by_hand`, for `AddToQueue` in `src/spirc.rs`). A whole queue it sends
-    (`SetQueue`) doesn't, nor do the queued songs a handover brings: either can be older
-    than the emptying.
+    (`queue_by_hand`, for `AddToQueue` in `src/spirc.rs`), and so does a whole queue it
+    sends (`SetQueue`, how Spotify's phone app adds a song) when it names the revision of
+    the rows as they are now (`handle_set_queue` in `src/state/handle.rs`). One that
+    names an older revision was made before the emptying and lifts nothing, nor do the
+    queued songs a handover brings.
   - `next_track` goes back to the list when a song of it follows a similar one, as after a
     similar song was moved up by hand. A similar song played again after they were let
     go doesn't make them the list played from.

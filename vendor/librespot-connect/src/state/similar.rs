@@ -535,6 +535,43 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_sent_whole_lifts_the_emptying_only_if_made_after_it() {
+        use crate::core::dealer::protocol::{LoggingParams, SetQueueCommand};
+        let sent = |songs: &[&str], made_from: &str| SetQueueCommand {
+            next_tracks: songs
+                .iter()
+                .enumerate()
+                .map(|(at, name)| ProvidedTrack { uri: song(name), uid: format!("s{at}"), ..Default::default() })
+                .collect(),
+            prev_tracks: Vec::new(),
+            queue_revision: made_from.to_string(),
+            logging_params: LoggingParams {
+                interaction_ids: None,
+                device_identifier: None,
+                command_initiated_time: None,
+                page_instance_ids: None,
+                command_id: None,
+            },
+        };
+        let mut state = playing(&["a", "b", "c"]);
+        state.update_queue_revision();
+        let before_the_emptying = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b"), song("c")], &[]);
+        let emptied = state.player().queue_revision.clone();
+        assert_ne!(before_the_emptying, emptied);
+
+        // A reorder made on the phone a moment before, arriving now.
+        state.handle_set_queue(sent(&["c", "b"], &before_the_emptying));
+        assert!(state.ended_by_hand(), "it knew nothing of the emptying");
+
+        // A song added on the phone to the rows as they are now.
+        state.set_upcoming(&[song("c"), song("b")], &[]);
+        state.handle_set_queue(sent(&["q"], &emptied));
+        assert!(!state.ended_by_hand());
+        assert_eq!(coming_up(&state), ["q"]);
+    }
+
+    #[test]
     fn a_similar_song_gone_back_to_after_they_were_let_go_is_no_list_to_play_from() {
         let mut state = playing(&["a"]);
         similar_songs_come(&mut state, &["x", "y"], None);
