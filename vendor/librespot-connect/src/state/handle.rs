@@ -35,7 +35,8 @@ pub enum SentQueue {
     /// out.
     TooLate,
     /// It was made from such rows, with this many songs queued in it that weren't in them,
-    /// nor queued here from such a queue already. Those were added, and the rest left out.
+    /// nor queued here already from such a queue of the same device. Those were added, and
+    /// the rest left out, as are songs that found the rows full of queued ones.
     TooLateButFor(usize),
 }
 
