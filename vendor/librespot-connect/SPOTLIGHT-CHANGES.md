@@ -283,9 +283,9 @@ Now:
     number of emptyings goes into the revision (`times_emptied`), so the same songs put
     back afterwards never have a revision from before. Such a queue was a reorder on its
     way here, and taking it put back the rows just emptied. It may also be a song added
-    there, which comes the same way: a queued song in it that wasn't among the rows
-    taken off, and isn't playing, played or coming up here, is queued as one added on
-    another device is (`added_in`). One that names any other
+    there, which comes the same way: a queued song in it that wasn't in the rows it was
+    made from, which are kept with their revision, is queued as one added on another
+    device is (`added_in`), unless it is coming up here or was queued so already. One that names any other
     revision is taken as before, as is one that comes later, since it isn't known that
     every app names the revision as it was given. `handle_set_queue` says which of
     these it was (`SentQueue`), and `src/spirc.rs` writes it to the app's log.

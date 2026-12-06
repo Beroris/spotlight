@@ -771,17 +771,42 @@ mod tests {
         assert!(state.next_tracks().iter().all(|track| track.is_queue()));
         assert!(!state.ended_by_hand(), "a song added is music again");
 
-        // A reorder alone, with a queued song that was among the rows taken off.
+        // The same queue again, once q has played and is nowhere here: nothing twice.
+        assert_eq!(goes_on(&mut state), "q");
+        assert_eq!(goes_on(&mut state), "r");
+        let mut sent = queue_sent(&["b", "c", "d"], &the_phone_has);
+        sent.next_tracks.splice(0..0, [queued("z"), queued("q"), queued("r")]);
+        assert_eq!(state.handle_set_queue(sent), SentQueue::TooLate);
+        assert!(coming_up(&state).is_empty());
+
+        // A reorder alone, of rows the phone has from before z was taken off them here:
+        // z was sent as a row then, and isn't one added.
         let mut state = playing(&["a", "b", "c"]);
         state.set_upcoming(&[song("b"), song("c")], &[song("z"), song("b"), song("c")]);
         state.rows_are_sent();
         let the_phone_has = state.player().queue_revision.clone();
-        state.set_upcoming(&[song("z"), song("b"), song("c")], &[]);
+        state.set_upcoming(&[song("z"), song("b"), song("c")], &[song("b"), song("c")]);
+        state.rows_are_sent();
+        state.set_upcoming(&[song("b"), song("c")], &[]);
         let mut sent = queue_sent(&["c", "b"], &the_phone_has);
         sent.next_tracks.push(queued("z"));
         assert_eq!(state.handle_set_queue(sent), SentQueue::TooLate);
         assert!(coming_up(&state).is_empty());
         assert!(state.ended_by_hand());
+
+        // A song of the list that waits is added on the phone as well: it is in the
+        // queue twice, and the queued one is the one added. Marked as the phone marks it.
+        let mut state = playing(&["a", "b", "c"]);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b"), song("c")], &[]);
+        let mut added_b = ProvidedTrack { uri: song("b"), ..Default::default() };
+        added_b.set_from_queue(true);
+        let mut sent = queue_sent(&["b", "c"], &the_phone_has);
+        sent.next_tracks.insert(0, added_b);
+        assert_eq!(state.handle_set_queue(sent), SentQueue::TooLateButFor(1));
+        assert_eq!(coming_up(&state), ["b"]);
+        assert!(state.next_tracks()[0].is_queue());
     }
 
     #[test]

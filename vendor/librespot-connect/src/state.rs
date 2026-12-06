@@ -152,9 +152,9 @@ pub(super) struct ConnectState {
     /// songs may have been put back since. What follows those is like the last of them, not
     /// like the list they took the place of.
     list_ended_by_hand: bool,
-    /// Spotlight: the revisions of the rows as they were last sent to Spotify, the latest
-    /// last. Another device can only have made a queue from one of these.
-    rows_sent: VecDeque<String>,
+    /// Spotlight: the rows as they were last sent to Spotify, the latest last. Another
+    /// device can only have made a queue from one of these.
+    rows_sent: VecDeque<handle::RowsSent>,
     /// Spotlight: the last time the songs coming up were all taken off by hand. A whole
     /// queue another device made from the rows before that can arrive just after, and only
     /// what is new in it is taken. See `handle_set_queue`.

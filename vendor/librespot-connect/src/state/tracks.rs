@@ -501,7 +501,7 @@ impl<'ct> ConnectState {
                 self.emptied = Some(Emptied {
                     at: Instant::now(),
                     rows_sent: self.rows_sent.iter().cloned().collect(),
-                    songs: waiting.iter().map(|track| track.uri.clone()).collect(),
+                    added: Default::default(),
                 });
                 self.times_emptied += 1;
             }
