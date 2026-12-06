@@ -810,6 +810,24 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_that_names_no_revision_isnt_one_from_before_the_emptying() {
+        // The state goes out before any music, when the rows have no revision yet.
+        let mut state = ConnectState::default();
+        state.request.device = MessageField::some(Device {
+            player_state: MessageField::some(PlayerState::default()),
+            ..Default::default()
+        });
+        state.rows_are_sent();
+        assert!(state.rows_sent.is_empty());
+
+        start(&mut state, &["a", "b"]);
+        state.rows_are_sent();
+        state.set_upcoming(&[song("b")], &[]);
+        assert_eq!(state.handle_set_queue(queue_sent(&["x"], "")), SentQueue::TakenFromOtherRows);
+        assert_eq!(coming_up(&state), ["x"]);
+    }
+
+    #[test]
     fn a_row_picked_elsewhere_that_isnt_coming_up_changes_nothing() {
         let mut state = playing(&["a", "b", "c", "d"]);
         assert!(!state.next_track_to(&song("z")).unwrap());
