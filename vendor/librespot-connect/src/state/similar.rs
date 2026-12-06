@@ -154,8 +154,8 @@ impl ConnectState {
         self.list_ended_by_hand
     }
 
-    /// Notes the song playing as it is loaded. One passed over on the way to a row picked
-    /// further down is never loaded, and isn't noted.
+    /// Notes the song playing once it sounds. One passed over on the way to a row picked
+    /// further down never does, nor one loaded paused and left for another.
     pub fn hears_the_song_playing(&mut self) {
         let uri = self.player().track.uri.clone();
         self.is_heard(&uri);
@@ -189,8 +189,8 @@ impl ConnectState {
             .heard
             .iter()
             .map(String::as_str)
-            // What played on another device before the music came here.
-            .chain(self.prev_tracks().iter().map(|track| track.uri.as_str()))
+            // The song playing, which may not have begun to sound yet.
+            .chain(self.player().track.as_ref().map(|track| track.uri.as_str()))
             .collect();
         let without = |those_that_played: bool| -> Vec<ProvidedTrack> {
             let mut seen = HashSet::new();
@@ -385,7 +385,7 @@ mod tests {
         }
     }
 
-    /// Next, as the player goes on to a song and loads it.
+    /// Next, as the player goes on to a song and it sounds.
     fn goes_on(state: &mut ConnectState) -> String {
         state.next_track().unwrap();
         state.hears_the_song_playing();
@@ -632,6 +632,7 @@ mod tests {
         let sent = queue_sent;
         let mut state = playing(&["a", "b", "c"]);
         state.update_queue_revision();
+        state.rows_are_sent();
         let before_the_emptying = state.player().queue_revision.clone();
         state.set_upcoming(&[song("b"), song("c")], &[]);
         let emptied = state.player().queue_revision.clone();
@@ -647,28 +648,59 @@ mod tests {
         assert_eq!(state.handle_set_queue(sent(&["c"], "0")), SentQueue::TakenFromOtherRows);
         assert_eq!(coming_up(&state), ["c"]);
         assert!(state.ended_by_hand(), "it lifts nothing");
-        state.set_upcoming(&[song("c")], &[]);
-
-        // Long after, so is one that names the rows from before the emptying.
-        let long_after = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let older = state.set_queue_at(sent(&["c", "b"], &before_the_emptying), long_after);
-        assert_eq!(older, SentQueue::TakenFromOtherRows);
-        assert_eq!(coming_up(&state), ["c", "b"]);
-        assert!(state.ended_by_hand(), "it knew nothing of the emptying");
 
         // A song added on the phone to the rows as they are now, straight after emptying.
-        state.set_upcoming(&[song("c"), song("b")], &[]);
+        state.set_upcoming(&[song("c")], &[]);
         assert_eq!(state.handle_set_queue(sent(&["q"], &emptied)), SentQueue::Taken);
         assert!(!state.ended_by_hand());
         assert_eq!(coming_up(&state), ["q"]);
     }
 
     #[test]
+    fn a_queue_made_before_the_emptying_is_left_out_only_while_it_can_be_on_its_way() {
+        let mut state = playing(&["a", "b", "c"]);
+        state.rows_are_sent();
+        let before_the_emptying = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b"), song("c")], &[]);
+        let emptied_at = state.emptied.as_ref().unwrap().0;
+        let after = |seconds: f32| emptied_at + std::time::Duration::from_secs_f32(seconds);
+
+        let late = state.set_queue_at(queue_sent(&["c", "b"], &before_the_emptying), after(4.9));
+        assert_eq!(late, SentQueue::TooLate);
+        assert!(coming_up(&state).is_empty());
+        // The same queue once none can still be on its way: an app that names the
+        // revision some other way isn't shut out for good.
+        let later = state.set_queue_at(queue_sent(&["c", "b"], &before_the_emptying), after(5.0));
+        assert_eq!(later, SentQueue::TakenFromOtherRows);
+        assert_eq!(coming_up(&state), ["c", "b"]);
+        assert!(state.ended_by_hand(), "it knew nothing of the emptying");
+    }
+
+    #[test]
+    fn a_queue_made_from_the_rows_last_sent_is_left_out_though_they_changed_unsent() {
+        // The phone has b, c, d. The song ends and c, d are what comes up, which isn't
+        // sent yet when Next up is emptied here. The phone's reorder names b, c, d.
+        let mut state = playing(&["a", "b", "c", "d"]);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        assert_eq!(goes_on(&mut state), "b");
+        assert_ne!(state.player().queue_revision, the_phone_has);
+        state.set_upcoming(&[song("c"), song("d")], &[]);
+        state.rows_are_sent();
+
+        let late = state.handle_set_queue(queue_sent(&["d", "c", "b"], &the_phone_has));
+        assert_eq!(late, SentQueue::TooLate);
+        assert!(coming_up(&state).is_empty());
+    }
+
+    #[test]
     fn a_queue_made_before_the_emptying_is_left_out_after_songs_were_put_back_too() {
         let mut state = playing(&["a", "b", "c"]);
+        state.rows_are_sent();
         let before_the_emptying = state.player().queue_revision.clone();
         state.set_upcoming(&[song("b"), song("c")], &[]);
         state.set_upcoming(&[], &[song("q")]);
+        state.rows_are_sent();
         let with_q = state.player().queue_revision.clone();
 
         let late = state.handle_set_queue(queue_sent(&["c", "b"], &before_the_emptying));
@@ -676,12 +708,32 @@ mod tests {
         assert_eq!(coming_up(&state), ["q"]);
 
         // The phone adds r to the rows with q in them, as the player goes on to q. It
-        // names rows that are no longer the ones here, but not the ones from before.
+        // names rows that are no longer the ones here, but not ones from before.
         assert_eq!(goes_on(&mut state), "q");
         assert_ne!(state.player().queue_revision, with_q);
         let added = state.handle_set_queue(queue_sent(&["r"], &with_q));
         assert_eq!(added, SentQueue::TakenFromOtherRows);
         assert_eq!(coming_up(&state), ["r"]);
+    }
+
+    #[test]
+    fn the_same_rows_made_again_after_the_emptying_arent_ones_from_before_it() {
+        // One song waits, Next up is emptied, and the same song is put back and sent.
+        let mut state = playing(&["a"]);
+        state.set_upcoming(&[], &[song("b")]);
+        state.rows_are_sent();
+        let with_b = state.player().queue_revision.clone();
+        state.set_upcoming(&[song("b")], &[]);
+        state.rows_are_sent();
+        state.set_upcoming(&[], &[song("b")]);
+        assert_eq!(state.player().queue_revision, with_b, "the rows read the same");
+        state.rows_are_sent();
+
+        // The phone adds c to them as the player goes on to b.
+        assert_eq!(goes_on(&mut state), "b");
+        let added = state.handle_set_queue(queue_sent(&["c"], &with_b));
+        assert_eq!(added, SentQueue::TakenFromOtherRows);
+        assert_eq!(coming_up(&state), ["c"]);
     }
 
     #[test]
@@ -705,15 +757,24 @@ mod tests {
     fn a_song_passed_over_on_the_way_to_a_row_isnt_one_that_played() {
         let mut state = playing(&["a"]);
         similar_songs_come(&mut state, &["x", "y", "z"], None);
-        // The row with z is picked, and z is what the player loads.
+        // The row with z is picked, and z is what sounds.
         assert!(state.next_track_to(&song("z")).unwrap());
         state.hears_the_song_playing();
-        state.clear_prev_track();
+        assert!(state.prev_tracks().iter().any(|track| track.uri == song("x")), "passed over");
         state.end_similar_songs();
         // Had x and y counted as played, n alone were new and they were left out.
         state.add_similar_songs(answer(&["x", "z", "y", "n"], None)).unwrap();
         state.fill_up_next_tracks().unwrap();
         assert_eq!(play_to_the_end(&mut state), ["x", "y", "n"]);
+    }
+
+    #[test]
+    fn the_song_playing_doesnt_come_as_one_like_itself_before_it_sounds() {
+        let mut state = playing(&["a"]);
+        state.set_upcoming(&[], &[song("q")]);
+        state.next_track().unwrap();
+        similar_songs_come(&mut state, &["q", "m"], None);
+        assert_eq!(play_to_the_end(&mut state), ["m"]);
     }
 
     #[test]
@@ -727,8 +788,6 @@ mod tests {
         state.set_upcoming(&[song("z")], &[]);
         state.set_upcoming(&[], &[song("q")]);
         assert_eq!(goes_on(&mut state), "q");
-        // Not for being among the last ten played either.
-        state.clear_prev_track();
         // Songs like q: itself, two that played, one that never did, and new ones.
         similar_songs_come(&mut state, &["q", "x", "m", "y", "z", "a", "n"], None);
         assert_eq!(play_to_the_end(&mut state), ["m", "z", "n"]);
@@ -760,14 +819,6 @@ mod tests {
         state.unavailable_uri.push(song("u"));
         similar_songs_come(&mut state, &["u", "x"], None);
         assert_eq!(play_to_the_end(&mut state), ["x"]);
-    }
-
-    #[test]
-    fn what_played_on_the_device_the_music_came_from_doesnt_come_again() {
-        let mut state = playing(&["a"]);
-        state.set_prev_tracks(vec![ProvidedTrack { uri: song("p"), ..Default::default() }]);
-        similar_songs_come(&mut state, &["p", "m"], None);
-        assert_eq!(play_to_the_end(&mut state), ["m"]);
     }
 
     #[test]

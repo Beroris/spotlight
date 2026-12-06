@@ -494,7 +494,8 @@ impl<'ct> ConnectState {
             }
             self.ended_by_hand = true;
             self.list_ended_by_hand = true;
-            self.emptied = Some((Instant::now(), self.player().queue_revision.clone()));
+            let rows_then = self.rows_sent.iter().cloned().collect();
+            self.emptied = Some((Instant::now(), rows_then));
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));
             upcoming.append(&mut waiting);

@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 /// before that can still be on its way here.
 const ON_ITS_WAY: Duration = Duration::from_secs(5);
 
+/// How many of the revisions last sent to Spotify are kept: another device makes a queue
+/// from the latest it has, which may be one or two behind.
+const ROWS_SENT_KEPT: usize = 4;
+
 /// Spotlight: what became of a queue another device sent whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SentQueue {
@@ -20,8 +24,8 @@ pub enum SentQueue {
     Taken,
     /// It names other rows than the ones here now, and was taken all the same.
     TakenFromOtherRows,
-    /// It was made from the rows as they were before they were emptied here a moment ago,
-    /// and left out.
+    /// It was made from rows sent out before they were emptied here a moment ago, and left
+    /// out.
     TooLate,
 }
 
@@ -51,6 +55,21 @@ impl ConnectState {
         }
     }
 
+    /// Spotlight: notes the revision of the rows as the state goes to Spotify. Rows sent
+    /// again after an emptying are no longer ones from before it: a song added to them on
+    /// another device is not a reorder that came too late.
+    pub(super) fn rows_are_sent(&mut self) {
+        let revision = self.player().queue_revision.clone();
+        if let Some((_, rows_then)) = self.emptied.as_mut() {
+            rows_then.retain(|sent| *sent != revision);
+        }
+        self.rows_sent.retain(|sent| *sent != revision);
+        self.rows_sent.push_back(revision);
+        if self.rows_sent.len() > ROWS_SENT_KEPT {
+            self.rows_sent.pop_front();
+        }
+    }
+
     pub fn handle_set_queue(&mut self, set_queue: SetQueueCommand) -> SentQueue {
         self.set_queue_at(set_queue, Instant::now())
     }
@@ -63,13 +82,14 @@ impl ConnectState {
         // after it names an older revision, and lifts nothing.
         let made_from_these_rows = set_queue.queue_revision == self.player().queue_revision;
         // Such a reorder was also taken, which put back the rows just emptied. It is left
-        // out now: a queue that names the rows as they were just before the emptying, for
-        // the moment one can be on its way. One that names any other rows is taken, so an
-        // app that doesn't name the revision as it was given loses nothing, and neither
-        // does a song added to rows that have changed again since.
+        // out now: a queue that names rows sent out before the emptying, for the moment
+        // one can be on its way. Not the rows as they were when emptied: they may never
+        // have been sent, as the state goes out a moment after it changes. One that names
+        // any other rows is taken, so an app that doesn't name the revision as it was
+        // given loses nothing, and neither does a song added to rows changed again since.
         let from_before_the_emptying = self.emptied.as_ref().is_some_and(|(at, rows_then)| {
             now.saturating_duration_since(*at) < ON_ITS_WAY
-                && *rows_then == set_queue.queue_revision
+                && rows_then.contains(&set_queue.queue_revision)
         });
         if !made_from_these_rows && from_before_the_emptying {
             return SentQueue::TooLate;

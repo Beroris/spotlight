@@ -1221,6 +1221,9 @@ impl SpircTask {
             PlayerEvent::Playing { position_ms, .. }
             | PlayerEvent::PositionCorrection { position_ms, .. } => {
                 trace!("==> Playing");
+                // Spotlight: it sounds, and is remembered so it doesn't come back as a
+                // similar song. Not when loaded: one loaded paused may never be played.
+                self.connect_state.hears_the_song_playing();
                 let new_nominal_start_time = self.now_ms() - position_ms as i64;
                 match self.play_status {
                     SpircPlayStatus::Playing {
@@ -1588,7 +1591,7 @@ impl SpircTask {
                     ),
                     SentQueue::TooLate => info!(
                         target: "spotlight",
-                        "Another device set what comes up from the rows as they were before they were emptied here: left out"
+                        "Another device set what comes up from rows sent before they were emptied here: left out"
                     ),
                 }
             }
@@ -2591,8 +2594,6 @@ impl SpircTask {
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
         self.player.load(id, start_playing, position_ms);
-        // Spotlight: remembered, so it doesn't come back as a similar song.
-        self.connect_state.hears_the_song_playing();
 
         self.connect_state
             .update_position(position_ms, self.now_ms());

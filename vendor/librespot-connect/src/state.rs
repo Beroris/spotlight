@@ -152,13 +152,16 @@ pub(super) struct ConnectState {
     /// songs may have been put back since. What follows those is like the last of them, not
     /// like the list they took the place of.
     list_ended_by_hand: bool,
-    /// Spotlight: when the songs coming up were last all taken off by hand, and the revision
-    /// of the rows as they were just before. A whole queue another device made from those
-    /// rows can arrive just after, and is left out. See `handle_set_queue`.
-    emptied: Option<(Instant, String)>,
-    /// Spotlight: the songs that were loaded to play here, the latest last, so that none of
-    /// them comes back as a similar song. Kept when other music starts: what follows that
-    /// isn't what was heard a while ago either. See `state/similar.rs`.
+    /// Spotlight: the revisions of the rows as they were last sent to Spotify, the latest
+    /// last. Another device can only have made a queue from one of these.
+    rows_sent: VecDeque<String>,
+    /// Spotlight: when the songs coming up were last all taken off by hand, and `rows_sent`
+    /// as it was then, less any sent again since. A whole queue another device made from
+    /// one of those can arrive just after, and is left out. See `handle_set_queue`.
+    emptied: Option<(Instant, Vec<String>)>,
+    /// Spotlight: the songs that have played here, the latest last, so that none of them
+    /// comes back as a similar song. Kept when other music starts: what follows that isn't
+    /// what was heard a while ago either. See `state/similar.rs`.
     heard: VecDeque<String>,
 
     /// The volume adjustment per step when handling individual volume adjustments.
@@ -545,7 +548,9 @@ impl ConnectState {
     }
 
     /// Sends the connect state for the connect session to the remote server
-    pub async fn send_state(&self, session: &Session) -> SpClientResult {
+    pub async fn send_state(&mut self, session: &Session) -> SpClientResult {
+        // Spotlight: what another device makes a queue from, see `handle_set_queue`.
+        self.rows_are_sent();
         session
             .spclient()
             .put_connect_state_request(&self.request)
