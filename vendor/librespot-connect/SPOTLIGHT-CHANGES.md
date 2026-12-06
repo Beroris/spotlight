@@ -237,8 +237,12 @@ Now:
     by songs like. A local file is passed over.
   - `add_similar_songs`: more of them join the similar songs, and the link to the ones
     after is kept (`more_similar_songs_at`).
-  - `not_here_yet`: a song of the list, or a similar one already here, doesn't come again,
-    unless nothing else came.
+  - `not_here_yet`: a song of the list, a similar one already here, or one that has played
+    doesn't come again, unless nothing else came. The songs that played are remembered
+    (`is_heard`, the latest 500, noted by `set_track` in `src/state/tracks.rs`), also
+    when other music starts. Before, the similar songs let go when Next up was emptied
+    took with them which of them had played, and the ones that came for the next song put
+    on could bring back one heard minutes earlier.
   - `page_of_more`: reads what Spotify sends for the link.
   - `end_similar_songs`: takes them out of what comes up when they are turned off. One
     that is playing plays on as the last. During a queued song that followed a similar
@@ -251,8 +255,9 @@ Now:
   - `list_ended_by_hand`: the list was ended that way at some time. Songs put back after
     that are followed by songs like the last of them, not like the list.
   - Its tests are in the same file.
-- `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the two fields
-  the above keeps (`more_similar_songs_at`, `ended_by_hand`, `list_ended_by_hand`). `reset_playback_to_position`
+- `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the fields
+  the above keeps (`more_similar_songs_at`, `ended_by_hand`, `list_ended_by_hand`,
+  `emptied_at`, `heard`). `reset_playback_to_position`
   hands the similar songs out from their first again when it rebuilds what comes up for
   the list: turning repeat on and off again left the list with nothing after it.
 - `src/state/context.rs`: `update_context` keeps the link and leaves out the songs already
@@ -267,6 +272,12 @@ Now:
     the rows as they are now (`handle_set_queue` in `src/state/handle.rs`). One that
     names an older revision was made before the emptying and lifts nothing, nor do the
     queued songs a handover brings.
+  - A whole queue that names an older revision and arrives within five seconds of the
+    emptying (`emptied_at`) is left out: it was a reorder on its way here, and taking it
+    put back the rows just emptied. After that such a queue is taken as before, as it
+    isn't known that every app names the revision as it was given. `handle_set_queue`
+    says which of the three it was (`SentQueue`), and `src/spirc.rs` writes it to the
+    app's log.
   - `next_track` goes back to the list when a song of it follows a similar one, as after a
     similar song was moved up by hand. A similar song played again after they were let
     go doesn't make them the list played from.

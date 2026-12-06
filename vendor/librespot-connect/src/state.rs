@@ -1,5 +1,5 @@
 pub(super) mod context;
-mod handle;
+pub(super) mod handle;
 mod metadata;
 mod options;
 pub(super) mod provider;
@@ -34,9 +34,9 @@ use crate::{
 use log::LevelFilter;
 use protobuf::{EnumOrUnknown, MessageField};
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -152,6 +152,14 @@ pub(super) struct ConnectState {
     /// songs may have been put back since. What follows those is like the last of them, not
     /// like the list they took the place of.
     list_ended_by_hand: bool,
+    /// Spotlight: when the songs coming up were last all taken off by hand. A whole queue
+    /// another device made from the rows before that can arrive just after it, and is left
+    /// out. See `handle_set_queue`.
+    emptied_at: Option<Instant>,
+    /// Spotlight: the songs that have played here, the latest last, so that none of them
+    /// comes back as a similar song. Kept when other music starts: what follows that isn't
+    /// what was heard a while ago either. See `state/similar.rs`.
+    heard: VecDeque<String>,
 
     /// The volume adjustment per step when handling individual volume adjustments.
     pub volume_step_size: u16,

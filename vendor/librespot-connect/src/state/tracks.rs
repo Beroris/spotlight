@@ -10,6 +10,7 @@ use crate::{
 };
 use protobuf::MessageField;
 use rand::Rng;
+use std::time::Instant;
 
 // identifier used as part of the uid
 pub const IDENTIFIER_DELIMITER: &str = "delimiter";
@@ -240,6 +241,8 @@ impl<'ct> ConnectState {
     }
 
     pub fn set_track(&mut self, track: ProvidedTrack) {
+        // Spotlight: remembered, so it doesn't come back as a similar song.
+        self.is_heard(&track.uri);
         self.player_mut().track = MessageField::some(track)
     }
 
@@ -469,6 +472,7 @@ impl<'ct> ConnectState {
             }
             self.ended_by_hand = true;
             self.list_ended_by_hand = true;
+            self.emptied_at = Some(Instant::now());
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));
             upcoming.append(&mut waiting);

@@ -29,6 +29,7 @@ use crate::{
     state::{
         context::{ContextType, ResetContext},
         handed_over::HandedOver,
+        handle::SentQueue,
         provider::IsProvider,
         {ConnectConfig, ConnectState},
     },
@@ -1572,7 +1573,25 @@ impl SpircTask {
             SetRepeatingTrack(repeat_track) => self.handle_repeat_track(repeat_track.value),
             // Spotlight: also lifts the mark left by emptying what comes up here.
             AddToQueue(add_to_queue) => self.connect_state.queue_by_hand(add_to_queue.track),
-            SetQueue(set_queue) => self.connect_state.handle_set_queue(set_queue),
+            SetQueue(set_queue) => {
+                // Spotlight: said in the app's log, as is whether it was made from the rows
+                // as they are here, which tells if the app that sent it names the revision.
+                let songs = set_queue.next_tracks.len();
+                match self.connect_state.handle_set_queue(set_queue) {
+                    SentQueue::Taken => info!(
+                        target: "spotlight",
+                        "Another device set what comes up: {songs} songs, made from the rows as they are here"
+                    ),
+                    SentQueue::TakenThoughOlder => info!(
+                        target: "spotlight",
+                        "Another device set what comes up: {songs} songs, made from older rows"
+                    ),
+                    SentQueue::TooLate => info!(
+                        target: "spotlight",
+                        "Another device set what comes up from the rows before they were emptied here: left out"
+                    ),
+                }
+            }
             SetOptions(set_options) => {
                 if let Some(repeat_context) = set_options.repeating_context {
                     self.handle_repeat_context(repeat_context)?

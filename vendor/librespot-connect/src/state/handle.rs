@@ -7,6 +7,22 @@ use crate::{
     },
 };
 use protobuf::MessageField;
+use std::time::{Duration, Instant};
+
+/// How long after the songs coming up were emptied by hand a queue made from the rows
+/// before that can still be on its way here.
+const ON_ITS_WAY: Duration = Duration::from_secs(5);
+
+/// Spotlight: what became of a queue another device sent whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentQueue {
+    /// It was made from the rows as they are here now.
+    Taken,
+    /// It was made from rows that have changed here since, and taken all the same.
+    TakenThoughOlder,
+    /// It was made from the rows before they were emptied here a moment ago, and left out.
+    TooLate,
+}
 
 impl ConnectState {
     pub fn handle_shuffle(&mut self, shuffle: bool) -> Result<(), Error> {
@@ -34,19 +50,34 @@ impl ConnectState {
         }
     }
 
-    pub fn handle_set_queue(&mut self, set_queue: SetQueueCommand) {
+    pub fn handle_set_queue(&mut self, set_queue: SetQueueCommand) -> SentQueue {
+        self.set_queue_at(set_queue, Instant::now())
+    }
+
+    pub(super) fn set_queue_at(&mut self, set_queue: SetQueueCommand, now: Instant) -> SentQueue {
         // Spotlight: Spotify's phone app adds a song by sending the queue whole. The command
         // names the revision of the rows it was made from. Made from the rows as they are
         // now, with songs in it, it is a song added just now, which lifts the mark left by
         // emptying what comes up here. A reorder made before the emptying and arriving
         // after it names an older revision, and lifts nothing.
         let made_from_these_rows = set_queue.queue_revision == self.player().queue_revision;
+        // Such a reorder was also taken, which put back the rows just emptied. It is left
+        // out now, for the moment one can be on its way. Not for longer: whether every app
+        // names the revision as it was given isn't known, and one that doesn't would never
+        // get a queue in here again.
+        let just_emptied = self
+            .emptied_at
+            .is_some_and(|at| now.saturating_duration_since(at) < ON_ITS_WAY);
+        if !made_from_these_rows && just_emptied {
+            return SentQueue::TooLate;
+        }
         if made_from_these_rows && !set_queue.next_tracks.is_empty() {
             self.songs_are_put_back();
         }
         self.set_next_tracks(set_queue.next_tracks);
         self.set_prev_tracks(set_queue.prev_tracks);
         self.update_queue_revision();
+        if made_from_these_rows { SentQueue::Taken } else { SentQueue::TakenThoughOlder }
     }
 
     pub fn handle_set_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {
