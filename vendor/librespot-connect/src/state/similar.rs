@@ -938,6 +938,31 @@ mod tests {
     }
 
     #[test]
+    fn two_rows_with_the_same_song_changing_places_are_other_rows() {
+        // a is in the list twice, and the rows are a, a, d. A shuffle has the two change
+        // places, which leaves the songs in the order they were.
+        let mut state = playing(&["x", "a", "a", "d"]);
+        let second_a = state.next_tracks()[1].uid.clone();
+        state.rows_are_sent();
+        let as_they_were = state.player().queue_revision.clone();
+        let mut rows = state.next_tracks().to_vec();
+        rows.swap(0, 1);
+        state.set_next_tracks(rows);
+        state.update_queue_revision();
+        assert_ne!(state.player().queue_revision, as_they_were);
+        state.rows_are_sent();
+        let the_phone_has = state.player().queue_revision.clone();
+        state.set_upcoming(&["a", "a", "d"].map(song), &[]);
+
+        // The phone had added a, and sends back the list as far as its first row, which
+        // was the second a before. No row is missing before that one: its a was added.
+        let mut late = queue_with(&["a"], &["a"], &the_phone_has);
+        late.next_tracks[1].uid = second_a;
+        assert_eq!(state.handle_set_queue(late), SentQueue::TooLateButFor(1));
+        assert_eq!(coming_up(&state), ["a"]);
+    }
+
+    #[test]
     fn a_song_added_late_that_finds_the_rows_full_isnt_one_queued() {
         let mut state = playing(&["a", "b"]);
         state.rows_are_sent();

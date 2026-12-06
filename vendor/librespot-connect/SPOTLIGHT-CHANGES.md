@@ -286,8 +286,9 @@ Now:
     there, which comes the same way: a queued song in it that wasn't in the rows it was
     made from, which are kept with their revision, is queued as one added on another
     device is (`added_in`). The rows are kept with whether each was queued, which
-    goes into the revision too, so a song of the list and the same song queued never
-    share one. They are told off one for one: a queued song is one added unless it was
+    goes into the revision too, as does what each row is known by (`uid`), so a song
+    of the list and the same song queued never share one, nor do two rows with the
+    same song that changed places. They are told off one for one: a queued song is one added unless it was
     queued then too, or is a song of the list moved into the queue there. A moved one
     leaves a gap among the songs of the list sent back. A song the list holds twice is
     the row the device names (`uid`), where it names one of them. For the songs after the last one sent back, they were
