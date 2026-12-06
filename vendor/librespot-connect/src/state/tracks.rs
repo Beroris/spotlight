@@ -138,7 +138,12 @@ impl<'ct> ConnectState {
         let update_index = if new_track.is_queue() {
             None
         } else if new_track.is_autoplay() {
-            self.set_active_context(ContextType::Autoplay);
+            // Spotlight: only while there are similar songs to play from. One gone back to
+            // and played again after they were let go has no list of its own any more, and
+            // made the similar songs the list played from all the same.
+            if self.autoplay_context.is_some() {
+                self.set_active_context(ContextType::Autoplay);
+            }
             None
         } else {
             // Spotlight: a similar song moved up by hand plays among the list's songs, and
@@ -496,8 +501,6 @@ impl<'ct> ConnectState {
     }
 
     pub fn add_to_queue(&mut self, mut track: ProvidedTrack, rev_update: bool) {
-        // Spotlight: as from another device, which plays a song from search the same way.
-        self.songs_are_put_back();
         track.uid = format!("q{}", self.queue_count);
         self.queue_count += 1;
 

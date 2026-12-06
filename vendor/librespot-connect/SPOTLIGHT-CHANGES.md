@@ -260,10 +260,13 @@ Now:
 - `src/state/tracks.rs`:
   - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it. Songs
     put into the emptied rows lift that again, and the old similar songs are let go
-    (`songs_are_put_back` in `similar.rs`). `add_to_queue` and `handle_set_queue` in
-    `src/state/handle.rs` do the same for songs another device puts in.
+    (`songs_are_put_back` in `similar.rs`). A song another device adds does the same
+    (`queue_by_hand`, for `AddToQueue` in `src/spirc.rs`). A whole queue it sends
+    (`SetQueue`) doesn't, nor do the queued songs a handover brings: either can be older
+    than the emptying.
   - `next_track` goes back to the list when a song of it follows a similar one, as after a
-    similar song was moved up by hand.
+    similar song was moved up by hand. A similar song played again after they were let
+    go doesn't make them the list played from.
   - `preview_next_track` passes over the marker where similar songs take over or a list
     begins again. With the marker first nothing was loaded ahead, so the next song began
     after a gap and without the crossfade.

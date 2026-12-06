@@ -35,10 +35,6 @@ impl ConnectState {
     }
 
     pub fn handle_set_queue(&mut self, set_queue: SetQueueCommand) {
-        // Spotlight: another device's songs for rows emptied here are music again.
-        if !set_queue.next_tracks.is_empty() {
-            self.songs_are_put_back();
-        }
         self.set_next_tracks(set_queue.next_tracks);
         self.set_prev_tracks(set_queue.prev_tracks);
         self.update_queue_revision();

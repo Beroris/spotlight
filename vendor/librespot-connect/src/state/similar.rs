@@ -125,15 +125,23 @@ impl ConnectState {
         self.ended_by_hand
     }
 
-    /// Songs go into what comes up, by hand, here or from another device. If every song had
-    /// been taken off before, that is music again, and similar songs follow it: new ones,
-    /// as those from before were like the list that was ended. Called before the songs go
-    /// in, so none of them is taken for an old similar one.
+    /// Songs go into what comes up, by hand. If every song had been taken off before, that
+    /// is music again, and similar songs follow it: new ones, as those from before were
+    /// like the list that was ended. Called before the songs go in, so none of them is
+    /// taken for an old similar one.
     pub(super) fn songs_are_put_back(&mut self) {
         if self.ended_by_hand {
             self.ended_by_hand = false;
             self.end_similar_songs();
         }
+    }
+
+    /// Queues a song someone added on another device, which is also how a song played from
+    /// search there arrives, followed by a skip to it. The queued songs a handover brings
+    /// are no one's doing just now, and go in by `add_to_queue` alone.
+    pub fn queue_by_hand(&mut self, track: ProvidedTrack) {
+        self.songs_are_put_back();
+        self.add_to_queue(track, true);
     }
 
     /// Whether the list was ended by hand at some time since this music started. Songs put
@@ -515,28 +523,36 @@ mod tests {
         let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
         state.set_upcoming(&rows, &[]);
 
-        state.add_to_queue(ProvidedTrack { uri: song("q"), ..Default::default() }, true);
+        state.queue_by_hand(ProvidedTrack { uri: song("q"), ..Default::default() });
         assert!(!state.ended_by_hand());
         assert!(!state.has_similar_songs());
         assert_eq!(coming_up(&state), ["q"]);
 
+        // The queued songs a handover brings go in without anyone adding them just now.
         state.set_upcoming(&[song("q")], &[]);
-        use crate::core::dealer::protocol::{LoggingParams, SetQueueCommand};
-        let theirs = SetQueueCommand {
-            next_tracks: vec![ProvidedTrack { uri: song("r"), uid: "q9".to_string(), ..Default::default() }],
-            prev_tracks: Vec::new(),
-            queue_revision: String::new(),
-            logging_params: LoggingParams {
-                interaction_ids: None,
-                device_identifier: None,
-                command_initiated_time: None,
-                page_instance_ids: None,
-                command_id: None,
-            },
-        };
-        state.handle_set_queue(theirs);
-        assert!(!state.ended_by_hand());
-        assert_eq!(coming_up(&state), ["r"]);
+        state.add_to_queue(ProvidedTrack { uri: song("r"), ..Default::default() }, false);
+        assert!(state.ended_by_hand());
+    }
+
+    #[test]
+    fn a_similar_song_gone_back_to_after_they_were_let_go_is_no_list_to_play_from() {
+        let mut state = playing(&["a"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        state.next_track().unwrap();
+        state.set_upcoming(&[song("y")], &[song("p"), song("y")]);
+        state.next_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "p");
+        state.end_similar_songs();
+
+        // Previous to the similar song and on to the list's, then Next into it again.
+        state.prev_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "x");
+        state.prev_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "a");
+        state.next_track().unwrap();
+        assert_eq!(state.current_track(|track| name(&track.uri)), "x");
+        assert_eq!(state.active_context, ContextType::Default);
+        assert!(state.get_context(state.active_context).is_ok(), "a list that is there");
     }
 
     #[test]
