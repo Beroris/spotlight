@@ -55,14 +55,9 @@ impl ConnectState {
         }
     }
 
-    /// Spotlight: notes the revision of the rows as the state goes to Spotify. Rows sent
-    /// again after an emptying are no longer ones from before it: a song added to them on
-    /// another device is not a reorder that came too late.
+    /// Spotlight: notes the revision of the rows as the state goes to Spotify.
     pub(super) fn rows_are_sent(&mut self) {
         let revision = self.player().queue_revision.clone();
-        if let Some((_, rows_then)) = self.emptied.as_mut() {
-            rows_then.retain(|sent| *sent != revision);
-        }
         self.rows_sent.retain(|sent| *sent != revision);
         self.rows_sent.push_back(revision);
         if self.rows_sent.len() > ROWS_SENT_KEPT {
@@ -87,6 +82,8 @@ impl ConnectState {
         // have been sent, as the state goes out a moment after it changes. One that names
         // any other rows is taken, so an app that doesn't name the revision as it was
         // given loses nothing, and neither does a song added to rows changed again since.
+        // Rows made after the emptying never have a revision from before it, whatever
+        // songs are in them (`times_emptied`).
         let from_before_the_emptying = self.emptied.as_ref().is_some_and(|(at, rows_then)| {
             now.saturating_duration_since(*at) < ON_ITS_WAY
                 && rows_then.contains(&set_queue.queue_revision)

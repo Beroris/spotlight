@@ -499,6 +499,7 @@ impl<'ct> ConnectState {
             if !waiting.is_empty() {
                 let rows_then = self.rows_sent.iter().cloned().collect();
                 self.emptied = Some((Instant::now(), rows_then));
+                self.times_emptied += 1;
             }
         } else {
             waiting.retain(|track| !rows_before.contains(&track.uri));

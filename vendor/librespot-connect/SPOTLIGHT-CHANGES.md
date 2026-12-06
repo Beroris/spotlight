@@ -242,7 +242,7 @@ Now:
     if that leaves nothing either they are all kept. A song that couldn't be played before
     doesn't count as something else. The songs that played are remembered (`is_heard`,
     the latest 500), also when other music starts: `src/spirc.rs` notes each when the
-    player says it plays (`hears_the_song_playing`), so one passed over on the way to a
+    player says it plays, by the song the player names, so one passed over on the way to a
     row picked further down isn't noted, nor one loaded paused and never played. Before, the similar songs let go when Next up was
     emptied took with them which of them had played, and the ones that came for the next
     song put on could bring back one heard minutes earlier.
@@ -277,9 +277,11 @@ Now:
     names an older revision was made before the emptying and lifts nothing, nor do the
     queued songs a handover brings.
   - A whole queue that names a revision of the rows sent to Spotify before the emptying
-    (`rows_sent`, `emptied`), and not sent again since, and that arrives within five
-    seconds of it is left out: it was a reorder on its way here, and taking it put back
-    the rows just emptied. One that names any other revision is taken as before, as is one that comes later, since it isn't known that
+    (`rows_sent`, `emptied`) and that arrives within five seconds of it is left out. The
+    number of emptyings goes into the revision (`times_emptied`), so the same songs put
+    back afterwards never have a revision from before. Such a queue was a reorder on its
+    way here, and taking it put back the rows just emptied. One that names any other
+    revision is taken as before, as is one that comes later, since it isn't known that
     every app names the revision as it was given. `handle_set_queue` says which of the
     three it was (`SentQueue`), and `src/spirc.rs` writes it to the app's log.
   - `next_track_to` moves on to a row picked on another device, for `handle_next` in

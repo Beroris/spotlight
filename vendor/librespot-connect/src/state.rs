@@ -156,9 +156,12 @@ pub(super) struct ConnectState {
     /// last. Another device can only have made a queue from one of these.
     rows_sent: VecDeque<String>,
     /// Spotlight: when the songs coming up were last all taken off by hand, and `rows_sent`
-    /// as it was then, less any sent again since. A whole queue another device made from
-    /// one of those can arrive just after, and is left out. See `handle_set_queue`.
+    /// as it was then. A whole queue another device made from one of those can arrive just
+    /// after, and is left out. See `handle_set_queue`.
     emptied: Option<(Instant, Vec<String>)>,
+    /// Spotlight: how many times they were taken off so. It goes into the revision, so the
+    /// same songs put back after an emptying aren't taken for the rows from before it.
+    times_emptied: u64,
     /// Spotlight: the songs that have played here, the latest last, so that none of them
     /// comes back as a similar song. Kept when other music starts: what follows that isn't
     /// what was heard a while ago either. See `state/similar.rs`.
@@ -433,6 +436,8 @@ impl ConnectState {
 
     pub fn update_queue_revision(&mut self) {
         let mut state = DefaultHasher::new();
+        // Spotlight: see `times_emptied`.
+        self.times_emptied.hash(&mut state);
         self.next_tracks()
             .iter()
             .for_each(|t| t.uri.hash(&mut state));
@@ -549,7 +554,9 @@ impl ConnectState {
 
     /// Sends the connect state for the connect session to the remote server
     pub async fn send_state(&mut self, session: &Session) -> SpClientResult {
-        // Spotlight: what another device makes a queue from, see `handle_set_queue`.
+        // Spotlight: what another device makes a queue from, see `handle_set_queue`. Noted
+        // whether or not it arrives: one that didn't is named by no one, and one left out
+        // that did would let a late reorder through.
         self.rows_are_sent();
         session
             .spclient()

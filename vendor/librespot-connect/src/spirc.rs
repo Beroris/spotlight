@@ -1175,6 +1175,16 @@ impl SpircTask {
             return Ok(());
         }
 
+        // Spotlight: a song that sounds is remembered, so it doesn't come back as a similar
+        // song. Not when loaded: one loaded paused may never be played. And by the song
+        // the player names, not the one in the state, which may have moved on by the time
+        // the word of a song skipped away from at once gets here.
+        if let PlayerEvent::Playing { track_id, .. } = &event {
+            if let Ok(uri) = track_id.to_uri() {
+                self.connect_state.is_heard(&uri);
+            }
+        }
+
         let is_current_track = matches! {
             (event.get_play_request_id(), self.play_request_id),
             (Some(event_id), Some(current_id)) if event_id == current_id
@@ -1221,9 +1231,6 @@ impl SpircTask {
             PlayerEvent::Playing { position_ms, .. }
             | PlayerEvent::PositionCorrection { position_ms, .. } => {
                 trace!("==> Playing");
-                // Spotlight: it sounds, and is remembered so it doesn't come back as a
-                // similar song. Not when loaded: one loaded paused may never be played.
-                self.connect_state.hears_the_song_playing();
                 let new_nominal_start_time = self.now_ms() - position_ms as i64;
                 match self.play_status {
                     SpircPlayStatus::Playing {
