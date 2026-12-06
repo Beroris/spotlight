@@ -259,7 +259,9 @@ Now:
   list, and a list ended by hand when other music starts.
 - `src/state/tracks.rs`:
   - `set_upcoming` notes a list emptied by hand, and ends the similar songs with it. Songs
-    put into the emptied rows lift that again, and the old similar songs are let go.
+    put into the emptied rows lift that again, and the old similar songs are let go
+    (`songs_are_put_back` in `similar.rs`). `add_to_queue` and `handle_set_queue` in
+    `src/state/handle.rs` do the same for songs another device puts in.
   - `next_track` goes back to the list when a song of it follows a similar one, as after a
     similar song was moved up by hand.
   - `preview_next_track` passes over the marker where similar songs take over or a list

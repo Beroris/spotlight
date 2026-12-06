@@ -125,6 +125,17 @@ impl ConnectState {
         self.ended_by_hand
     }
 
+    /// Songs go into what comes up, by hand, here or from another device. If every song had
+    /// been taken off before, that is music again, and similar songs follow it: new ones,
+    /// as those from before were like the list that was ended. Called before the songs go
+    /// in, so none of them is taken for an old similar one.
+    pub(super) fn songs_are_put_back(&mut self) {
+        if self.ended_by_hand {
+            self.ended_by_hand = false;
+            self.end_similar_songs();
+        }
+    }
+
     /// Whether the list was ended by hand at some time since this music started. Songs put
     /// back after that are followed by songs like the last of them, not like the list.
     pub fn list_ended_by_hand(&self) -> bool {
@@ -495,6 +506,37 @@ mod tests {
 
         state.reset_context(crate::state::context::ResetContext::Completely);
         assert!(!state.list_ended_by_hand(), "other music has its own list to be like");
+    }
+
+    #[test]
+    fn a_song_queued_from_another_device_is_followed_again_too() {
+        let mut state = playing(&["a", "b"]);
+        similar_songs_come(&mut state, &["x", "y"], None);
+        let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
+        state.set_upcoming(&rows, &[]);
+
+        state.add_to_queue(ProvidedTrack { uri: song("q"), ..Default::default() }, true);
+        assert!(!state.ended_by_hand());
+        assert!(!state.has_similar_songs());
+        assert_eq!(coming_up(&state), ["q"]);
+
+        state.set_upcoming(&[song("q")], &[]);
+        use crate::core::dealer::protocol::{LoggingParams, SetQueueCommand};
+        let theirs = SetQueueCommand {
+            next_tracks: vec![ProvidedTrack { uri: song("r"), uid: "q9".to_string(), ..Default::default() }],
+            prev_tracks: Vec::new(),
+            queue_revision: String::new(),
+            logging_params: LoggingParams {
+                interaction_ids: None,
+                device_identifier: None,
+                command_initiated_time: None,
+                page_instance_ids: None,
+                command_id: None,
+            },
+        };
+        state.handle_set_queue(theirs);
+        assert!(!state.ended_by_hand());
+        assert_eq!(coming_up(&state), ["r"]);
     }
 
     #[test]
