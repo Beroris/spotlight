@@ -30,7 +30,8 @@ pub const PORT: u16 = 4128;
 pub enum Request {
     NowPlaying,
     /// Something to find and play: a song, artist, album or playlist, by name or link.
-    Play { query: String, kind: Kind },
+    /// `device`, when given, is where it plays, by its name as Spotify lists it.
+    Play { query: String, kind: Kind, device: Option<String> },
     Control(Control),
     Volume { percent: Option<i32>, change: Option<i32> },
     Seek { seconds: f64 },
@@ -281,12 +282,13 @@ pub fn tools() -> Value {
         {
             "name": "play",
             "title": "Play something",
-            "description": "Finds and plays a song, an artist's songs, an album or a playlist (the user's own playlists and Liked Songs included). Replaces what's playing. For \"my … playlist\" with no playlist of that name, nothing plays: the answer lists `choices` (playlists named like it, or holding the most songs by an artist of that name) to offer the user.",
+            "description": "Finds and plays a song, an artist's songs, an album or a playlist (the user's own playlists and Liked Songs included), here or on another device. Replaces what's playing. For \"my … playlist\" with no playlist of that name, nothing plays: the answer lists `choices` (playlists named like it, or holding the most songs by an artist of that name) to offer the user.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "What to play, as the user said it (\"nf\", \"let you down nf\", \"my gym playlist\", \"liked songs\"), or a Spotify link or URI." },
                     "type": kind_schema(),
+                    "device": { "type": "string", "description": "Where to play it: a device's name as devices lists it (\"iPhone\", \"kitchen speaker\", \"this computer\"). Leave it out to play where the music is now." },
                 },
                 "required": ["query"],
             },
@@ -399,7 +401,7 @@ pub fn request_for(name: &str, arguments: &Value) -> Result<Request, String> {
     let number = |field: &str| arguments.get(field).and_then(Value::as_f64);
     Ok(match name {
         "now_playing" => Request::NowPlaying,
-        "play" => Request::Play { query: text(arguments, "query")?, kind: kind(arguments)? },
+        "play" => Request::Play { query: text(arguments, "query")?, kind: kind(arguments)?, device: text(arguments, "device").ok() },
         "search" => Request::Search { query: text(arguments, "query")?, kind: kind(arguments)? },
         "add_to_queue" => Request::Queue {
             query: text(arguments, "query")?,
@@ -455,6 +457,27 @@ pub fn spotify_link(text: &str) -> Option<(&str, &str)> {
 }
 
 /// Words as compared: small letters, no punctuation, single spaces. "N.F." and "nf" match.
+/// Which of `names` (devices as Spotify lists them) a request means: "this computer" and the
+/// like mean `own_name`, then a name said in full, then one that holds the words or is held
+/// in them ("iphone" for "Sean's iPhone").
+pub fn device_named(names: &[String], own_name: &str, wanted: &str) -> Option<usize> {
+    let wanted = plain(wanted);
+    // "my phone", "the kitchen speaker": the name is what follows.
+    let wanted = wanted.strip_prefix("my ").or_else(|| wanted.strip_prefix("the ")).unwrap_or(&wanted).to_string();
+    if matches!(wanted.as_str(), "this computer" | "here" | "this pc" | "computer" | "pc" | "spotlight") {
+        return names.iter().position(|known| known == own_name);
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    names.iter().position(|known| plain(known) == wanted).or_else(|| {
+        names.iter().position(|known| {
+            let known = plain(known);
+            !known.is_empty() && (known.contains(&wanted) || wanted.contains(&known))
+        })
+    })
+}
+
 pub fn plain(text: &str) -> String {
     let kept: String = text
         .to_lowercase()
@@ -514,6 +537,20 @@ mod tests {
     }
 
     #[test]
+    fn devices_are_found_by_the_name_said() {
+        let names: Vec<String> = ["Spotlight Mia", "Sean's iPhone", "Kitchen", "Spotlight PC"].map(String::from).to_vec();
+        assert_eq!(device_named(&names, "Spotlight Mia", "this computer"), Some(0));
+        assert_eq!(device_named(&names, "Spotlight Mia", "iphone"), Some(1));
+        assert_eq!(device_named(&names, "Spotlight Mia", "my iPhone"), Some(1));
+        assert_eq!(device_named(&names, "Spotlight Mia", "kitchen"), Some(2));
+        assert_eq!(device_named(&names, "Spotlight Mia", "Spotlight PC"), Some(3));
+        assert_eq!(device_named(&names, "Spotlight Mia", "bedroom"), None);
+        assert_eq!(device_named(&names, "Spotlight Mia", "   "), None);
+        let asked = request_for("play", &serde_json::json!({ "query": "nf", "device": "iPhone" })).unwrap();
+        assert_eq!(asked, Request::Play { query: "nf".into(), kind: Kind::Any, device: Some("iPhone".into()) });
+    }
+
+    #[test]
     fn links_and_uris_are_read() {
         assert_eq!(spotify_link("spotify:artist:6fOMl44jA4Sp5b9PpYCkzz"), Some(("artist", "6fOMl44jA4Sp5b9PpYCkzz")));
         assert_eq!(
@@ -542,7 +579,7 @@ mod tests {
     fn tool_calls_are_read() {
         assert_eq!(
             request_for("play", &json!({ "query": "nf", "type": "artist" })),
-            Ok(Request::Play { query: "nf".into(), kind: Kind::Artist })
+            Ok(Request::Play { query: "nf".into(), kind: Kind::Artist, device: None })
         );
         assert_eq!(request_for("play", &json!({ "query": " " })), Err("query is missing.".into()));
         assert_eq!(request_for("control", &json!({ "action": "next", "count": 3 })), Ok(Request::Control(Control::Next(3))));
@@ -591,7 +628,7 @@ mod tests {
         let called: Value = rpc(call, "k3y").await.json().await.unwrap();
         assert_eq!(called["id"], 3);
         assert_eq!(called["result"]["isError"], false);
-        assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("Play { query: \\\"nf\\\", kind: Artist }"));
+        assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("Play { query: \\\"nf\\\", kind: Artist, device: None }"));
 
         let wrong = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "play", "arguments": {} } });
         let wrong: Value = rpc(wrong, "k3y").await.json().await.unwrap();

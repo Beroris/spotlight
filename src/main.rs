@@ -124,6 +124,9 @@ struct AppState {
     /// Device Spotify currently reports as active (may be another app).
     active_device_id: Option<String>,
     preferred_device_id: Option<String>,
+    /// Where the next music starts, whatever plays now, when another app asked for music on a
+    /// device by name: `Some(None)` is this computer. Taken by that start.
+    start_on_once: Option<(Option<String>, Instant)>,
     /// Devices that didn't answer when music was sent to them, and when. Spotify can go on
     /// listing, even as active, a device that has closed or gone to sleep. New music skips
     /// these for a while and plays on this PC, unless one is picked again.
@@ -555,6 +558,7 @@ fn main() -> Result<()> {
         local_device_id: None,
         active_device_id: None,
         preferred_device_id: None,
+        start_on_once: None,
         unanswered_devices: HashMap::new(),
         available_device_ids: Vec::new(),
         available_device_names: Vec::new(),
@@ -8078,7 +8082,11 @@ const PLAYBACK_REPORT_FRESH: Duration = Duration::from_secs(5);
 /// device changes where music plays: every way of starting a song goes to the current device.
 async fn other_device_to_start_on(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Option<String> {
     let (mut target, local, own, just_asked) = {
-        let guard = state.lock().unwrap();
+        let mut guard = state.lock().unwrap();
+        // Another app asked for this music on a device by name, a moment ago.
+        if let Some((device, _)) = guard.start_on_once.take().filter(|(_, at)| at.elapsed() < START_ON_ONCE_FOR) {
+            return device;
+        }
         // This PC's own player has the music, by its own word, which is newer than anything
         // Spotify has said: for a moment after music starts here Spotify can still report
         // no device, and the next song would go to whichever device was last in use.
@@ -11682,11 +11690,24 @@ async fn remote_request(
     let current_uri = || on_ui(&ui_weak, |ui| ui.get_current_track_uri().to_string());
     match request {
         Request::NowPlaying => unreachable!(),
-        Request::Play { query, kind } => {
+        Request::Play { query, kind, device } => {
+            // The device is found first, so a name Spotify doesn't list plays nothing.
+            let on = match &device {
+                Some(name) => Some(remote_device(&ui_weak, &state, &spotify_api, name).await?),
+                None => None,
+            };
             let asked = find_asked(&state, &spotify_api, &token().await?, &query, kind).await?;
             let said = asked.said();
             if let Asked::Choose { choices, .. } = &asked {
                 return Ok(json!({ "started": null, "not_played": said, "choices": choices }));
+            }
+            if let Some(device) = &on {
+                file_log(&format!("Remote: play on {}", device.name));
+                let mut guard = state.lock().unwrap();
+                guard.unanswered_devices.remove(&device.id);
+                // The songs after this one, and music started later, go there too.
+                guard.preferred_device_id = Some(device.id.clone());
+                guard.start_on_once = Some(((!device.this_computer).then(|| device.id.clone()), Instant::now()));
             }
             let before = current_uri().await?;
             match asked {
@@ -11702,12 +11723,22 @@ async fn remote_request(
                 Asked::Card(card) => {
                     let (done, started) = tokio::sync::oneshot::channel();
                     let (state, runtime, spotify_api) = (Arc::clone(&state), Arc::clone(&runtime), spotify_api.clone());
+                    let state_now = Arc::clone(&state);
                     on_ui(&ui_weak, move |ui| play_card(ui.as_weak(), &runtime, &state, &spotify_api, card, Some(done))).await?;
-                    started.await.map_err(|_| "Spotlight is closing.".to_string())??;
+                    let result = started.await.map_err(|_| "Spotlight is closing.".to_string()).and_then(|result| result);
+                    if result.is_err() {
+                        // Nothing started, so the next music isn't sent to that device either.
+                        state_now.lock().unwrap().start_on_once = None;
+                    }
+                    result?;
                 }
                 Asked::Choose { .. } => {}
             }
-            Ok(json!({ "started": said, "now": now_playing_after(&ui_weak, &state, Some(before)).await? }))
+            let now = now_playing_after(&ui_weak, &state, Some(before)).await?;
+            match on {
+                Some(device) => Ok(json!({ "started": said, "on": device.name, "now": now })),
+                None => Ok(json!({ "started": said, "now": now })),
+            }
         }
         Request::Control(Control::Next(times)) => {
             let before = current_uri().await?;
@@ -11871,29 +11902,51 @@ async fn remote_request(
             Ok(json!({ "devices": devices }))
         }
         Request::SwitchDevice { name } => {
-            let (index, chosen) = {
-                let guard = state.lock().unwrap();
-                let wanted = remote::plain(&name);
-                let this_computer = matches!(wanted.as_str(), "this computer" | "here" | "this pc" | "computer" | "pc" | "spotlight");
-                let names = &guard.available_device_names;
-                let index = if this_computer {
-                    names.iter().position(|known| *known == guard.config.device_name)
-                } else {
-                    names
-                        .iter()
-                        .position(|known| remote::plain(known) == wanted)
-                        .or_else(|| names.iter().position(|known| remote::plain(known).contains(&wanted) || wanted.contains(&remote::plain(known))))
-                };
-                let Some(index) = index else {
-                    let known = names.join(", ");
-                    return Err(format!("No device called \"{name}\". Spotify lists: {known}."));
-                };
-                (index, names[index].clone())
-            };
+            let device = remote_device(&ui_weak, &state, &spotify_api, &name).await?;
+            let index = device.index;
             on_ui(&ui_weak, move |ui| ui.invoke_activate_device(index as i32)).await?;
-            Ok(json!({ "moving_to": chosen }))
+            Ok(json!({ "moving_to": device.name }))
         }
     }
+}
+
+/// How long music asked for on a named device has to start before it's no longer sent there.
+/// A playlist's songs are fetched first, which can take a while.
+const START_ON_ONCE_FOR: Duration = Duration::from_secs(30);
+
+/// A device another app named, as Spotify lists it now.
+struct RemoteDevice {
+    /// Its row in the device list.
+    index: usize,
+    id: String,
+    name: String,
+    this_computer: bool,
+}
+
+/// The device `name` means. The list kept from the last refresh is tried first, then Spotify
+/// is asked again: a phone opened a moment ago, or a window kept hidden, isn't in it yet.
+async fn remote_device(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Arc<StateMutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    name: &str,
+) -> Result<RemoteDevice, String> {
+    let find = || {
+        let guard = state.lock().unwrap();
+        let index = remote::device_named(&guard.available_device_names, &guard.config.device_name, name)?;
+        let id = guard.available_device_ids.get(index).filter(|id| !id.is_empty())?.clone();
+        let found = guard.available_device_names[index].clone();
+        let this_computer = found == guard.config.device_name;
+        Some(RemoteDevice { index, id, name: found, this_computer })
+    };
+    if let Some(device) = find() {
+        return Ok(device);
+    }
+    refresh_everything(ui_weak.clone(), Arc::clone(state), spotify_api.clone(), false, false, false).await.map_err(plain_error)?;
+    find().ok_or_else(|| {
+        let known = state.lock().unwrap().available_device_names.join(", ");
+        format!("No device called \"{name}\". Spotify lists: {known}. A phone shows up while Spotlight or Spotify is open on it.")
+    })
 }
 
 /// Sends the plays that waited, as when the last ones went while offline.
