@@ -288,7 +288,7 @@ pub fn tools() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "What to play, as the user said it (\"nf\", \"let you down nf\", \"my gym playlist\", \"liked songs\"), or a Spotify link or URI." },
                     "type": kind_schema(),
-                    "device": { "type": "string", "description": "Where to play it: a device's name as devices lists it (\"iPhone\", \"kitchen speaker\", \"this computer\"). Leave it out to play where the music is now." },
+                    "device": { "type": "string", "description": "Where to play it: a device's name as devices lists it (\"iPhone\", \"kitchen speaker\", \"this computer\"). Leave it out to play where the music is now; when nothing plays anywhere the answer has `ask_device` and the `devices` to offer the user." },
                 },
                 "required": ["query"],
             },

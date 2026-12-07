@@ -38,7 +38,7 @@ and other MCP apps take the same link as a remote (HTTP) MCP server.
 | Tool | What it does |
 |---|---|
 | `now_playing` | The song, where it plays, how far in, volume, shuffle, repeat and the next few songs. |
-| `play` | Finds and plays a song, an artist, an album or a playlist. Your own playlists and Liked Songs come first. `query` is what you said (or a Spotify link), `type` is `any`, `song`, `artist`, `album` or `playlist`. |
+| `play` | Finds and plays a song, an artist, an album or a playlist. Your own playlists and Liked Songs come first. `query` is what you said (or a Spotify link), `type` is `any`, `song`, `artist`, `album` or `playlist`. `device` (optional) plays it on a device by name, such as "iPhone"; with none named and nothing playing anywhere, nothing starts and the answer asks which device. |
 | `control` | `pause`, `resume`, `play_pause`, `next` (with `count`), `previous`, `shuffle_on`, `shuffle_off`, `repeat_off`, `repeat_list`, `repeat_song`, `like`, `unlike`. |
 | `set_volume` | `percent`, or `change` to turn it up or down. |
 | `seek` | Jump to `seconds` into the song. |

@@ -11696,6 +11696,18 @@ async fn remote_request(
                 Some(name) => Some(remote_device(&ui_weak, &state, &spotify_api, name).await?),
                 None => None,
             };
+            // With no device named and none playing or paused anywhere, the user is asked where,
+            // rather than the music turning up on whichever computer runs this.
+            if on.is_none() && !music_is_somewhere(&state, &spotify_api).await? {
+                refresh_everything(ui_weak.clone(), Arc::clone(&state), spotify_api.clone(), false, false, false).await.map_err(plain_error)?;
+                let devices = state.lock().unwrap().available_device_names.clone();
+                return Ok(json!({
+                    "started": null,
+                    "not_played": query,
+                    "ask_device": "Nothing is playing anywhere. Ask the user which device to play on, then call play again with device.",
+                    "devices": devices,
+                }));
+            }
             let asked = find_asked(&state, &spotify_api, &token().await?, &query, kind).await?;
             let said = asked.said();
             if let Asked::Choose { choices, .. } = &asked {
@@ -11913,6 +11925,17 @@ async fn remote_request(
 /// How long music asked for on a named device has to start before it's no longer sent there.
 /// A playlist's songs are fetched first, which can take a while.
 const START_ON_ONCE_FOR: Duration = Duration::from_secs(30);
+
+/// Whether some device has the music now, playing or paused: this computer's own player, or
+/// whichever device Spotify says is active.
+async fn music_is_somewhere(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi) -> Result<bool, String> {
+    if state.lock().unwrap().local_is_active() {
+        return Ok(true);
+    }
+    let token = current_token(state).await.map_err(plain_error)?;
+    let playback = spotify_api.current_playback(&token).await.map_err(plain_error)?;
+    Ok(playback.and_then(|playback| playback.device).is_some_and(|device| device.is_active))
+}
 
 /// A device another app named, as Spotify lists it now.
 struct RemoteDevice {
