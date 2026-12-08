@@ -282,7 +282,38 @@ fn radio_playlist_in(value: &Value) -> Option<String> {
 /// An artist's songs: the most played first, then everything on their own albums and then
 /// their singles, newest release first. Search finds only a few dozen of them, so pressing
 /// Play on an artist with thirty albums used to queue about thirty songs.
+#[cfg(test)]
 pub async fn artist_songs(session: &Session, artist_id: &str) -> Result<Vec<FullTrack>> {
+    Ok(artist_page(session, artist_id).await?.songs)
+}
+
+/// One of an artist's own releases, as their page shows it.
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub album: models::Album,
+    /// "Album" or "Single", which is also what Spotify calls an EP.
+    pub kind: &'static str,
+}
+
+/// An artist much like the one whose page this is.
+#[derive(Clone, Debug)]
+pub struct Similar {
+    pub artist: models::Artist,
+    pub image_url: Option<String>,
+}
+
+/// What an artist's page shows: their songs, their releases with the newest first (albums
+/// before singles), and artists like them.
+#[derive(Clone, Debug, Default)]
+pub struct ArtistPage {
+    pub songs: Vec<FullTrack>,
+    pub releases: Vec<Release>,
+    pub similar: Vec<Similar>,
+}
+
+const MAX_SIMILAR: usize = 12;
+
+pub async fn artist_page(session: &Session, artist_id: &str) -> Result<ArtistPage> {
     let artist = Artist::get(session, &SpotifyUri::from_uri(&format!("spotify:artist:{artist_id}"))?).await?;
     let country = session.country();
     let groups = &artist.top_tracks.0;
@@ -292,13 +323,68 @@ pub async fn artist_songs(session: &Session, artist_id: &str) -> Result<Vec<Full
     // An album says which songs are on it and nothing about them, so the albums are read
     // first and the songs looked up after. A release that can't be read is left out.
     let releases: Vec<String> = artist.albums_current().chain(artist.singles_current()).filter_map(|release| release.to_uri().ok()).collect();
-    let mut albums: HashMap<String, Album> = many(session, ExtensionKind::ALBUM_V4, &releases).await;
+    let albums: HashMap<String, Album> = many(session, ExtensionKind::ALBUM_V4, &releases).await;
     let mut seen: HashSet<String> = uris.iter().cloned().collect();
-    for album in releases.iter().filter_map(|release| albums.remove(release)) {
+    for album in releases.iter().filter_map(|release| albums.get(release)) {
         uris.extend(album.tracks().filter_map(|track| track.to_uri().ok()).filter(|uri| is_song(uri) && seen.insert(uri.clone())));
     }
     uris.truncate(MAX_ARTIST_SONGS);
-    Ok(once_each(songs_by_uri(session, &uris).await))
+
+    let own_albums = artist.albums_current().count();
+    let mut shown: Vec<Release> = releases
+        .iter()
+        .enumerate()
+        .filter_map(|(place, release)| {
+            let album = albums.get(release)?;
+            Some(Release { album: album_of(album), kind: if place < own_albums { "Album" } else { "Single" } })
+        })
+        .collect();
+    // Newest first, albums before singles. An edition of an album already listed (its deluxe)
+    // keeps its own place: they are different records to play.
+    shown.sort_by(|a, b| (b.kind == "Album").cmp(&(a.kind == "Album")).then(b.album.release_date.cmp(&a.album.release_date)));
+
+    let (songs, similar) = tokio::join!(songs_by_uri(session, &uris), similar_artists(session, &artist));
+    Ok(ArtistPage { songs: once_each(songs), releases: shown, similar })
+}
+
+/// The artists Spotify lists as related. It sends them by link, some with a name and a
+/// picture and some bare, so the bare ones are looked up.
+async fn similar_artists(session: &Session, artist: &Artist) -> Vec<Similar> {
+    let related: Vec<&Artist> = artist.related.0.iter().take(MAX_SIMILAR).collect();
+    let bare: Vec<String> = related.iter().filter(|other| other.name.is_empty() || portrait_of(other).is_none()).filter_map(|other| other.id.to_uri().ok()).collect();
+    let looked_up: HashMap<String, Artist> = if bare.is_empty() { HashMap::new() } else { many(session, ExtensionKind::ARTIST_V4, &bare).await };
+    related
+        .into_iter()
+        .filter_map(|other| {
+            let full = other.id.to_uri().ok().and_then(|uri| looked_up.get(&uri)).unwrap_or(other);
+            let name = if full.name.is_empty() { other.name.clone() } else { full.name.clone() };
+            (!name.is_empty()).then(|| Similar { artist: models::Artist { id: id_of(&other.id), name }, image_url: portrait_of(full).or_else(|| portrait_of(other)) })
+        })
+        .collect()
+}
+
+/// An artist's photo at about the size of a card.
+fn portrait_of(artist: &Artist) -> Option<String> {
+    let mut portraits: Vec<_> = artist.portrait_group.0.iter().chain(artist.portraits.0.iter()).collect();
+    // The smallest that still fills a card, or else the largest there is.
+    portraits.sort_by_key(|portrait| if portrait.width >= 300 { (0, portrait.width) } else { (1, -portrait.width) });
+    Some(format!("https://i.scdn.co/image/{}", portraits.first()?.id.to_base16().ok()?))
+}
+
+fn album_of(album: &Album) -> models::Album {
+    let mut covers: Vec<_> = album.covers.0.iter().collect();
+    // The way the Web API lists them: largest first.
+    covers.sort_by_key(|cover| std::cmp::Reverse(cover.width));
+    let date = &album.date;
+    models::Album {
+        id: id_of(&album.id),
+        name: album.name.clone(),
+        release_date: (date.year() > 1900).then(|| format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())),
+        images: covers
+            .into_iter()
+            .filter_map(|cover| Some(AlbumImage { url: format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?) }))
+            .collect(),
+    }
 }
 
 /// The same song comes on the album, its deluxe edition and as a single, each time under a
