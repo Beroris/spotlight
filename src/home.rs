@@ -6,13 +6,18 @@
 //! change without notice. Everything here only reads, and anything unexpected becomes a
 //! missing card or an error message.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::{HashMap, HashSet}, path::Path, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use librespot::{
     core::{Session, SpotifyUri},
-    metadata::{Artist, Metadata, Track},
+    metadata::{Album, Artist, Metadata, Track},
+    protocol::{
+        extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
+        extension_kind::ExtensionKind,
+    },
 };
+use protobuf::{EnumOrUnknown, Message};
 use reqwest::Method;
 use serde_json::Value;
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -21,7 +26,12 @@ use crate::models::{self, AlbumImage, FullTrack};
 
 /// More songs than this in one list takes too long to look up, and nobody's mix is this long.
 const MAX_SONGS: usize = 300;
-/// Song details are fetched one at a time, so a few run together.
+/// An artist's songs come many to a request, so more of them can be had. A few artists have
+/// this many once every album and single is counted; past it, the singles lose out.
+const MAX_ARTIST_SONGS: usize = 800;
+/// Songs and albums asked for in one request.
+const LOOKUPS_A_REQUEST: usize = 100;
+/// Song details fetched one at a time, when a request for many fails, so a few run together.
 const LOOKUPS_AT_ONCE: usize = 8;
 
 // Spotify sends 20-odd rows, and Home shows only these. They go by id because the titles
@@ -269,15 +279,71 @@ fn radio_playlist_in(value: &Value) -> Option<String> {
     }
 }
 
-/// An artist's most played songs.
-pub async fn artist_top_song_uris(session: &Session, artist_id: &str) -> Result<Vec<String>> {
+/// An artist's songs: the most played first, then everything on their own albums and then
+/// their singles, newest release first. Search finds only a few dozen of them, so pressing
+/// Play on an artist with thirty albums used to queue about thirty songs.
+pub async fn artist_songs(session: &Session, artist_id: &str) -> Result<Vec<FullTrack>> {
     let artist = Artist::get(session, &SpotifyUri::from_uri(&format!("spotify:artist:{artist_id}"))?).await?;
     let country = session.country();
     let groups = &artist.top_tracks.0;
-    let group = groups.iter().find(|group| group.country == country).or(groups.first());
-    Ok(group
-        .map(|group| group.tracks.0.iter().filter_map(|track| track.to_uri().ok()).collect())
-        .unwrap_or_default())
+    let top = groups.iter().find(|group| group.country == country).or(groups.first());
+    let mut uris: Vec<String> = top.map(|group| group.tracks.0.iter().filter_map(|track| track.to_uri().ok()).collect()).unwrap_or_default();
+
+    // An album says which songs are on it and nothing about them, so the albums are read
+    // first and the songs looked up after. A release that can't be read is left out.
+    let releases: Vec<String> = artist.albums_current().chain(artist.singles_current()).filter_map(|release| release.to_uri().ok()).collect();
+    let mut albums: HashMap<String, Album> = many(session, ExtensionKind::ALBUM_V4, &releases).await;
+    let mut seen: HashSet<String> = uris.iter().cloned().collect();
+    for album in releases.iter().filter_map(|release| albums.remove(release)) {
+        uris.extend(album.tracks().filter_map(|track| track.to_uri().ok()).filter(|uri| is_song(uri) && seen.insert(uri.clone())));
+    }
+    uris.truncate(MAX_ARTIST_SONGS);
+    Ok(once_each(songs_by_uri(session, &uris).await))
+}
+
+/// The same song comes on the album, its deluxe edition and as a single, each time under a
+/// link of its own, so songs are told apart by name. A live take or a remix has another name
+/// and stays.
+fn once_each(songs: Vec<FullTrack>) -> Vec<FullTrack> {
+    let mut names = HashSet::new();
+    songs.into_iter().filter(|song| names.insert(song.name.trim().to_lowercase())).collect()
+}
+
+/// Songs or albums by their links, many to a request. Spotify's connection takes only so many
+/// requests in a while (300, then 10 a second, the player's own among them), and one for
+/// each of an artist's six hundred songs ran into that after the first hundred. Whatever
+/// doesn't come back is simply not in the answer.
+async fn many<M: Metadata + Send + 'static>(session: &Session, kind: ExtensionKind, uris: &[String]) -> HashMap<String, M> {
+    let mut requests = JoinSet::new();
+    for group in uris.chunks(LOOKUPS_A_REQUEST) {
+        let request = BatchedEntityRequest {
+            entity_request: group
+                .iter()
+                .map(|uri| EntityRequest {
+                    entity_uri: uri.clone(),
+                    query: vec![ExtensionQuery { extension_kind: EnumOrUnknown::new(kind), ..Default::default() }],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let session = session.clone();
+        requests.spawn(async move { session.spclient().get_extended_metadata(request).await });
+    }
+    let mut found = HashMap::new();
+    while let Some(answer) = requests.join_next().await {
+        let Ok(Ok(answer)) = answer else { continue };
+        for entity in answer.extended_metadata.into_iter().flat_map(|of_a_kind| of_a_kind.extension_data) {
+            let parsed = (|| {
+                let message = M::Message::parse_from_bytes(&entity.extension_data.as_ref()?.value).ok()?;
+                M::parse(&message, &SpotifyUri::from_uri(&entity.entity_uri).ok()?).ok()
+            })();
+            if let Some(parsed) = parsed {
+                found.insert(entity.entity_uri, parsed);
+            }
+        }
+    }
+    found
 }
 
 fn id_of(uri: &SpotifyUri) -> Option<String> {
@@ -308,6 +374,16 @@ fn full_track(uri: String, track: Track) -> FullTrack {
 
 /// Full details for each song, in the order given. A song that can't be looked up is left out.
 pub async fn songs_by_uri(session: &Session, uris: &[String]) -> Vec<FullTrack> {
+    let mut together: HashMap<String, Track> = many(session, ExtensionKind::TRACK_V4, uris).await;
+    // Asking for many at once is new here (it was one request a song); should Spotify stop
+    // answering that, the short lists still load the way they did.
+    if together.is_empty() && uris.len() <= MAX_SONGS {
+        return songs_one_by_one(session, uris).await;
+    }
+    uris.iter().filter_map(|uri| Some(full_track(uri.clone(), together.remove(uri)?))).collect()
+}
+
+async fn songs_one_by_one(session: &Session, uris: &[String]) -> Vec<FullTrack> {
     let slots = Arc::new(Semaphore::new(LOOKUPS_AT_ONCE));
     let mut lookups = JoinSet::new();
     for (index, uri) in uris.iter().cloned().enumerate() {
@@ -515,6 +591,19 @@ mod tests {
         assert_eq!(make("Maroon 5", CardKind::Artist).id(), "abc");
     }
 
+    #[test]
+    fn a_song_on_two_releases_is_listed_once() {
+        let song = |name: &str, uri: &str| FullTrack {
+            name: name.into(),
+            uri: uri.into(),
+            duration_ms: 1,
+            album: models::Album { id: None, name: String::new(), release_date: None, images: Vec::new() },
+            artists: Vec::new(),
+        };
+        let songs = once_each(vec![song("Sapphire", "a"), song("Camera", "b"), song("sapphire ", "c"), song("Sapphire - Live", "d")]);
+        assert_eq!(songs.iter().map(|song| song.uri.as_str()).collect::<Vec<_>>(), ["a", "b", "d"]);
+    }
+
     /// Reads the real Home page and a real mix, and never plays anything:
     /// `SPOTLIGHT_PROBE_TOKEN=... cargo test real_home -- --ignored --nocapture`
     #[tokio::test]
@@ -545,9 +634,12 @@ mod tests {
 
         let artist = sections.iter().flat_map(|section| &section.cards).find(|card| card.kind == CardKind::Artist).expect("an artist");
         let started = std::time::Instant::now();
-        let top = artist_top_song_uris(&session, artist.id()).await.unwrap();
-        let songs = songs_by_uri(&session, &top).await;
-        println!("{}: {} top songs in {:?}: {}", artist.title, songs.len(), started.elapsed(), songs.iter().take(3).map(|song| song.name.as_str()).collect::<Vec<_>>().join(", "));
+        let id = std::env::var("SPOTLIGHT_PROBE_ARTIST").unwrap_or_else(|_| artist.id().to_string());
+        let songs = artist_songs(&session, &id).await.unwrap();
+        println!("{}: {} songs in {:?}: {}", songs[0].artists[0].name, songs.len(), started.elapsed(), songs.iter().take(3).map(|song| song.name.as_str()).collect::<Vec<_>>().join(", "));
+        println!("  last: {}", songs.iter().rev().take(5).map(|song| format!("{} ({})", song.name, song.album.name)).collect::<Vec<_>>().join(", "));
+        let one_by_one = songs_one_by_one(&session, &[songs[0].uri.clone()]).await;
+        assert_eq!((&one_by_one[0].name, &one_by_one[0].album.images.len(), one_by_one[0].duration_ms), (&songs[0].name, &songs[0].album.images.len(), songs[0].duration_ms));
         assert!(!songs.is_empty());
     }
 }

@@ -26,6 +26,9 @@ librespot-connect = "0.8"
 librespot-core = "0.8"
 librespot-oauth = "0.8"
 librespot-playback = { version = "0.8", default-features = true }
+# Asks Spotify for many songs in one request, which librespot only does one at a time.
+# The same version librespot already builds.
+protobuf = "3.7"
 # What the player logs. The same version librespot already builds.
 log = "0.4"
 rand = "0.8"

@@ -4557,7 +4557,8 @@ async fn spotify_session(state: &Arc<StateMutex<AppState>>) -> Result<librespot_
     Err(anyhow!("the player isn't connected to Spotify yet"))
 }
 
-/// An artist's most played songs, then more from search.
+/// An artist's songs: the most played, then their albums and singles, then any more search finds
+/// (songs of theirs on other people's releases).
 async fn artist_page(
     state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
@@ -4570,10 +4571,7 @@ async fn artist_page(
     // the page took as long as all of them together.
     let most_played = async {
         match (artist.id.as_deref(), session) {
-            (Some(id), Some(session)) => match home::artist_top_song_uris(&session, id).await {
-                Ok(top) => home::songs_by_uri(&session, &top).await,
-                Err(_) => Vec::new(),
-            },
+            (Some(id), Some(session)) => home::artist_songs(&session, id).await.unwrap_or_default(),
             _ => Vec::new(),
         }
     };
@@ -4591,7 +4589,8 @@ async fn artist_page(
     match found {
         Ok(found) => {
             for song in found {
-                if !songs.iter().any(|known| known.uri == song.uri) {
+                // By name too: search gives a song under whichever of its releases it likes.
+                if !songs.iter().any(|known| known.uri == song.uri || known.name.eq_ignore_ascii_case(&song.name)) {
                     songs.push(song);
                 }
             }
