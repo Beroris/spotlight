@@ -1533,6 +1533,8 @@ component HomeCardPlay inherits Rectangle {
 component HomeCardView inherits Rectangle {
     in property <HomeCard> card;
     in property <length> words-width: root.art-size;
+    // Off for a card that only opens its page.
+    in property <bool> playable: true;
     callback open();
     callback context(length, length);
     callback play();
@@ -1624,7 +1626,7 @@ component HomeCardView inherits Rectangle {
             y: root.art-y + root.art-size - self.height - 8px;
             width: 40px;
             height: 40px;
-            shown: touch.has-hover;
+            shown: touch.has-hover && root.playable;
             play => { root.play(); }
         }
     }
@@ -3914,6 +3916,18 @@ export component AppWindow inherits Window {
     callback toggle_like();
     callback open_artist(string);
     callback open_album();
+    // An artist's page: their best-known songs, then their releases and artists like them.
+    in-out property <bool> artist_overview: false;
+    // More songs than the page starts with, so "Show all" is offered.
+    in-out property <bool> artist_songs_folded: false;
+    // Every song is shown, as a page of its own that Back leaves.
+    in-out property <bool> artist_all: false;
+    in-out property <[HomeCard]> artist_albums;
+    in-out property <[HomeCard]> artist_similar;
+    in-out property <bool> artist_albums_open: false;
+    callback artist_songs_all(bool);
+    callback open_artist_album(int);
+    callback open_similar_artist(int);
     callback home_opened();
     callback refresh_home();
     callback home_section_shown(int, int);
@@ -4211,6 +4225,16 @@ export component AppWindow inherits Window {
     // Search results are a list to pick from, not something to play through, so they show
     // just the songs: the search itself is still in the box above.
     property <bool> search-page: root.in-search && root.track_view_kicker == "Search results";
+    // Under an artist's songs, unless every song is being shown or looked through.
+    property <bool> artist-extras: root.in-search && root.artist_overview && !root.artist_all && root.track_filter == "";
+    property <bool> artist-plain: root.in-search && root.track_view_kicker == "Artist" && !root.artist_all;
+    property <length> artist-songs-foot: root.artist_songs_folded ? 40px : 8px;
+    property <int> artist-albums-shown: root.artist_albums_open ? root.artist_albums.length : min(root.artist_albums.length, root.home-card-cols);
+    property <length> artist-albums-height: root.artist_albums.length == 0 ? 0px
+        : 46px + ceil(root.artist-albums-shown / root.home-card-cols) * (root.home-card-cell + 66px);
+    property <length> artist-row-width: root.home-card-cols * (root.home-card-cell + 10px) - 10px;
+    property <length> artist-extras-height: root.artist-songs-foot + root.artist-albums-height
+        + (root.artist_similar.length == 0 ? 0px : root.home-card-cell + 112px) + 104px;
     // A list page opened from Home goes back there.
     property <bool> back-to-home: false;
     property <length> row-height: 48px;
@@ -4387,6 +4411,10 @@ export component AppWindow inherits Window {
         } else if (root.show_home && root.year_open) {
             root.page-enter();
             root.year_open = false;
+        } else if (root.in-search && root.artist_overview && root.artist_all) {
+            // From all of an artist's songs back to their page.
+            root.page-enter();
+            root.artist_songs_all(false);
         } else if (root.in-search) {
             if (root.back-to-home) {
                 root.open-home();
@@ -6075,9 +6103,12 @@ export component AppWindow inherits Window {
 
                         // Column header
                         Rectangle {
-                            height: 32px;
+                            // An artist's page has other things under its few songs, which the
+                            // columns' names would sit over as the page scrolls.
+                            height: root.artist-plain ? 6px : 32px;
                             Rectangle {
-                            opacity: root.page-in;
+                            visible: !root.artist-plain;
+                            opacity: root.artist-plain ? 1 : root.page-in;
                             Rectangle {
                             cache-rendering-hint: AppTheme.can-cache;
                             CacheAnchor { }
@@ -6130,7 +6161,122 @@ export component AppWindow inherits Window {
                                 // The final row is empty space, so the last song
                                 // can scroll clear of the floating player bar.
                                 for row[index] in root.track_rows : Rectangle {
-                                  height: row.source-index < 0 ? 104px : 48px;
+                                  height: row.source-index < 0 ? (root.artist-extras ? root.artist-extras-height : 104px) : 48px;
+                                  // An artist's page goes on under their best-known songs: the rest of the
+                                  // songs, their releases and artists like them. Sizes come from the window, as
+                                  // Home's do: a row here mustn't watch its own.
+                                  if row.source-index < 0 && root.artist-extras : Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    height: root.artist-extras-height;
+                                    opacity: root.page-in;
+                                    if root.artist_songs_folded : Rectangle {
+                                        x: 10px;
+                                        y: 10px;
+                                        width: ceil(songs-all-label.preferred-width / 1phx) * 1phx + 8px;
+                                        height: 20px;
+                                        songs-all-label := Text {
+                                            x: 0px;
+                                            text: "Show all";
+                                            color: songs-all-touch.has-hover ? AppTheme.text : AppTheme.secondary-text;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            horizontal-alignment: left;
+                                            vertical-alignment: center;
+                                            animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                        }
+                                        songs-all-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.page-enter();
+                                                root.artist_songs_all(true);
+                                            }
+                                        }
+                                    }
+                                    if root.artist_albums.length > 0 : Rectangle {
+                                        x: 0px;
+                                        y: root.artist-songs-foot;
+                                        height: root.artist-albums-height;
+                                        Text {
+                                            x: 8px;
+                                            y: 12px;
+                                            width: parent.width - 110px;
+                                            height: 28px;
+                                            text: "Albums";
+                                            color: AppTheme.text;
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            letter-spacing: -0.2px;
+                                            overflow: elide;
+                                        }
+                                        if root.artist_albums.length > root.home-card-cols : Rectangle {
+                                            x: root.artist-row-width - 8px - self.width;
+                                            y: 16px;
+                                            width: ceil(albums-all-label.preferred-width / 1phx) * 1phx + 8px;
+                                            height: 20px;
+                                            albums-all-label := Text {
+                                                text: root.artist_albums_open ? "Show less" : "Show all";
+                                                color: albums-all-touch.has-hover ? AppTheme.text : AppTheme.secondary-text;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                            }
+                                            albums-all-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.artist_albums_open = !root.artist_albums_open; }
+                                            }
+                                        }
+                                        for card[ci] in root.artist_albums : Rectangle {
+                                            x: mod(ci, root.home-card-cols) * (root.home-card-cell + 10px);
+                                            y: 46px + floor(ci / root.home-card-cols) * (root.home-card-cell + 66px);
+                                            width: root.home-card-cell;
+                                            height: root.home-card-cell + 56px;
+                                            if ci < root.artist-albums-shown : HomeCardView {
+                                                card: card;
+                                                playable: false;
+                                                open => {
+                                                    root.page-enter();
+                                                    root.selected_liked_song_index = -1;
+                                                    root.open_artist_album(ci);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.artist_similar.length > 0 : Rectangle {
+                                        x: 0px;
+                                        y: root.artist-songs-foot + root.artist-albums-height;
+                                        height: root.home-card-cell + 112px;
+                                        Text {
+                                            x: 8px;
+                                            y: 12px;
+                                            width: parent.width - 16px;
+                                            height: 28px;
+                                            text: "Similar artists";
+                                            color: AppTheme.text;
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            letter-spacing: -0.2px;
+                                            overflow: elide;
+                                        }
+                                        for card[ci] in root.artist_similar : Rectangle {
+                                            x: ci * (root.home-card-cell + 10px);
+                                            y: 46px;
+                                            width: root.home-card-cell;
+                                            height: root.home-card-cell + 56px;
+                                            if ci < root.home-card-cols : HomeCardView {
+                                                card: card;
+                                                playable: false;
+                                                open => {
+                                                    root.page-enter();
+                                                    root.selected_liked_song_index = -1;
+                                                    root.open_similar_artist(ci);
+                                                }
+                                            }
+                                        }
+                                    }
+                                  }
                                   if row.source-index < 0 && root.track_view_more : TextButton {
                                     x: (parent.width - self.width) / 2;
                                     y: 14px;

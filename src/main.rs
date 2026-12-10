@@ -2712,7 +2712,7 @@ fn bind_callbacks(
                     }
                     ui.set_track_view_loading(false);
                     match result {
-                        Ok((title, kicker, tracks, photo)) => {
+                        Ok((title, kicker, tracks, photo, extras)) => {
                             if let Some(photo) = photo {
                                 ui.set_track_view_art(load_full_size_art(&photo));
                                 ui.set_track_view_has_art(true);
@@ -2728,6 +2728,11 @@ fn bind_callbacks(
                                 });
                             }
                             show_tracks(&ui, tracks);
+                            if kicker == "Artist" {
+                                ui.set_artist_overview(true);
+                                fold_artist_songs(&ui, true);
+                            }
+                            show_artist_extras(&ui, extras);
                             ui.set_track_view_title(title.into());
                             ui.set_track_view_kicker(kicker.into());
                             ui.set_selected_playlist_index(-1);
@@ -2750,6 +2755,32 @@ fn bind_callbacks(
     ui.on_open_artist({
         let open_detail = open_detail.clone();
         move |name| open_detail(DetailSource::PlayingArtist(name.to_string()))
+    });
+    ui.on_open_artist_album({
+        let open_detail = open_detail.clone();
+        move |index| {
+            let album = ARTIST_VIEW.with(|view| view.borrow().1.releases.get(index as usize).map(|release| release.album.clone()));
+            if let Some(album) = album {
+                open_detail(DetailSource::Album(album));
+            }
+        }
+    });
+    ui.on_open_similar_artist({
+        let open_detail = open_detail.clone();
+        move |index| {
+            let artist = ARTIST_VIEW.with(|view| view.borrow().1.similar.get(index as usize).map(|other| other.artist.clone()));
+            if let Some(artist) = artist {
+                open_detail(DetailSource::Artist(artist));
+            }
+        }
+    });
+    ui.on_artist_songs_all({
+        let ui_weak = ui.as_weak();
+        move |all| {
+            if let Some(ui) = ui_weak.upgrade() {
+                fold_artist_songs(&ui, !all);
+            }
+        }
     });
     ui.on_recent_wanted({
         let runtime = Arc::clone(&runtime);
@@ -4454,6 +4485,8 @@ struct TrackView {
     counts: (usize, usize, i64),
     /// How long the whole list is on Spotify, while only part of it is loaded.
     in_spotify: Option<usize>,
+    /// An artist's page starts with this many songs, until "Show all" or a filter.
+    top_only: Option<usize>,
 }
 
 thread_local! {
@@ -4529,7 +4562,106 @@ enum DetailSource {
     Radio(FullTrack),
 }
 
-type DetailPage = (String, &'static str, Vec<FullTrack>, Option<PathBuf>);
+/// The page's title, what kind of page it is, its songs, its picture, and for an artist
+/// their releases and the artists like them.
+type DetailPage = (String, &'static str, Vec<FullTrack>, Option<PathBuf>, ArtistExtras);
+
+/// What an artist's page shows under their best-known songs.
+#[derive(Clone, Default)]
+struct ArtistExtras {
+    releases: Vec<home::Release>,
+    similar: Vec<home::Similar>,
+}
+
+/// How many of an artist's songs their page starts with. "Show all" brings the rest.
+const ARTIST_TOP_SONGS: usize = 7;
+
+thread_local! {
+    /// The releases and artists on the artist page that is open, as its cards are numbered.
+    static ARTIST_VIEW: RefCell<(u64, ArtistExtras)> = RefCell::new((0, ArtistExtras::default()));
+}
+
+/// Shows an artist's releases and the artists like them under their songs, and fetches the
+/// pictures. An empty `extras` clears them, for a page that isn't an artist's.
+fn show_artist_extras(ui: &AppWindow, extras: ArtistExtras) {
+    let generation = ARTIST_VIEW.with(|view| {
+        let mut view = view.borrow_mut();
+        view.0 = view.0.wrapping_add(1);
+        view.1 = extras.clone();
+        view.0
+    });
+    let card = |title: &str, subtitle: String, round: bool| HomeCard { title: title.into(), subtitle: subtitle.into(), art: Default::default(), has_art: false, round };
+    let releases = Rc::new(VecModel::from(
+        extras
+            .releases
+            .iter()
+            .map(|release| {
+                let year = release.album.release_date.as_deref().map(|date| &date[..date.len().min(4)]).unwrap_or_default();
+                let subtitle = if year.is_empty() { release.kind.to_string() } else { format!("{year} • {}", release.kind) };
+                card(&release.album.name, subtitle, false)
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let similar = Rc::new(VecModel::from(extras.similar.iter().map(|other| card(&other.artist.name, "Artist".to_string(), true)).collect::<Vec<_>>()));
+    ui.set_artist_albums(ModelRc::from(releases.clone()));
+    ui.set_artist_similar(ModelRc::from(similar.clone()));
+    ui.set_artist_albums_open(false);
+    let Some(handle) = RUNTIME_HANDLE.get() else { return };
+    let wanted = extras
+        .releases
+        .iter()
+        .enumerate()
+        .map(|(index, release)| (true, index, release.album.images.first().map(|image| image.url.clone())))
+        .chain(extras.similar.iter().enumerate().map(|(index, other)| (false, index, other.image_url.clone())));
+    for (is_release, index, url) in wanted {
+        let Some(url) = url else { continue };
+        handle.spawn(async move {
+            let pixels = async {
+                let _slot = HOME_ART_SLOTS.acquire().await.ok()?;
+                let path = if std::path::Path::new(&url).is_absolute() { PathBuf::from(&url) } else { load_album_art(&url).await.ok()? };
+                tokio::task::spawn_blocking(move || home::thumbnail(&path, HOME_CARD_PIXELS)).await.ok()?
+            }
+            .await
+            .map(|(width, height, pixels)| slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, width, height));
+            let Some(pixels) = pixels else { return };
+            let _ = slint::invoke_from_event_loop(move || {
+                // Another page's cards have come since.
+                if ARTIST_VIEW.with(|view| view.borrow().0) != generation {
+                    return;
+                }
+                ARTIST_CARDS.with(|cards| {
+                    let cards = cards.borrow();
+                    let Some(model) = (if is_release { cards.0.as_ref() } else { cards.1.as_ref() }) else { return };
+                    if let Some(mut row) = model.row_data(index) {
+                        row.art = slint::Image::from_rgba8(pixels);
+                        row.has_art = true;
+                        model.set_row_data(index, row);
+                    }
+                });
+            });
+        });
+    }
+    ARTIST_CARDS.with(|cards| *cards.borrow_mut() = (Some(releases), Some(similar)));
+}
+
+thread_local! {
+    /// The cards on the artist page, so their pictures can be put in as they come.
+    static ARTIST_CARDS: RefCell<(Option<Rc<VecModel<HomeCard>>>, Option<Rc<VecModel<HomeCard>>>)> = const { RefCell::new((None, None)) };
+}
+
+/// Folds an artist's songs to the best known, or opens them all again.
+fn fold_artist_songs(ui: &AppWindow, folded: bool) {
+    let long = TRACK_VIEW.with(|view| {
+        let mut view = view.borrow_mut();
+        let long = view.source.len() > ARTIST_TOP_SONGS;
+        view.top_only = (folded && long).then_some(ARTIST_TOP_SONGS);
+        long
+    });
+    ui.set_artist_songs_folded(folded && long);
+    ui.set_artist_all(!folded);
+    apply_track_filter(ui);
+    ui.invoke_scroll_tracks_top();
+}
 
 /// The connection Home reads through. It comes up with the player, a moment after launch.
 /// Recently played songs, read with a token from the player's own login.
@@ -4557,7 +4689,8 @@ async fn spotify_session(state: &Arc<StateMutex<AppState>>) -> Result<librespot_
     Err(anyhow!("the player isn't connected to Spotify yet"))
 }
 
-/// An artist's most played songs, then more from search.
+/// An artist's songs: the most played, then their albums and singles, then any more search finds
+/// (songs of theirs on other people's releases).
 async fn artist_page(
     state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
@@ -4570,11 +4703,8 @@ async fn artist_page(
     // the page took as long as all of them together.
     let most_played = async {
         match (artist.id.as_deref(), session) {
-            (Some(id), Some(session)) => match home::artist_top_song_uris(&session, id).await {
-                Ok(top) => home::songs_by_uri(&session, &top).await,
-                Err(_) => Vec::new(),
-            },
-            _ => Vec::new(),
+            (Some(id), Some(session)) => home::artist_page(&session, id).await.unwrap_or_default(),
+            _ => home::ArtistPage::default(),
         }
     };
     // A missing photo shouldn't lose the page.
@@ -4587,11 +4717,13 @@ async fn artist_page(
             None => None,
         }
     };
-    let (mut songs, found, photo) = tokio::join!(most_played, spotify_api.artist_tracks(token, &artist.name), photo);
+    let (page, found, photo) = tokio::join!(most_played, spotify_api.artist_tracks(token, &artist.name), photo);
+    let home::ArtistPage { mut songs, releases, similar } = page;
     match found {
         Ok(found) => {
             for song in found {
-                if !songs.iter().any(|known| known.uri == song.uri) {
+                // By name too: search gives a song under whichever of its releases it likes.
+                if !songs.iter().any(|known| known.uri == song.uri || known.name.eq_ignore_ascii_case(&song.name)) {
                     songs.push(song);
                 }
             }
@@ -4599,7 +4731,7 @@ async fn artist_page(
         Err(error) if songs.is_empty() => return Err(error),
         Err(_) => {}
     }
-    Ok((artist.name, "Artist", songs, photo))
+    Ok((artist.name, "Artist", songs, photo, ArtistExtras { releases, similar }))
 }
 
 /// Recently played: Spotify's list and this PC's own, newest first.
@@ -4895,7 +5027,7 @@ async fn load_detail_page(
         DetailSource::PlayingAlbum => {
             let track = playing().await?;
             let tracks = spotify_api.album_tracks(&token, &track.album).await?;
-            Ok((track.album.name, "Album", tracks, None))
+            Ok((track.album.name, "Album", tracks, None, ArtistExtras::default()))
         }
         DetailSource::PlayingArtist(clicked) => {
             let track = playing().await?;
@@ -4908,7 +5040,7 @@ async fn load_detail_page(
         DetailSource::Artist(artist) => artist_page(state, spotify_api, &token, artist, true).await,
         DetailSource::Album(album) => {
             let tracks = spotify_api.album_tracks(&token, &album).await?;
-            Ok((album.name, "Album", tracks, None))
+            Ok((album.name, "Album", tracks, None, ArtistExtras::default()))
         }
         DetailSource::Radio(song) => {
             let session = spotify_session(state).await?;
@@ -4922,7 +5054,7 @@ async fn load_detail_page(
                 Some(image) => load_album_art(&image.url).await.ok(),
                 None => None,
             };
-            Ok((format!("{} Radio", song.name), "Radio", songs, cover))
+            Ok((format!("{} Radio", song.name), "Radio", songs, cover, ArtistExtras::default()))
         }
         DetailSource::Card { card, cover_shown } => {
             let songs = home_card_songs(&card, state, spotify_api).await?;
@@ -4931,7 +5063,7 @@ async fn load_detail_page(
                 None => None,
             };
             let kicker = card.kicker();
-            Ok((card.title, kicker, songs, cover))
+            Ok((card.title, kicker, songs, cover, ArtistExtras::default()))
         }
     }
 }
@@ -5353,6 +5485,7 @@ fn show_tracks(ui: &AppWindow, tracks: Vec<FullTrack>) {
         view.source = tracks;
         view.filter.clear();
         view.in_spotify = None;
+        view.top_only = None;
         // 64px thumbnails are ~16 KB each. Other lists' covers decode again quickly from the
         // disk, so once there are many only this list's stay.
         if view.art_by_url.len() > 300 {
@@ -5361,6 +5494,9 @@ fn show_tracks(ui: &AppWindow, tracks: Vec<FullTrack>) {
             view.art_by_url.retain(|url, _| shown.contains(url.as_str()));
         }
     });
+    ui.set_artist_overview(false);
+    ui.set_artist_songs_folded(false);
+    ui.set_artist_all(false);
     apply_track_filter(ui);
     ui.invoke_scroll_tracks_top();
 }
@@ -5395,11 +5531,17 @@ fn apply_track_filter(ui: &AppWindow) {
         let mut rows = Vec::new();
         let mut rows_by_url: HashMap<String, Vec<usize>> = HashMap::new();
         let mut total_ms: i64 = 0;
+        let mut folded = 0;
         for (index, track) in view.source.iter().enumerate() {
             if !track_matches(track, &view.filter) {
                 continue;
             }
             total_ms += track.duration_ms.max(0) as i64;
+            // The rest of an artist's songs still count, towards the line under their name.
+            if view.filter.is_empty() && view.top_only.is_some_and(|top| rows.len() >= top) {
+                folded += 1;
+                continue;
+            }
             let url = row_art_url(track);
             let mut art = url.and_then(|url| view.art_by_url.get(url).cloned());
             if art.is_none() && rows.len() < EAGER_ROW_ART {
@@ -5422,7 +5564,7 @@ fn apply_track_filter(ui: &AppWindow) {
         let mut missing = rows_by_url.keys().cloned().collect::<Vec<_>>();
         missing.sort_by_key(|url| rows_by_url[url].first().copied().unwrap_or(usize::MAX));
         view.rows_by_url = rows_by_url;
-        view.counts = (rows.len(), view.source.len(), total_ms);
+        view.counts = (rows.len() + folded, view.source.len(), total_ms);
         (rows, view.generation, missing)
     });
     ui.set_tracks_have_album(rows.iter().any(|row| !row.album.is_empty()));

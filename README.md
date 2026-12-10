@@ -6,30 +6,30 @@ alone it all but disappears: no frames drawn, next to no CPU, and its idle memor
 
 ## Install
 
-Download **`Spotlight-1.10.0-Setup.exe`** from the
+Download **`Spotlight-1.10.1-Setup.exe`** from the
 [latest release](https://github.com/Beroris/spotlight/releases/latest) and run it. It installs for
 your account, adds Spotlight to the Start menu and can start it in the tray when you sign in.
 Uninstall it from Settings → Apps.
 
-Rather not install anything? Take **`Spotlight-1.10.0-Portable.exe`** instead. It runs from
+Rather not install anything? Take **`Spotlight-1.10.1-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
 You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
 
 ### On a Mac
 
-Download **`Spotlight-1.10.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
+Download **`Spotlight-1.10.1-macOS.zip`**, open it and drag Spotlight into Applications. It's for
 Macs with Apple silicon (M1 or later) on macOS 11 or later. The app isn't signed by Apple, so the
 first time, macOS refuses to open it: go to System Settings → Privacy & Security and press
 **Open Anyway** beside Spotlight.
 
 ### On Linux
 
-Download **`Spotlight-1.10.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
+Download **`Spotlight-1.10.1-Linux-x86_64.tar.gz`**, unpack it and run its install script:
 
 ```sh
-tar -xzf Spotlight-1.10.0-Linux-x86_64.tar.gz
-Spotlight-1.10.0/install.sh
+tar -xzf Spotlight-1.10.1-Linux-x86_64.tar.gz
+Spotlight-1.10.1/install.sh
 ```
 
 It installs for your user, without root, and adds Spotlight to your app launcher. Settings live in
@@ -79,6 +79,8 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
 - **Make playlists** and add songs to them, and save songs to Liked Songs.
 - **Right-click a song** to play it next, queue it, go to its artist or album, start its radio or
   copy its link.
+- **Artist pages** with their best-known songs, newest albums and similar artists. Play takes
+  every song they have.
 - **Mix lists together**: right-click a playlist, artist or album and add it to the mix, and
   Spotlight shuffles all their songs into one list, carrying on from the song playing. Drag
   the lists in the mix into order: the higher one is, the more of its songs come up.
