@@ -25,6 +25,7 @@ mod mix;
 mod models;
 mod playback;
 mod remote;
+mod saved_mixes;
 mod scrobble;
 mod spotify;
 mod startup_entry;
@@ -141,6 +142,8 @@ struct AppState {
     /// When the songs of a Home card that isn't in the library were fetched. Mixes change
     /// under the same link, so they're fetched again once Home is.
     home_songs_at: HashMap<String, Instant>,
+    /// Mixes kept for later, which Home shows in a row.
+    saved_mixes: Vec<saved_mixes::SavedMix>,
     selected_playlist_uri: String,
     active_queue_playlist_uri: String,
     /// The lists shuffled together while `active_queue_playlist_uri` is the mix, the one that
@@ -565,6 +568,7 @@ fn main() -> Result<()> {
         playlist_track_cache: HashMap::from([(LIKED_SONGS_PLAYLIST_URI.to_string(), cached_liked_tracks)]),
         playlist_cache_versions: HashMap::new(),
         home_songs_at: HashMap::new(),
+        saved_mixes: saved_mixes::load(),
         selected_playlist_uri: LIKED_SONGS_PLAYLIST_URI.to_string(),
         active_queue_playlist_uri: LIKED_SONGS_PLAYLIST_URI.to_string(),
         mix: Vec::new(),
@@ -2416,36 +2420,76 @@ fn bind_callbacks(
                     }
                 };
 
-                let result = spotify_api.search_tracks(&token, &query, 10).await;
+                let result = spotify_api.search_everything(&token, &query, "track,artist,album,playlist", 10).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
                         if state.lock().unwrap().track_view_generation != generation {
                             return;
                         }
                         ui.set_track_view_loading(false);
-                        match result {
-                            Ok(tracks) => {
-                                {
-                                    let mut guard = state.lock().unwrap();
-                                    guard.selected_playlist_uri = SEARCH_RESULTS_URI.to_string();
-                                    guard.track_uris = tracks.iter().map(|track| track.uri.clone()).collect();
-                                    guard
-                                        .playlist_track_cache
-                                        .insert(SEARCH_RESULTS_URI.to_string(), tracks.clone());
-                                }
-                                let result_count = tracks.len();
-                                show_tracks(&ui, tracks);
-                                ui.set_track_view_title(query.clone().into());
-                                ui.set_track_view_kicker("Search results".into());
-                                ui.set_selected_playlist_index(-1);
-                                if result_count == 0 {
-                                    append_log(&ui, &format!("No results for \"{query}\"."));
-                                }
-                                ui.set_selected_liked_song_index(-1);
-                                append_log(&ui, &format!("Search loaded results for \"{query}\"."));
+                        ui.set_search_failed(result.is_err());
+                        let found = match result {
+                            Ok(found) => found,
+                            Err(error) => {
+                                append_log(&ui, &format!("Search failed: {error}"));
+                                spotify::Found::default()
                             }
-                            Err(error) => append_log(&ui, &format!("Search failed: {error}")),
+                        };
+                        let id = |uri: &str| uri.rsplit(':').next().unwrap_or_default().to_string();
+                        let extras = ArtistExtras {
+                            found_artists: found
+                                .artists
+                                .iter()
+                                .map(|artist| home::Similar {
+                                    artist: models::Artist { id: Some(id(&artist.uri)), name: artist.name.clone() },
+                                    image_url: artist.image_url.clone(),
+                                })
+                                .collect(),
+                            releases: found
+                                .albums
+                                .iter()
+                                .map(|album| home::Release {
+                                    album: models::Album {
+                                        id: Some(id(&album.uri)),
+                                        name: album.name.clone(),
+                                        release_date: album.release_date.clone(),
+                                        images: album.image_url.iter().map(|url| models::AlbumImage { url: url.clone() }).collect(),
+                                    },
+                                    kind: "Album",
+                                })
+                                .collect(),
+                            release_by: found.albums.iter().map(|album| album.by.clone()).collect(),
+                            playlists: found
+                                .playlists
+                                .iter()
+                                .map(|playlist| home::HomeCard {
+                                    title: playlist.name.clone(),
+                                    subtitle: if playlist.by.is_empty() { "Playlist".to_string() } else { format!("By {}", playlist.by) },
+                                    uri: playlist.uri.clone(),
+                                    image_url: playlist.image_url.clone(),
+                                    kind: home::CardKind::Playlist,
+                                })
+                                .collect(),
+                            similar: Vec::new(),
+                        };
+                        let tracks = found.tracks;
+                        {
+                            let mut guard = state.lock().unwrap();
+                            guard.selected_playlist_uri = SEARCH_RESULTS_URI.to_string();
+                            guard.track_uris = tracks.iter().map(|track| track.uri.clone()).collect();
+                            guard.playlist_track_cache.insert(SEARCH_RESULTS_URI.to_string(), tracks.clone());
                         }
+                        let result_count = tracks.len() + extras.found_artists.len() + extras.releases.len() + extras.playlists.len();
+                        ui.set_track_view_title(query.clone().into());
+                        ui.set_track_view_kicker("Search results".into());
+                        show_tracks(&ui, tracks);
+                        // The first few songs, then the artists, albums and playlists found.
+                        show_artist_extras(&ui, extras);
+                        ui.set_artist_overview(true);
+                        fold_artist_songs(&ui, true);
+                        ui.set_selected_playlist_index(-1);
+                        ui.set_selected_liked_song_index(-1);
+                        append_log(&ui, &format!("Search for \"{query}\" found {result_count} things."));
                     }
                 });
             });
@@ -2768,9 +2812,31 @@ fn bind_callbacks(
     ui.on_open_similar_artist({
         let open_detail = open_detail.clone();
         move |index| {
-            let artist = ARTIST_VIEW.with(|view| view.borrow().1.similar.get(index as usize).map(|other| other.artist.clone()));
+            let (playlist, artist) = ARTIST_VIEW.with(|view| {
+                let view = view.borrow();
+                (view.1.playlists.get(index as usize).cloned(), view.1.similar.get(index as usize).map(|other| other.artist.clone()))
+            });
+            if let Some(card) = playlist {
+                open_detail(DetailSource::Card { card, cover_shown: false });
+            } else if let Some(artist) = artist {
+                open_detail(DetailSource::Artist(artist));
+            }
+        }
+    });
+    ui.on_open_found_artist({
+        let open_detail = open_detail.clone();
+        move |index| {
+            let artist = ARTIST_VIEW.with(|view| view.borrow().1.found_artists.get(index as usize).map(|other| other.artist.clone()));
             if let Some(artist) = artist {
                 open_detail(DetailSource::Artist(artist));
+            }
+        }
+    });
+    ui.on_filter_library({
+        let ui_weak = ui.as_weak();
+        move |_| {
+            if let Some(ui) = ui_weak.upgrade() {
+                filter_library(&ui);
             }
         }
     });
@@ -2954,9 +3020,14 @@ fn bind_callbacks(
                     let state = Arc::clone(&state);
                     let spotify_api = spotify_api.clone();
                     let session = state.lock().unwrap().session;
+                    let place = if liked { None } else { liked_place(&state.lock().unwrap(), &song.uri) };
                     runtime.spawn(async move {
+                        let mut added_at = None;
                         let result = async {
                             let token = current_token(&state).await?;
+                            if let Some(place) = place {
+                                added_at = spotify_api.liked_added_at(&token, place, &song.uri).await;
+                            }
                             spotify_api.set_in_library(&token, &song.uri, liked).await
                         }
                         .await;
@@ -2980,7 +3051,11 @@ fn bind_callbacks(
                                     if ui.get_current_track_uri() == song.uri.as_str() {
                                         ui.set_track_liked(liked);
                                     }
-                                    show_toast(&ui, if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }, false);
+                                    if liked {
+                                        show_toast(&ui, "Added to Liked Songs", false);
+                                    } else {
+                                        offer_undo(&ui, UnlikedSong { song: song.clone(), place, added_at, session });
+                                    }
                                     let liked_songs = {
                                         let guard = state.lock().unwrap();
                                         (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
@@ -3197,6 +3272,85 @@ fn bind_callbacks(
         }
     });
 
+    // "Undo" on the toast after a song leaves Liked Songs: it goes back where it was when
+    // Spotify takes the time it was first liked, and to the top when not.
+    ui.on_toast_acted({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_toast_visible(false);
+            let Some(unliked) = UNLIKED.with(|unliked| unliked.borrow_mut().take()) else { return };
+            let ui_weak = ui_weak.clone();
+            let state = Arc::clone(&state);
+            let spotify_api = spotify_api.clone();
+            runtime.spawn(async move {
+                let UnlikedSong { song, place, added_at, session } = unliked;
+                let result = async {
+                    let token = current_token(&state).await?;
+                    if let Some(added_at) = &added_at {
+                        if spotify_api.like_as_of(&token, &song.uri, added_at).await.is_ok() {
+                            return Ok::<_, anyhow::Error>(true);
+                        }
+                    }
+                    spotify_api.set_in_library(&token, &song.uri, true).await?;
+                    Ok(false)
+                }
+                .await;
+                {
+                    let mut guard = state.lock().unwrap();
+                    if ensure_same_session(&guard, session).is_err() {
+                        return;
+                    }
+                    if let Ok(in_place) = result {
+                        remember_liked(&mut guard, &song.uri, Some(&song));
+                        if let Some(place) = place.filter(|_| in_place) {
+                            if let Some(songs) = guard.playlist_track_cache.get_mut(LIKED_SONGS_PLAYLIST_URI) {
+                                let first = songs.remove(0);
+                                songs.insert(place.min(songs.len()), first);
+                            }
+                            let saved = &mut guard.config.library_snapshot.liked_songs;
+                            if place < saved.len() {
+                                let first = saved.remove(0);
+                                saved.insert(place, first);
+                            }
+                        }
+                    }
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else { return };
+                    if state.lock().unwrap().session != session {
+                        return;
+                    }
+                    match result {
+                        Ok(in_place) => {
+                            if ui.get_current_track_uri() == song.uri.as_str() {
+                                ui.set_track_liked(true);
+                            }
+                            append_log(&ui, if in_place { "Undo: the song is back at its place in Liked Songs." } else { "Undo: the song is back in Liked Songs, at the top." });
+                            show_toast(&ui, "Back in Liked Songs", false);
+                            let liked_songs = {
+                                let guard = state.lock().unwrap();
+                                (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
+                                    .then(|| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI).cloned())
+                                    .flatten()
+                            };
+                            if let Some(songs) = liked_songs {
+                                refresh_tracks_in_place(&ui, songs);
+                            }
+                        }
+                        Err(error) => {
+                            append_log(&ui, &format!("Liked Songs update failed: {error}"));
+                            show_toast(&ui, "Couldn't put the song back", true);
+                        }
+                    }
+                });
+            });
+        }
+    });
+
     let ui_weak = ui.as_weak();
     ui.on_toggle_like({
         let runtime = Arc::clone(&runtime);
@@ -3214,9 +3368,24 @@ fn bind_callbacks(
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
             let session = state.lock().unwrap().session;
+            // An unliked song is kept for a moment, so the toast can offer to put it back.
+            let gone = if liked {
+                None
+            } else {
+                let guard = state.lock().unwrap();
+                let place = liked_place(&guard, &uri);
+                let song = place
+                    .and_then(|place| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI)?.get(place).cloned())
+                    .or_else(|| guard.now_playing.clone().filter(|song| song.uri == uri));
+                song.map(|song| (song, place))
+            };
             runtime.spawn(async move {
+                let mut added_at = None;
                 let result = async {
                     let token = current_token(&state).await?;
+                    if let Some(place) = gone.as_ref().and_then(|(_, place)| *place) {
+                        added_at = spotify_api.liked_added_at(&token, place, &uri).await;
+                    }
                     spotify_api.set_in_library(&token, &uri, liked).await?;
                     Ok::<_, anyhow::Error>(if liked {
                         match track_id_from_uri(&uri) {
@@ -3255,7 +3424,10 @@ fn bind_callbacks(
                     }
                     match result {
                         Ok(_) => {
-                            show_toast(&ui, if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }, false);
+                            match gone {
+                                Some((song, place)) => offer_undo(&ui, UnlikedSong { song, place, added_at, session }),
+                                None => show_toast(&ui, if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }, false),
+                            }
                             let liked_tracks = {
                                 let guard = state.lock().unwrap();
                                 (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
@@ -3474,6 +3646,25 @@ fn home_card_source(guard: &AppState, card: &home::HomeCard) -> Option<mix::MixS
 }
 
 /// Notes the list music is starting from, for a mix started while it plays.
+/// Says in the right column which list the music is from, when that's known: the list started
+/// here, or the library playlist another device is playing.
+fn show_playing_from(ui: &AppWindow, guard: &AppState) {
+    let list = guard.active_queue_playlist_uri.as_str();
+    let started_here = guard.playing_source.as_ref().filter(|source| source.key == list || list == SEARCH_RESULTS_URI);
+    let (title, index) = if mixing(guard) {
+        ("your mix".to_string(), -1)
+    } else if list == LIKED_SONGS_PLAYLIST_URI {
+        ("Liked Songs".to_string(), 0)
+    } else if let Some(index) = guard.playlist_uris.iter().position(|uri| uri == list) {
+        let title = guard.config.library_snapshot.playlists.iter().find(|playlist| playlist.uri == list).map(|playlist| playlist.name.clone());
+        (title.unwrap_or_default(), index as i32 + 1)
+    } else {
+        (started_here.map(|source| source.title.clone()).unwrap_or_default(), -1)
+    };
+    ui.set_playing_from(title.into());
+    ui.set_playing_from_index(index);
+}
+
 fn note_playing_source(state: &Arc<StateMutex<AppState>>, source: Option<mix::MixSource>) {
     state.lock().unwrap().playing_source = source.filter(|source| !source.songs.is_empty());
 }
@@ -3499,6 +3690,7 @@ fn library_key(guard: &AppState, index: i32) -> Option<String> {
 fn show_mix(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let (titles, page_mixable, page_in_mix, library_page_in_mix) = {
         let guard = state.lock().unwrap();
+        show_playing_from(ui, &guard);
         let titles: Vec<SharedString> = if mixing(&guard) { guard.mix.iter().map(|source| source.title.as_str().into()).collect() } else { Vec::new() };
         let page = detail_page_source(&guard);
         let page_in_mix = page.as_ref().is_some_and(|page| in_mix(&guard, &page.key));
@@ -3739,6 +3931,80 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMut
     });
 
     let ui_weak = ui.as_weak();
+    // Home shows the mixes saved before from its first load on.
+    HOME_VIEW.with(|view| view.borrow_mut().saved = saved_mix_cards(&state.lock().unwrap()));
+    // "Save mix": the mix playing is kept, with its lists in their order, and Home shows it.
+    ui.on_save_mix({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let saved = {
+                let mut guard = state.lock().unwrap();
+                if !mixing(&guard) {
+                    return;
+                }
+                let keys: Vec<&str> = guard.mix.iter().map(|source| source.key.as_str()).collect();
+                if guard.saved_mixes.iter().any(|saved| saved.same_lists(&keys)) {
+                    None
+                } else {
+                    let titles: Vec<&str> = guard.mix.iter().map(|source| source.title.as_str()).collect();
+                    let saved = saved_mixes::SavedMix {
+                        uri: format!("{}{}", saved_mixes::SAVED_MIX_PREFIX, history::now_ms()),
+                        name: saved_mixes::name_for(&titles),
+                        sources: guard
+                            .mix
+                            .iter()
+                            .map(|source| saved_mixes::SavedSource {
+                                key: source.key.clone(),
+                                title: source.title.clone(),
+                                songs: source.songs.clone(),
+                                picture: mix_source_picture(&guard, source),
+                            })
+                            .collect(),
+                    };
+                    guard.saved_mixes.insert(0, saved.clone());
+                    Some((saved, saved_mixes::save(&guard.saved_mixes)))
+                }
+            };
+            match saved {
+                None => show_toast(&ui, "This mix is already saved", false),
+                Some((_, Err(error))) => {
+                    append_log(&ui, &format!("Couldn't save the mix: {error}"));
+                    show_toast(&ui, "Couldn't save the mix", true);
+                }
+                Some((saved, Ok(()))) => {
+                    show_toast(&ui, "Mix saved. It's on Home", false);
+                    show_saved_mixes(&ui, &state);
+                    make_saved_mix_art(ui_weak.clone(), &runtime, &state, saved);
+                }
+            }
+        }
+    });
+    ui.on_home_card_saved(|section, card| home_card_at(section, card).is_some_and(|(card, _)| card.uri.starts_with(saved_mixes::SAVED_MIX_PREFIX)));
+    ui.on_delete_saved_mix({
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move |section, card| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some((card, _)) = home_card_at(section, card) else { return };
+            let result = {
+                let mut guard = state.lock().unwrap();
+                let Some(at) = guard.saved_mixes.iter().position(|saved| saved.uri == card.uri) else { return };
+                let gone = guard.saved_mixes.remove(at);
+                if let Ok(path) = gone.art_path() {
+                    let _ = std::fs::remove_file(path);
+                }
+                saved_mixes::save(&guard.saved_mixes)
+            };
+            if let Err(error) = result {
+                append_log(&ui, &format!("Couldn't save the change to the saved mixes: {error}"));
+            }
+            show_saved_mixes(&ui, &state);
+            show_toast(&ui, "Saved mix deleted", false);
+        }
+    });
     ui.on_remove_mix_source({
         let runtime = Arc::clone(&runtime);
         let state = Arc::clone(&state);
@@ -4467,6 +4733,32 @@ fn apply_playlist_rows(
     ui.set_playlist_titles(ModelRc::from(Rc::new(VecModel::from(titles))));
     ui.set_playlist_subtitles(ModelRc::from(Rc::new(VecModel::from(subtitles))));
     ui.set_playlist_images(ModelRc::from(Rc::new(VecModel::from(images))));
+    filter_library(ui);
+}
+
+/// Which playlists in the library column match what's being looked for there, by name.
+fn filter_library(ui: &AppWindow) {
+    let wanted = ui.get_library_filter().trim().to_lowercase();
+    if wanted.is_empty() {
+        ui.set_library_slots(Default::default());
+        ui.set_library_none(false);
+        return;
+    }
+    let mut next = 0;
+    let slots = ui
+        .get_playlist_titles()
+        .iter()
+        .map(|title| {
+            if title.to_lowercase().contains(&wanted) {
+                next += 1;
+                next - 1
+            } else {
+                -1
+            }
+        })
+        .collect::<Vec<i32>>();
+    ui.set_library_none(next == 0);
+    ui.set_library_slots(ModelRc::from(Rc::new(VecModel::from(slots))));
 }
 
 /// Tracks currently shown in the main table. Lives on the UI thread because
@@ -4571,10 +4863,18 @@ type DetailPage = (String, &'static str, Vec<FullTrack>, Option<PathBuf>, Artist
 struct ArtistExtras {
     releases: Vec<home::Release>,
     similar: Vec<home::Similar>,
+    /// On a search's page: the artists found, shown first, and the playlists found, shown
+    /// last in the similar artists' place.
+    found_artists: Vec<home::Similar>,
+    playlists: Vec<home::HomeCard>,
+    /// Who each of a search's albums is by, shown under its name.
+    release_by: Vec<String>,
 }
 
 /// How many of an artist's songs their page starts with. "Show all" brings the rest.
 const ARTIST_TOP_SONGS: usize = 7;
+/// A search's page starts with fewer, so the artists and albums found show without scrolling.
+const SEARCH_TOP_SONGS: usize = 5;
 
 thread_local! {
     /// The releases and artists on the artist page that is open, as its cards are numbered.
@@ -4595,25 +4895,39 @@ fn show_artist_extras(ui: &AppWindow, extras: ArtistExtras) {
         extras
             .releases
             .iter()
-            .map(|release| {
+            .enumerate()
+            .map(|(index, release)| {
                 let year = release.album.release_date.as_deref().map(|date| &date[..date.len().min(4)]).unwrap_or_default();
-                let subtitle = if year.is_empty() { release.kind.to_string() } else { format!("{year} • {}", release.kind) };
+                // A search's albums say whose they are, an artist's own what kind they are.
+                let kind = extras.release_by.get(index).filter(|by| !by.is_empty()).map_or(release.kind, String::as_str);
+                let subtitle = if year.is_empty() { kind.to_string() } else { format!("{year} • {kind}") };
                 card(&release.album.name, subtitle, false)
             })
             .collect::<Vec<_>>(),
     ));
-    let similar = Rc::new(VecModel::from(extras.similar.iter().map(|other| card(&other.artist.name, "Artist".to_string(), true)).collect::<Vec<_>>()));
+    // The last row is a search's playlists, or the artists like this one.
+    let similar = Rc::new(VecModel::from(if extras.playlists.is_empty() {
+        extras.similar.iter().map(|other| card(&other.artist.name, "Artist".to_string(), true)).collect::<Vec<_>>()
+    } else {
+        extras.playlists.iter().map(|playlist| card(&playlist.title, playlist.subtitle.clone(), false)).collect::<Vec<_>>()
+    }));
+    let found = Rc::new(VecModel::from(extras.found_artists.iter().map(|other| card(&other.artist.name, "Artist".to_string(), true)).collect::<Vec<_>>()));
     ui.set_artist_albums(ModelRc::from(releases.clone()));
     ui.set_artist_similar(ModelRc::from(similar.clone()));
+    ui.set_artist_similar_title(if extras.playlists.is_empty() { "Similar artists" } else { "Playlists" }.into());
+    ui.set_found_artists(ModelRc::from(found.clone()));
     ui.set_artist_albums_open(false);
     let Some(handle) = RUNTIME_HANDLE.get() else { return };
     let wanted = extras
         .releases
         .iter()
         .enumerate()
-        .map(|(index, release)| (true, index, release.album.images.first().map(|image| image.url.clone())))
-        .chain(extras.similar.iter().enumerate().map(|(index, other)| (false, index, other.image_url.clone())));
-    for (is_release, index, url) in wanted {
+        .map(|(index, release)| (0usize, index, release.album.images.first().map(|image| image.url.clone())))
+        .chain(extras.similar.iter().enumerate().filter(|_| extras.playlists.is_empty()).map(|(index, other)| (1, index, other.image_url.clone())))
+        .chain(extras.playlists.iter().enumerate().map(|(index, playlist)| (1, index, playlist.image_url.clone())))
+        .chain(extras.found_artists.iter().enumerate().map(|(index, other)| (2, index, other.image_url.clone())))
+        .collect::<Vec<_>>();
+    for (slot, index, url) in wanted {
         let Some(url) = url else { continue };
         handle.spawn(async move {
             let pixels = async {
@@ -4631,7 +4945,7 @@ fn show_artist_extras(ui: &AppWindow, extras: ArtistExtras) {
                 }
                 ARTIST_CARDS.with(|cards| {
                     let cards = cards.borrow();
-                    let Some(model) = (if is_release { cards.0.as_ref() } else { cards.1.as_ref() }) else { return };
+                    let Some(model) = cards[slot].as_ref() else { return };
                     if let Some(mut row) = model.row_data(index) {
                         row.art = slint::Image::from_rgba8(pixels);
                         row.has_art = true;
@@ -4641,20 +4955,23 @@ fn show_artist_extras(ui: &AppWindow, extras: ArtistExtras) {
             });
         });
     }
-    ARTIST_CARDS.with(|cards| *cards.borrow_mut() = (Some(releases), Some(similar)));
+    ARTIST_CARDS.with(|cards| *cards.borrow_mut() = [Some(releases), Some(similar), Some(found)]);
 }
 
 thread_local! {
-    /// The cards on the artist page, so their pictures can be put in as they come.
-    static ARTIST_CARDS: RefCell<(Option<Rc<VecModel<HomeCard>>>, Option<Rc<VecModel<HomeCard>>>)> = const { RefCell::new((None, None)) };
+    /// The cards on the artist page (releases, the last row, a search's artists), so their
+    /// pictures can be put in as they come.
+    static ARTIST_CARDS: RefCell<[Option<Rc<VecModel<HomeCard>>>; 3]> = const { RefCell::new([None, None, None]) };
 }
 
-/// Folds an artist's songs to the best known, or opens them all again.
+/// Folds an artist's songs to the best known, or a search's to the first few, or opens them
+/// all again.
 fn fold_artist_songs(ui: &AppWindow, folded: bool) {
+    let top = if ui.get_track_view_kicker() == "Search results" { SEARCH_TOP_SONGS } else { ARTIST_TOP_SONGS };
     let long = TRACK_VIEW.with(|view| {
         let mut view = view.borrow_mut();
-        let long = view.source.len() > ARTIST_TOP_SONGS;
-        view.top_only = (folded && long).then_some(ARTIST_TOP_SONGS);
+        let long = view.source.len() > top;
+        view.top_only = (folded && long).then_some(top);
         long
     });
     ui.set_artist_songs_folded(folded && long);
@@ -4731,7 +5048,7 @@ async fn artist_page(
         Err(error) if songs.is_empty() => return Err(error),
         Err(_) => {}
     }
-    Ok((artist.name, "Artist", songs, photo, ArtistExtras { releases, similar }))
+    Ok((artist.name, "Artist", songs, photo, ArtistExtras { releases, similar, ..Default::default() }))
 }
 
 /// Recently played: Spotify's list and this PC's own, newest first.
@@ -5134,6 +5451,24 @@ async fn home_card_songs(
     state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
 ) -> Result<Vec<FullTrack>> {
+    // A saved mix is dealt anew from its lists each time, with a library playlist's songs
+    // as they are now when those are at hand.
+    if card.uri.starts_with(saved_mixes::SAVED_MIX_PREFIX) {
+        let mut guard = state.lock().unwrap();
+        let saved = guard.saved_mixes.iter().find(|saved| saved.uri == card.uri).cloned().ok_or_else(|| anyhow!("that mix isn't saved any more"))?;
+        let mut lists = saved.as_mix();
+        for list in &mut lists {
+            if let Some(songs) = guard.playlist_track_cache.get(&list.key).filter(|songs| !songs.is_empty()) {
+                list.songs = songs.clone();
+            }
+        }
+        let songs = mix::deal(&lists, None);
+        if songs.is_empty() {
+            return Err(anyhow!("no songs to show"));
+        }
+        guard.playlist_track_cache.insert(card.uri.clone(), songs.clone());
+        return Ok(songs);
+    }
     let (known, session) = {
         let guard = state.lock().unwrap();
         // A playlist in the library is fresh while it hasn't been edited since, as when it's
@@ -5211,6 +5546,8 @@ struct HomeSectionView {
 
 #[derive(Default)]
 struct HomeView {
+    /// The saved mixes' cards, which go into every Home that is shown.
+    saved: Vec<home::HomeCard>,
     sections: Vec<HomeSectionView>,
     model: Option<Rc<VecModel<HomeSection>>>,
     fetched_at: Option<Instant>,
@@ -5245,7 +5582,94 @@ fn library_index_of(card: &home::HomeCard, state: &StateMutex<AppState>) -> Opti
     }
 }
 
+/// The saved mixes as Home cards. One whose picture hasn't been made yet goes without.
+fn saved_mix_cards(guard: &AppState) -> Vec<home::HomeCard> {
+    guard
+        .saved_mixes
+        .iter()
+        .map(|saved| home::HomeCard {
+            title: saved.name.clone(),
+            subtitle: "Saved mix".to_string(),
+            uri: saved.uri.clone(),
+            image_url: saved.art_path().ok().filter(|path| path.is_file()).map(|path| path.to_string_lossy().to_string()),
+            kind: home::CardKind::Playlist,
+        })
+        .collect()
+}
+
+/// Puts the saved mixes' row into Home's rows: after the shortcuts and the artists, before
+/// Spotify's own mixes. With none saved there is no row.
+fn with_saved_mixes(mut sections: Vec<home::HomeSection>, saved: Vec<home::HomeCard>) -> Vec<home::HomeSection> {
+    sections.retain(|section| section.title != saved_mixes::ROW_TITLE);
+    if !saved.is_empty() && !sections.is_empty() {
+        let at = sections.iter().position(|section| !section.tiles && section.title != home::ARTISTS_ROW).unwrap_or(sections.len());
+        sections.insert(at, home::HomeSection { title: saved_mixes::ROW_TITLE.to_string(), cards: saved, tiles: false });
+    }
+    sections
+}
+
+/// Shows the saved mixes as they are now, on a Home that is already there.
+fn show_saved_mixes(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
+    let cards = saved_mix_cards(&state.lock().unwrap());
+    let sections: Vec<home::HomeSection> = HOME_VIEW.with(|view| {
+        let mut view = view.borrow_mut();
+        view.saved = cards;
+        view.sections.iter().map(|section| section.data.clone()).collect()
+    });
+    if !sections.is_empty() {
+        ui.invoke_close_home_card_menu();
+        show_home_sections(ui, sections);
+    }
+}
+
+/// Makes a saved mix's picture from its first lists' pictures, then shows it on Home.
+fn make_saved_mix_art(ui_weak: slint::Weak<AppWindow>, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, saved: saved_mixes::SavedMix) {
+    let state = Arc::clone(state);
+    runtime.spawn(async move {
+        let mut paths = Vec::new();
+        for url in saved.sources.iter().filter_map(|source| source.picture.clone()).take(3) {
+            let path = if std::path::Path::new(&url).is_absolute() { Some(PathBuf::from(&url)) } else { load_album_art(&url).await.ok() };
+            paths.extend(path);
+        }
+        let made = tokio::task::spawn_blocking(move || -> Result<()> {
+            let pictures: Vec<image::RgbaImage> = paths.iter().filter_map(|path| Some(image::load_from_memory(&std::fs::read(path).ok()?).ok()?.into_rgba8())).collect();
+            if pictures.is_empty() {
+                return Err(anyhow!("none of its lists has a picture"));
+            }
+            let path = saved.art_path()?;
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            saved_mixes::triangle(&pictures, saved_mixes::ART_SIZE).save(&path)?;
+            Ok(())
+        })
+        .await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            match made {
+                Ok(Ok(())) => show_saved_mixes(&ui, &state),
+                Ok(Err(error)) => append_log(&ui, &format!("A saved mix has no picture: {error}")),
+                Err(error) => append_log(&ui, &format!("A saved mix has no picture: {error}")),
+            }
+        });
+    });
+}
+
+/// A picture for one of a mix's lists: a library playlist's cover, a Home card's picture
+/// (an artist's photo), or else the cover of its first song.
+fn mix_source_picture(guard: &AppState, source: &mix::MixSource) -> Option<String> {
+    let cover = guard.config.library_snapshot.playlists.iter().find(|playlist| playlist.uri == source.key).and_then(|playlist| playlist.image_url.clone());
+    let card = || {
+        HOME_VIEW.with(|view| {
+            view.borrow().sections.iter().flat_map(|section| &section.data.cards).find(|card| card.uri == source.key).and_then(|card| card.image_url.clone())
+        })
+    };
+    let first_song = || source.songs.first().and_then(|song| song.album.images.first()).map(|image| image.url.clone());
+    cover.or_else(card).or_else(first_song)
+}
+
 fn show_home_sections(ui: &AppWindow, sections: Vec<home::HomeSection>) {
+    let sections = with_saved_mixes(sections, HOME_VIEW.with(|view| view.borrow().saved.clone()));
     // A reload keeps the covers already on screen and the rows already opened, so nothing
     // goes blank or folds shut while the same page comes back.
     let (old_covers, old_expanded) = HOME_VIEW.with(|view| {
@@ -5568,7 +5992,12 @@ fn apply_track_filter(ui: &AppWindow) {
         (rows, view.generation, missing)
     });
     ui.set_tracks_have_album(rows.iter().any(|row| !row.album.is_empty()));
-    if !rows.is_empty() {
+    // A search that found no songs still has its artists, albums and playlists to show.
+    let extras_only = rows.is_empty() && ui.get_artist_overview() && ARTIST_VIEW.with(|view| {
+        let extras = &view.borrow().1;
+        !(extras.found_artists.is_empty() && extras.releases.is_empty() && extras.playlists.is_empty() && extras.similar.is_empty())
+    });
+    if !rows.is_empty() || extras_only {
         // An empty last row lets the final songs scroll clear of the player bar.
         rows.push(TrackItem { source_index: -1, ..Default::default() });
     }
@@ -5938,7 +6367,35 @@ async fn check_for_update(ui_weak: slint::Weak<AppWindow>, http: reqwest::Client
     answered
 }
 
+/// A song just taken out of Liked Songs: which, where it was in the list and when it was
+/// first liked, as far as those are known.
+struct UnlikedSong {
+    song: FullTrack,
+    place: Option<usize>,
+    added_at: Option<String>,
+    session: u64,
+}
+
+thread_local! {
+    /// The song the toast is offering to put back.
+    static UNLIKED: RefCell<Option<UnlikedSong>> = const { RefCell::new(None) };
+}
+
+/// Where a song is in Liked Songs, as far as the list has been read.
+fn liked_place(guard: &AppState, uri: &str) -> Option<usize> {
+    guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI)?.iter().position(|song| song.uri == uri)
+}
+
+/// Says a song has left Liked Songs, with "Undo" beside it for a few seconds.
+fn offer_undo(ui: &AppWindow, unliked: UnlikedSong) {
+    UNLIKED.with(|kept| *kept.borrow_mut() = Some(unliked));
+    show_toast(ui, "Removed from Liked Songs", false);
+    ui.set_toast_action("Undo".into());
+}
+
 fn show_toast(ui: &AppWindow, message: &str, is_error: bool) {
+    // Only the toast that offers it can undo.
+    ui.set_toast_action("".into());
     let seq = TOAST_SEQ.with(|seq| {
         let mut seq = seq.borrow_mut();
         *seq += 1;
@@ -5948,7 +6405,7 @@ fn show_toast(ui: &AppWindow, message: &str, is_error: bool) {
     ui.set_toast_error(is_error);
     ui.set_toast_visible(true);
     let ui_weak = ui.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(if is_error { 4_500 } else { 2_400 }), move || {
+    slint::Timer::single_shot(Duration::from_millis(if is_error || message == "Removed from Liked Songs" { 4_500 } else { 2_400 }), move || {
         if TOAST_SEQ.with(|current| *current.borrow()) != seq {
             return;
         }
@@ -6806,6 +7263,7 @@ fn set_now_playing_from_track(
     track: &FullTrack,
     update: NowPlayingUpdate,
 ) {
+    show_playing_from(ui, &state.lock().unwrap());
     let visible_index = {
         let mut guard = state.lock().unwrap();
         let visible_index = guard
