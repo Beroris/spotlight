@@ -2496,6 +2496,9 @@ fn bind_callbacks(
         }
     });
 
+    // Sleep leaves this PC's player on a dead connection and Spotify's last word stale.
+    runtime.spawn(watch_for_wake(ui.as_weak(), Arc::clone(&state), spotify_api.clone()));
+
     let ui_weak = ui.as_weak();
     ui.on_activate_device({
         let runtime = Arc::clone(&runtime);
@@ -8342,10 +8345,74 @@ fn local_start_sent() -> std::sync::MutexGuard<'static, Option<Instant>> {
 
 /// Notes in the log how long this PC took to begin playing what it was last told to start.
 fn note_local_start_played() {
+    asked_of_this_player().take();
     let sent = local_start_sent().take();
     if let Some(sent) = sent {
         file_log(&format!("Start: this computer began playing after {} ms", sent.elapsed().as_millis()));
     }
+}
+
+/// Music this PC's player was asked for and hasn't begun, kept so it can be asked again of a
+/// new player. A player whose connection died while the computer slept, or while it sat idle,
+/// takes the command and then stops or stays silent: the song used to be lost with it, and
+/// only pressing play again (or reopening the app) got music.
+struct AskedOfThisPlayer {
+    sent: Instant,
+    start: Start,
+    /// What had been pressed when it was asked. Anything pressed since, a pause above all,
+    /// means it's no longer wanted.
+    pressed: (u64, u64, u64),
+    /// Asked a second time already. It isn't asked a third.
+    again: bool,
+}
+
+static ASKED_OF_THIS_PLAYER: Mutex<Option<AskedOfThisPlayer>> = Mutex::new(None);
+
+fn asked_of_this_player() -> std::sync::MutexGuard<'static, Option<AskedOfThisPlayer>> {
+    ASKED_OF_THIS_PLAYER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How long music asked of this PC's player is still worth asking for again.
+const ASK_AGAIN_WITHIN: Duration = Duration::from_secs(30);
+
+fn pressed_now(state: &Arc<StateMutex<AppState>>) -> (u64, u64, u64) {
+    let guard = state.lock().unwrap();
+    (guard.device_switch_generation, guard.track_start_generation, guard.pressed_generation)
+}
+
+/// The music this PC's player was asked for and never began, when it's still wanted: asked
+/// once, a moment ago, with nothing pressed since. Taken, so it's asked again only once.
+fn start_to_ask_again(state: &Arc<StateMutex<AppState>>, only_sent_at: Option<Instant>) -> Option<Start> {
+    let pressed = pressed_now(state);
+    let mut asked = asked_of_this_player();
+    let wanted = asked.as_ref().is_some_and(|asked| {
+        !asked.again
+            && asked.sent.elapsed() < ASK_AGAIN_WITHIN
+            && asked.pressed == pressed
+            && only_sent_at.is_none_or(|sent| sent == asked.sent)
+    });
+    if !wanted {
+        return None;
+    }
+    asked.take().map(|asked| asked.start)
+}
+
+/// Starts this PC's player afresh and asks it again for `start`. Boxed: it is reached from
+/// inside `start_here_attempt`, which it calls.
+fn ask_this_player_again(
+    ui_weak: slint::Weak<AppWindow>,
+    state: Arc<StateMutex<AppState>>,
+    start: Start,
+    why: &'static str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        file_log(&format!("Start: {why}, so its player is started afresh and asked again"));
+        *local_start_sent() = None;
+        clear_local_playback_engine(&state);
+        if let Err(error) = start_here_attempt(ui_weak, state, &start, true).await {
+            file_log(&format!("Start: asking again failed ({error})"));
+        }
+    })
 }
 
 /// Starts `start` on this PC's own player, which is started first if it isn't running. The
@@ -8353,9 +8420,14 @@ fn note_local_start_played() {
 /// there and back before the song began to load, and couldn't be done at all until Spotify
 /// listed this PC as a device, some seconds after Spotlight opens.
 async fn start_here(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>, start: &Start) -> Result<()> {
+    start_here_attempt(ui_weak, state, start, false).await
+}
+
+async fn start_here_attempt(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>, start: &Start, again: bool) -> Result<()> {
     /// Long enough for a song to load on a slow connection.
     const SHOULD_PLAY_WITHIN: Duration = Duration::from_secs(10);
     let mut retried = false;
+    let pressed = pressed_now(&state);
     loop {
         if !local_player_is_running(&state) {
             clear_local_playback_engine(&state);
@@ -8377,17 +8449,30 @@ async fn start_here(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppSt
             Ok(()) => {
                 // The player takes commands without answering, so one that never plays is
                 // said here: it would otherwise show nowhere.
+                *asked_of_this_player() = Some(AskedOfThisPlayer { sent, start: start.clone(), pressed, again });
+                let (ui_weak, state) = (ui_weak.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
                     tokio::time::sleep(SHOULD_PLAY_WITHIN).await;
-                    let mut pending = local_start_sent();
-                    if *pending == Some(sent) {
-                        *pending = None;
-                        drop(pending);
+                    let silent = {
+                        let mut pending = local_start_sent();
+                        let silent = *pending == Some(sent);
+                        if silent {
+                            *pending = None;
+                        }
+                        silent
+                    };
+                    if silent {
                         file_log(&format!("Start: this computer still isn't playing {} s after it was asked", SHOULD_PLAY_WITHIN.as_secs()));
+                        // A player that takes commands and plays nothing has lost its
+                        // connection without noticing yet.
+                        if let Some(start) = start_to_ask_again(&state, Some(sent)) {
+                            ask_this_player_again(ui_weak, state, start, "this computer stayed silent").await;
+                        }
                     }
                 });
             }
             Err(error) => {
+                *asked_of_this_player() = None;
                 *local_start_sent() = None;
                 file_log(&format!("Start: this computer didn't take it ({error})"));
             }
@@ -8683,6 +8768,13 @@ async fn other_device_to_start_on(state: &Arc<StateMutex<AppState>>, spotify_api
         // Spotify has said: for a moment after music starts here Spotify can still report
         // no device, and the next song would go to whichever device was last in use.
         if guard.local_is_active() {
+            return None;
+        }
+        // While Spotify has Spotlight wait, no other device can be told anything, nor asked
+        // what it plays. This PC's own player needs neither, so the music starts here rather
+        // than not at all.
+        if spotify::rate_limit_wait().is_some() {
+            file_log("Start: Spotify has asked Spotlight to wait, so other devices can't be reached");
             return None;
         }
         let just_asked = guard.playback_reported_at.is_some_and(|at| at.elapsed() < PLAYBACK_REPORT_FRESH);
@@ -10662,7 +10754,14 @@ async fn switch_playback_device(
     // What plays and what follows it, as Spotify has them now. The songs coming up are what
     // has to arrive on the other device too.
     let (playback_before, queue_before) = tokio::join!(spotify_api.current_playback(&token), spotify_api.queue(&token));
-    let playback_before = playback_before?;
+    // This PC can take the music without Spotify's word on it, from what the player bar shows.
+    let playback_before = match playback_before {
+        Err(error) if is_local_device => {
+            file_log(&format!("Device picked: Spotify didn't say what plays ({error})"));
+            return bar_song_to_this_player(ui_weak, state, device_id, None).await;
+        }
+        other => other?,
+    };
     let was_playing = playback_before.as_ref().map(|p| p.is_playing).unwrap_or(false);
     let list = playback_before.as_ref().and_then(|playback| moving_list(&state, playback, queue_before.ok(), played_here));
     file_log(&format!(
@@ -10700,6 +10799,14 @@ async fn switch_playback_device(
             }
             tokio::time::sleep(Duration::from_millis(600)).await;
             moved = spotify_api.transfer(&token, &device_id, false).await;
+        }
+        // Spotify couldn't hand the music over: there was none to hand, its own fault, or
+        // this PC's player isn't known to it yet. The player is given the song directly.
+        if let Err(error) = &moved {
+            if state.lock().unwrap().device_switch_generation == this_move.switch_generation {
+                file_log(&format!("Device picked: Spotify didn't move the music here ({error})"));
+                return bar_song_to_this_player(ui_weak, state, device_id, Some(was_playing)).await;
+            }
         }
     }
     moved?;
@@ -10741,6 +10848,120 @@ async fn switch_playback_device(
 
     begin_fast_playback_refresh(&state, Duration::from_secs(4));
     Ok(device_id)
+}
+
+/// This PC was picked and Spotify couldn't move the music to it, so its own player is given
+/// the song in the player bar and the songs after it, from where the bar has it. `playing` is
+/// whether music was playing, when Spotify said; else the bar's own word is taken. With no
+/// song in the bar there is nothing to move, and this PC is simply where music starts next.
+async fn bar_song_to_this_player(
+    ui_weak: slint::Weak<AppWindow>,
+    state: Arc<StateMutex<AppState>>,
+    device_id: String,
+    playing: Option<bool>,
+) -> Result<String> {
+    if !local_player_is_running(&state) {
+        clear_local_playback_engine(&state);
+        ensure_local_playback(Arc::clone(&state), ui_weak).await?;
+    }
+    let device_id = state.lock().unwrap().own_device_id().unwrap_or(device_id);
+    let queue = current_queue_tracks(&state).into_iter().map(|track| track.uri).collect::<Vec<_>>();
+    let (track, position, playing) = {
+        let guard = state.lock().unwrap();
+        (
+            guard.current_track_uri.clone(),
+            guard.playback_clock.displayed_progress_ms(),
+            playing.unwrap_or(guard.playback_clock.is_playing),
+        )
+    };
+    let Some(track) = track else {
+        file_log("Device picked: nothing to move, so music starts on this computer from now on");
+        return Ok(device_id);
+    };
+    let mut uris = vec![track];
+    uris.extend(queue);
+    file_log(&format!(
+        "Device picked: this computer's player is given the song and the {} after it itself, {}",
+        uris.len() - 1,
+        if playing { "playing" } else { "paused" },
+    ));
+    run_local_player_command(Arc::clone(&state), |engine| engine.start_songs(uris, position.max(0) as u32, playing))?;
+    begin_fast_playback_refresh(&state, Duration::from_secs(4));
+    Ok(device_id)
+}
+
+/// The clock running this far ahead of the app's own count of time means the computer slept.
+const SLEPT_AT_LEAST: Duration = Duration::from_secs(45);
+
+/// Notices the computer waking, by the clock having leapt between two looks, and puts the app
+/// back in step. A sleep leaves this PC's player on a connection that died in the meantime,
+/// which it can take over a minute to notice: it takes commands and plays nothing. Spotify's
+/// last word on which device has the music is hours old by then too, and on a Mac the app's
+/// own count of time stood still, so that word still read as fresh. Pressing play after a
+/// night's sleep went to a dead player or to a device that had long stopped, and only
+/// reopening the app helped.
+async fn watch_for_wake(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<AppState>>, spotify_api: spotify::SpotifyApi) {
+    const EVERY: Duration = Duration::from_secs(5);
+    let mut last = std::time::SystemTime::now();
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let now = std::time::SystemTime::now();
+        let gap = now.duration_since(last).unwrap_or_default();
+        last = now;
+        if gap < EVERY + SLEPT_AT_LEAST {
+            continue;
+        }
+        let playing_here = {
+            let mut guard = state.lock().unwrap();
+            let playing_here = guard.local_playing && guard.local_is_active();
+            guard.playback_reported_at = None;
+            // Devices that didn't answer before the sleep may answer now.
+            guard.unanswered_devices.clear();
+            if !playing_here {
+                // Whichever device had the music, or was last in use, is asked about anew
+                // below. Until Spotify names one, music starts on the computer in hand.
+                let own = guard.own_device_id();
+                if guard.active_device_id != own {
+                    guard.active_device_id = None;
+                }
+                if guard.preferred_device_id != own {
+                    guard.preferred_device_id = None;
+                }
+            }
+            playing_here
+        };
+        file_log(&format!(
+            "Woke after about {} min asleep{}",
+            gap.as_secs() / 60,
+            if playing_here { "" } else { ": this computer's player is started afresh" },
+        ));
+        if !playing_here {
+            match start_to_ask_again(&state, None) {
+                // Play was pressed in the first seconds after waking, and went to the old player.
+                Some(start) => ask_this_player_again(ui_weak.clone(), Arc::clone(&state), start, "the computer had just woken").await,
+                None => {
+                    clear_local_playback_engine(&state);
+                    // The network can take some seconds to come back.
+                    let mut delay = Duration::from_secs(1);
+                    for _ in 0..6 {
+                        if local_player_is_running(&state) {
+                            break; // A press of play started it meanwhile.
+                        }
+                        match start_local_playback(Arc::clone(&state), ui_weak.clone(), false).await {
+                            Ok(()) => break,
+                            Err(error) => {
+                                file_log(&format!("Woke: this computer's player didn't start yet ({error})"));
+                                tokio::time::sleep(delay).await;
+                                delay *= 2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        begin_fast_playback_refresh(&state, Duration::from_secs(6));
+        let _ = refresh_playback_only(ui_weak.clone(), Arc::clone(&state), spotify_api.clone()).await;
+    }
 }
 
 /// One pick of a device, told apart from whatever the user does next.
@@ -11321,6 +11542,14 @@ fn restart_local_player_when_it_stops(
         let _ = finished.await;
         if state.lock().unwrap().playback_engine_generation != engine_generation {
             return; // Stopped on purpose, by a restart or a sign-out.
+        }
+        // It stopped with music just asked of it and not begun: the usual end of a player
+        // whose connection died while the computer slept. A new one is asked at once.
+        if let Some(start) = start_to_ask_again(&state, None) {
+            ask_this_player_again(ui_weak.clone(), Arc::clone(&state), start, "this computer's player stopped as it was asked").await;
+            if local_player_is_running(&state) {
+                return;
+            }
         }
         let still_needed = |state: &Arc<StateMutex<AppState>>| {
             let guard = state.lock().unwrap();
