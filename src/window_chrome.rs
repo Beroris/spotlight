@@ -298,7 +298,7 @@ mod imp {
                 WM_CHAR, WM_CLOSE, WM_DEADCHAR, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
                 WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
                 WM_MOVING, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-                WM_WINDOWPOSCHANGED, WS_MAXIMIZEBOX,
+                WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WS_MAXIMIZEBOX, XBUTTON1,
             },
         },
     };
@@ -1305,6 +1305,13 @@ mod imp {
                 let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
                 update_ui(move |ui| ui.invoke_pointer_pressed(x, y));
                 DefSubclassProc(hwnd, message, wparam, lparam)
+            }
+            // The mouse's Back button. Slint only passes it to whatever is under the pointer.
+            WM_XBUTTONUP if (wparam >> 16) & 0xffff == XBUTTON1 as usize => {
+                // It still has to hear of the release, or it holds on to the mouse.
+                DefSubclassProc(hwnd, message, wparam, lparam);
+                update_ui(|ui| ui.invoke_step_back());
+                1
             }
             WM_LBUTTONDOWN => {
                 // Slint doesn't take focus away from a text box on outside clicks.

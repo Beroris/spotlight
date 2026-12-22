@@ -380,6 +380,10 @@ fn window_event(slint_window: &slint::Window, event: &WindowEvent) -> EventResul
                     slint_window.with_winit_window(|window| window.show_window_menu(at));
                     EventResult::PreventDefault
                 }
+                MouseButton::Back => {
+                    ui.invoke_step_back();
+                    EventResult::PreventDefault
+                }
                 _ => EventResult::Propagate,
             }
         }

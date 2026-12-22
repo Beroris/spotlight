@@ -131,6 +131,9 @@ struct AppState {
     unanswered_devices: HashMap<String, Unanswered>,
     available_device_ids: Vec<String>,
     available_device_names: Vec<String>,
+    /// The devices as the rows on screen have them: their ids and names. A click goes by these,
+    /// as the list above changes a moment before the rows do.
+    shown_devices: Vec<(String, String)>,
     playlist_uris: Vec<String>,
     playlist_track_hrefs: Vec<String>,
     playlist_track_counts: Vec<Option<u32>>,
@@ -146,6 +149,9 @@ struct AppState {
     saved_mixes: Vec<saved_mixes::SavedMix>,
     selected_playlist_uri: String,
     active_queue_playlist_uri: String,
+    /// A list played whole, and its songs in the order they were started in. Its page can deal
+    /// or fetch them anew meanwhile, and in shuffle they start part way in.
+    played_whole: Option<(String, Vec<FullTrack>)>,
     /// The lists shuffled together while `active_queue_playlist_uri` is the mix, the one that
     /// plays most first.
     mix: Vec<mix::MixSource>,
@@ -561,6 +567,7 @@ fn main() -> Result<()> {
         unanswered_devices: HashMap::new(),
         available_device_ids: Vec::new(),
         available_device_names: Vec::new(),
+        shown_devices: Vec::new(),
         playlist_uris: cached_playlist_uris,
         playlist_track_hrefs: cached_playlist_track_hrefs,
         playlist_track_counts: cached_playlist_track_counts,
@@ -571,6 +578,7 @@ fn main() -> Result<()> {
         saved_mixes: saved_mixes::load(),
         selected_playlist_uri: LIKED_SONGS_PLAYLIST_URI.to_string(),
         active_queue_playlist_uri: LIKED_SONGS_PLAYLIST_URI.to_string(),
+        played_whole: None,
         mix: Vec::new(),
         playing_source: None,
         detail_page: None,
@@ -1439,7 +1447,7 @@ fn apply_theme_to_ui(ui: &AppWindow) {
     theme.set_secondary_text(ink(if light { 190 } else { 200 }));
     // The faintest text still reads at about 4.5:1 on the plain background.
     theme.set_subtle_text(ink(if light { 160 } else { 158 }));
-    theme.set_muted_text(ink(if light { 140 } else { 128 }));
+    theme.set_muted_text(ink(if light { 150 } else { 128 }));
     theme.set_track_bg(ink(if light { 40 } else { 56 }));
     theme.set_control_fg(if light { rgb(18, 18, 20) } else { rgb(246, 246, 246) });
     theme.set_focus_ring(ink(if light { 70 } else { 60 }));
@@ -1925,6 +1933,7 @@ fn bind_callbacks(
                     guard.track_uris.clear();
                     guard.playlist_track_cache = HashMap::from([(LIKED_SONGS_PLAYLIST_URI.to_string(), Vec::new())]);
                     guard.playlist_cache_versions.clear();
+                    guard.played_whole = None;
                     guard.loaded.clear();
                     guard.selected_playlist_uri = LIKED_SONGS_PLAYLIST_URI.to_string();
                     // Nor its Next up.
@@ -1949,6 +1958,20 @@ fn bind_callbacks(
                     guard.preferred_device_id = None;
                 }
                 forget_home(&ui);
+                forget_trail(&ui);
+                // Nor what it played: the right column's list and Your year.
+                RECENT_ASKS.fetch_add(1, Ordering::Relaxed);
+                YEAR_ASKS.fetch_add(1, Ordering::Relaxed);
+                // Covers still on their way paint it again, unless there is nothing to paint.
+                *YEAR_SHOWN.lock().unwrap() = None;
+                paint_recent_rows(&ui, &state);
+                ui.set_recent_shown(false);
+                ui.set_year_open(false);
+                ui.set_year_ready(false);
+                ui.set_year_choices(ModelRc::default());
+                ui.set_year_choice(0);
+                UNDO.with(|undo| undo.borrow_mut().take());
+                ui.set_toast_visible(false);
                 clear_now_playing(&ui, &state);
                 left_off::forget();
                 ui.set_connection_status("Signed out".into());
@@ -2296,6 +2319,8 @@ fn bind_callbacks(
             if index < 0 {
                 return;
             }
+            // By its link from here on: the library can change its order while the songs load.
+            let Some(list) = library_key(&state.lock().unwrap(), index) else { return };
             let generation = {
                 let mut guard = state.lock().unwrap();
                 guard.track_view_generation = guard.track_view_generation.wrapping_add(1);
@@ -2305,18 +2330,25 @@ fn bind_callbacks(
                 guard.track_view_generation
             };
             if let Some(ui) = ui_weak.upgrade() {
+                arrive_at(&ui, Place::List(list.clone()));
                 ui.set_track_view_loading(true);
+                ui.set_track_view_trouble("".into());
                 show_tracks(&ui, Vec::new());
             }
             let ui_weak = ui_weak.clone();
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
             runtime.spawn(async move {
-                if let Err(error) = populate_tracks_for_playlist(index as usize, generation, ui_weak.clone(), state, spotify_api).await {
+                if let Err(error) = populate_tracks_for_playlist(list, generation, ui_weak.clone(), Arc::clone(&state), spotify_api).await {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_weak.upgrade() {
+                            write_log(&ui, &format!("Playlist tracks failed to load: {error}"));
+                            // Another page may be open by now.
+                            if state.lock().unwrap().track_view_generation != generation {
+                                return;
+                            }
                             ui.set_track_view_loading(false);
-                            append_log(&ui, &format!("Playlist tracks failed to load: {error}"));
+                            ui.set_track_view_trouble(list_trouble().into());
                         }
                     });
                 }
@@ -2350,18 +2382,19 @@ fn bind_callbacks(
                             playlist.track_count.map(|count| format!("{count} songs")).unwrap_or_else(|| "Playlist".to_string()),
                         )
                     }));
-                for (index, (name, subtitle)) in names.enumerate() {
-                    if name.to_lowercase().contains(&needle) {
-                        suggestions.push(SearchSuggestion {
-                            title: name.into(),
-                            subtitle: subtitle.into(),
-                            index: index as i32,
-                            art: images.row_data(index).unwrap_or_default(),
-                        });
-                        if suggestions.len() >= 6 {
-                            break;
-                        }
-                    }
+                let mut found = names
+                    .enumerate()
+                    .filter_map(|(index, (name, subtitle))| name_match(&name, &needle).map(|rank| (rank, index, name, subtitle)))
+                    .collect::<Vec<_>>();
+                // Equally good ones stay in the library's order.
+                found.sort_by_key(|(rank, index, ..)| (*rank, *index));
+                for (_, index, name, subtitle) in found.into_iter().take(6) {
+                    suggestions.push(SearchSuggestion {
+                        title: name.into(),
+                        subtitle: subtitle.into(),
+                        index: index as i32,
+                        art: images.row_data(index).unwrap_or_default(),
+                    });
                 }
             }
             ui.set_search_suggestions(ModelRc::from(Rc::new(VecModel::from(suggestions))));
@@ -2373,12 +2406,27 @@ fn bind_callbacks(
         let runtime = Arc::clone(&runtime);
         let state = Arc::clone(&state);
         let spotify_api = spotify_api.clone();
+        // Only the last time asked says how it went.
+        let asked = Arc::new(AtomicU64::new(0));
         move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_devices_state("looking".into());
+            }
+            let asked = Arc::clone(&asked);
+            let this = asked.fetch_add(1, Ordering::Relaxed) + 1;
             let ui_weak = ui_weak.clone();
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
             runtime.spawn(async move {
-                let _ = refresh_everything(ui_weak, state, spotify_api, false, true, false).await;
+                let result = refresh_everything(ui_weak.clone(), state, spotify_api, false, true, false).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if asked.load(Ordering::Relaxed) != this {
+                        return;
+                    }
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_devices_state(if result.is_ok() { "none" } else { "failed" }.into());
+                    }
+                });
             });
         }
     });
@@ -2390,11 +2438,8 @@ fn bind_callbacks(
         let spotify_api = spotify_api.clone();
         move |query| {
             let query = query.trim().to_string();
-            if query.len() < 2 {
-                if let Some(ui) = ui_weak.upgrade() {
-                    append_log(&ui, "Search needs at least 2 characters.");
-                }
-                return;
+            if query.is_empty() {
+                return false;
             }
 
             let ui_weak = ui_weak.clone();
@@ -2402,36 +2447,45 @@ fn bind_callbacks(
             let spotify_api = spotify_api.clone();
             let generation = {
                 let mut guard = state.lock().unwrap();
+                // Nothing may act on the previous list while this loads.
+                guard.selected_playlist_uri.clear();
+                guard.track_uris.clear();
                 guard.track_view_generation = guard.track_view_generation.wrapping_add(1);
                 guard.track_view_generation
             };
-            if let Some(ui) = ui_weak.upgrade() { ui.set_track_view_loading(true); }
+            if let Some(ui) = ui_weak.upgrade() {
+                arrive_at(&ui, Place::Search(query.clone()));
+                ui.set_track_view_loading(true);
+                ui.set_track_view_trouble("".into());
+                ui.set_track_view_title(query.as_str().into());
+                ui.set_track_view_kicker("Search results".into());
+                ui.set_track_view_artists(ModelRc::default());
+                ui.set_track_view_has_art(false);
+                ui.set_track_view_meta("".into());
+                ui.set_selected_playlist_index(-1);
+                ui.set_selected_liked_song_index(-1);
+                show_tracks(&ui, Vec::new());
+                show_artist_extras(&ui, ArtistExtras::default());
+                show_mix(&ui, &state);
+            }
             runtime.spawn(async move {
-                let token = match current_token(&state).await {
-                    Ok(token) => token,
-                    Err(error) => {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_weak.upgrade() {
-                                ui.set_track_view_loading(false);
-                                append_log(&ui, &format!("Search failed: {error}"));
-                            }
-                        });
-                        return;
-                    }
-                };
-
-                let result = spotify_api.search_everything(&token, &query, "track,artist,album,playlist", 10).await;
+                let result = async {
+                    let token = current_token(&state).await?;
+                    spotify_api.search_everything(&token, &query, "track,artist,album,playlist", 10).await
+                }
+                .await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
                         if state.lock().unwrap().track_view_generation != generation {
                             return;
                         }
                         ui.set_track_view_loading(false);
-                        ui.set_search_failed(result.is_err());
+                        let failed = result.is_err();
                         let found = match result {
                             Ok(found) => found,
                             Err(error) => {
-                                append_log(&ui, &format!("Search failed: {error}"));
+                                write_log(&ui, &format!("Search failed: {error}"));
+                                ui.set_track_view_trouble(list_trouble().into());
                                 spotify::Found::default()
                             }
                         };
@@ -2489,10 +2543,13 @@ fn bind_callbacks(
                         fold_artist_songs(&ui, true);
                         ui.set_selected_playlist_index(-1);
                         ui.set_selected_liked_song_index(-1);
-                        append_log(&ui, &format!("Search for \"{query}\" found {result_count} things."));
+                        if !failed {
+                            append_log(&ui, &format!("Search for \"{query}\" found {result_count} things."));
+                        }
                     }
                 });
             });
+            true
         }
     });
 
@@ -2510,12 +2567,10 @@ fn bind_callbacks(
             }
             let (token, device_id, device_name, is_local_device, generation, previous_device_id) = {
                 let mut guard = state.lock().unwrap();
-                let device_id = guard.available_device_ids.get(index as usize).cloned();
-                let device_name = guard
-                    .available_device_names
-                    .get(index as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "selected device".to_string());
+                let (device_id, device_name) = match guard.shown_devices.get(index as usize).cloned() {
+                    Some((id, name)) => (Some(id), name),
+                    None => (None, "selected device".to_string()),
+                };
                 let is_local_device = device_name == guard.config.device_name;
                 guard.device_switch_generation = guard.device_switch_generation.wrapping_add(1);
                 (
@@ -2710,14 +2765,21 @@ fn bind_callbacks(
     });
 
     // Artist and album links and Home's cards open as a list of songs, in the search view's place.
-    let open_detail = {
+    let load_detail = {
         let runtime = Arc::clone(&runtime);
         let state = Arc::clone(&state);
         let spotify_api = spotify_api.clone();
         let ui_weak = ui.as_weak();
-        move |source: DetailSource| {
+        move |ask: DetailAsk| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let uri = ui.get_current_track_uri().to_string();
+            arrive_at(&ui, Place::Detail(ask.clone()));
+            let DetailAsk { source, playing: uri, title, kicker } = ask;
+            {
+                // Nothing may act on the previous list, or fill it in again, while this loads.
+                let mut guard = state.lock().unwrap();
+                guard.selected_playlist_uri.clear();
+                guard.track_uris.clear();
+            }
 
             let generation = {
                 let mut guard = state.lock().unwrap();
@@ -2725,16 +2787,10 @@ fn bind_callbacks(
                 guard.track_view_generation
             };
             ui.set_track_view_loading(true);
+            ui.set_track_view_trouble("".into());
+            ui.set_track_view_artists(ModelRc::default());
             ui.set_track_view_has_art(false);
             // On screen at once, while the songs load.
-            let (title, kicker): (SharedString, &str) = match &source {
-                DetailSource::PlayingAlbum => (ui.get_track_album(), "Album"),
-                DetailSource::PlayingArtist(name) => (name.as_str().into(), "Artist"),
-                DetailSource::Card { card, .. } => (card.title.as_str().into(), card.kicker()),
-                DetailSource::Artist(artist) => (artist.name.as_str().into(), "Artist"),
-                DetailSource::Album(album) => (album.name.as_str().into(), "Album"),
-                DetailSource::Radio(song) => (format!("{} Radio", song.name).into(), "Radio"),
-            };
             ui.set_track_view_title(title);
             ui.set_track_view_kicker(kicker.into());
             ui.set_track_view_meta("".into());
@@ -2745,6 +2801,8 @@ fn bind_callbacks(
             // are known by what they are and their title, once it has come.
             let mix_key = match &source {
                 DetailSource::Card { card, .. } => Some(card.uri.clone()),
+                DetailSource::Artist(models::Artist { id: Some(id), .. }) => Some(format!("spotify:artist:{id}")),
+                DetailSource::Album(models::Album { id: Some(id), .. }) => Some(format!("spotify:album:{id}")),
                 _ => Some(String::new()),
             };
             let ui_weak = ui_weak.clone();
@@ -2774,6 +2832,10 @@ fn bind_callbacks(
                                     (generation, key, title.clone())
                                 });
                             }
+                            if kicker == "Album" {
+                                let names = album_artists(&tracks).into_iter().map(|artist| artist.name.into()).collect::<Vec<SharedString>>();
+                                ui.set_track_view_artists(ModelRc::from(Rc::new(VecModel::from(names))));
+                            }
                             show_tracks(&ui, tracks);
                             if kicker == "Artist" {
                                 ui.set_artist_overview(true);
@@ -2787,14 +2849,103 @@ fn bind_callbacks(
                             show_mix(&ui, &state);
                         }
                         Err(error) => {
-                            append_log(&ui, &format!("Couldn't open that page: {error}"));
-                            show_toast(&ui, "Couldn't open that page", true);
+                            write_log(&ui, &format!("Couldn't open that page: {error}"));
+                            ui.set_track_view_trouble(list_trouble().into());
+                            // Play mustn't start the songs of the page before.
+                            let mut guard = state.lock().unwrap();
+                            guard.selected_playlist_uri.clear();
+                            guard.track_uris.clear();
                         }
                     }
                 });
             });
         }
     };
+    let open_detail = {
+        let load_detail = load_detail.clone();
+        let ui_weak = ui.as_weak();
+        move |source: DetailSource| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let (title, kicker): (SharedString, &'static str) = match &source {
+                DetailSource::PlayingAlbum => (ui.get_track_album(), "Album"),
+                DetailSource::PlayingArtist(name) => (name.as_str().into(), "Artist"),
+                DetailSource::Card { card, .. } => (card.title.as_str().into(), card.kicker()),
+                DetailSource::Artist(artist) => (artist.name.as_str().into(), "Artist"),
+                DetailSource::Album(album) => (album.name.as_str().into(), "Album"),
+                DetailSource::Radio(song) => (format!("{} Radio", song.name).into(), "Radio"),
+            };
+            load_detail(DetailAsk { source, playing: ui.get_current_track_uri().to_string(), title, kicker });
+        }
+    };
+    ui.on_retry_detail({
+        let load_detail = load_detail.clone();
+        move || {
+            if let Some(Place::Detail(ask)) = TRAIL.with(|trail| trail.borrow().here.clone()) {
+                load_detail(ask_again(ask));
+            }
+        }
+    });
+    ui.on_back_wanted({
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let left = TRAIL.with(|trail| trail.borrow().here.clone());
+            loop {
+                let place = TRAIL.with(|trail| trail.borrow_mut().back());
+                // With the page between them gone, the one before can be the one being left.
+                if place.is_some() && place == left {
+                    continue;
+                }
+                match place {
+                    None => {
+                        // Out of pages, so Home is the first one again.
+                        TRAIL.with(|trail| trail.borrow_mut().here = Some(Place::Home));
+                        ui.invoke_open_home();
+                    }
+                    Some(Place::Home) => ui.invoke_open_home(),
+                    Some(Place::List(uri)) => {
+                        let index = library_row(&state.lock().unwrap(), &uri);
+                        // A playlist that has left the library since is passed over.
+                        let Some(index) = index else { continue };
+                        ui.invoke_open_playlist(index);
+                    }
+                    Some(Place::Search(query)) => {
+                        ui.set_search_query(query.into());
+                        ui.invoke_search_changed(ui.get_search_query());
+                        ui.invoke_run_search();
+                    }
+                    Some(Place::Detail(ask)) => {
+                        // As is a mix that has been deleted.
+                        if let DetailSource::Card { card, .. } = &ask.source {
+                            let mix = card.uri.starts_with(saved_mixes::SAVED_MIX_PREFIX);
+                            if mix && !state.lock().unwrap().saved_mixes.iter().any(|saved| saved.uri == card.uri) {
+                                continue;
+                            }
+                        }
+                        ui.invoke_leave_for_detail();
+                        ui.invoke_clear_search();
+                        load_detail(ask_again(ask));
+                    }
+                }
+                break;
+            }
+            ui.set_can_go_back(TRAIL.with(|trail| !trail.borrow().before.is_empty()));
+        }
+    });
+    ui.on_open_view_artist({
+        let open_detail = open_detail.clone();
+        let state = Arc::clone(&state);
+        move |name| {
+            let artist = {
+                let guard = state.lock().unwrap();
+                guard.playlist_track_cache.get(SEARCH_RESULTS_URI).and_then(|songs| album_artists(songs).into_iter().find(|artist| artist.name == name.as_str()))
+            };
+            if let Some(artist) = artist {
+                open_detail(DetailSource::Artist(artist));
+            }
+        }
+    });
     ui.on_open_album({
         let open_detail = open_detail.clone();
         move || open_detail(DetailSource::PlayingAlbum)
@@ -2949,7 +3100,7 @@ fn bind_callbacks(
                 return;
             }
             note_playing_source(&state, None);
-            play_from_list(&ui_weak, &runtime, &state, &spotify_api, RECENT_URI.to_string(), index, false);
+            play_from_list(&ui_weak, &runtime, &state, &spotify_api, RECENT_URI.to_string(), index, PlayFrom::Elsewhere);
         }
     });
     ui.on_now_playing_changed({
@@ -2978,10 +3129,21 @@ fn bind_callbacks(
         let ui_weak = ui.as_weak();
         move |index| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            let queue = current_queue_tracks(&state);
             let guard = state.lock().unwrap();
-            let song = guard.playlist_track_cache.get(&guard.selected_playlist_uri).and_then(|songs| songs.get(index.max(0) as usize));
+            let list = ui.get_track_context_list();
+            let song = match list {
+                0 => guard.playlist_track_cache.get(&guard.selected_playlist_uri).and_then(|songs| songs.get(index.max(0) as usize)),
+                _ => side_song(&guard, &queue, list, index),
+            };
+            // While a song ending slides the rows up, Next up is already a row ahead of them.
+            let song = song.filter(|song| list != 1 || guard.queue_painted_uris.get(index.max(0) as usize) == Some(&song.uri));
+            if list != 0 {
+                ui.set_track_context_uri(song.map_or("", |song| song.uri.as_str()).into());
+                ui.set_track_context_title(song.map_or("", |song| song.name.as_str()).into());
+            }
             let liked = song.is_some_and(|song| {
-                guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI
+                (list == 0 && guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
                     || guard.config.library_snapshot.liked_songs.iter().any(|liked| liked.uri == song.uri)
             });
             let has_album = song.is_some_and(|song| song.album.id.is_some());
@@ -2997,11 +3159,7 @@ fn bind_callbacks(
         let ui_weak = ui.as_weak();
         move |action, index| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let song = {
-                let guard = state.lock().unwrap();
-                guard.playlist_track_cache.get(&guard.selected_playlist_uri).and_then(|songs| songs.get(index.max(0) as usize)).cloned()
-            };
-            let Some(song) = song else { return };
+            let Some(song) = menu_song(&ui, &state, index) else { return };
             match action.as_str() {
                 "artist" => {
                     if let Some(artist) = song.artists.first() {
@@ -3057,7 +3215,7 @@ fn bind_callbacks(
                                     if liked {
                                         show_toast(&ui, "Added to Liked Songs", false);
                                     } else {
-                                        offer_undo(&ui, UnlikedSong { song: song.clone(), place, added_at, session });
+                                        offer_undo(&ui, "Removed from Liked Songs", Undo::Unliked(UnlikedSong { song: song.clone(), place, added_at, session }));
                                     }
                                     let liked_songs = {
                                         let guard = state.lock().unwrap();
@@ -3144,6 +3302,7 @@ fn bind_callbacks(
                 guard.track_view_generation = guard.track_view_generation.wrapping_add(1);
             }
             if let Some(ui) = ui_weak.upgrade() {
+                arrive_at(&ui, Place::Home);
                 ui.set_track_view_loading(false);
             }
             let stale = HOME_VIEW.with(|view| view.borrow().fetched_at.is_none_or(|at| at.elapsed() > HOME_MAX_AGE));
@@ -3285,7 +3444,40 @@ fn bind_callbacks(
         move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_toast_visible(false);
-            let Some(unliked) = UNLIKED.with(|unliked| unliked.borrow_mut().take()) else { return };
+            let unliked = match UNDO.with(|undo| undo.borrow_mut().take()) {
+                Some(Undo::Unliked(unliked)) => unliked,
+                Some(Undo::Cleared { rows, moment }) => {
+                    // Only while the rows are as Clear left them, behind the same music.
+                    let untouched = {
+                        let guard = state.lock().unwrap();
+                        QueueMoment::now(&guard) == moment && guard.queue_override_tracks.is_empty()
+                    };
+                    if untouched {
+                        let _ = edit_queue(&ui, &state, |tracks, _| *tracks = rows);
+                    } else {
+                        show_toast(&ui, "Next up has changed since", false);
+                    }
+                    return;
+                }
+                Some(Undo::DeletedMix { mix, place, art }) => {
+                    let saved = {
+                        let mut guard = state.lock().unwrap();
+                        let place = place.min(guard.saved_mixes.len());
+                        guard.saved_mixes.insert(place, mix.clone());
+                        saved_mixes::save(&guard.saved_mixes)
+                    };
+                    if let Err(error) = saved {
+                        write_log(&ui, &format!("Couldn't save the mix put back: {error}"));
+                        show_toast(&ui, "The mix is back, but couldn't be saved", true);
+                    }
+                    if let (Some(art), Ok(path)) = (art, mix.art_path()) {
+                        let _ = std::fs::write(path, art);
+                    }
+                    show_saved_mixes(&ui, &state);
+                    return;
+                }
+                None => return,
+            };
             let ui_weak = ui_weak.clone();
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
@@ -3428,7 +3620,7 @@ fn bind_callbacks(
                     match result {
                         Ok(_) => {
                             match gone {
-                                Some((song, place)) => offer_undo(&ui, UnlikedSong { song, place, added_at, session }),
+                                Some((song, place)) => offer_undo(&ui, "Removed from Liked Songs", Undo::Unliked(UnlikedSong { song, place, added_at, session })),
                                 None => show_toast(&ui, if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }, false),
                             }
                             let liked_tracks = {
@@ -3543,21 +3735,25 @@ fn bind_callbacks(
             let Some(selected) = queue.get(index).cloned() else {
                 return;
             };
+            music_asked_for();
             let queue_uris = queue.iter().map(|track| track.uri.clone()).collect::<Vec<_>>();
+            let shuffled = ui_weak.upgrade().is_some_and(|ui| ui.get_shuffle_enabled());
             let generation = {
                 let mut guard = state.lock().unwrap();
-                let source = guard
-                    .playlist_track_cache
-                    .get(&guard.active_queue_playlist_uri)
-                    .map(|tracks| tracks.iter().map(|track| track.uri.clone()).collect::<Vec<_>>())
-                    .unwrap_or_default();
+                let source = track_uris(list_as_played(&guard));
                 guard.queue_override_tracks = queue[index + 1..].to_vec();
                 guard.queue_override_active = true;
                 guard.track_start_generation = guard.track_start_generation.wrapping_add(1);
-                (guard.track_start_generation, source)
+                // Rows moved or taken out by hand don't come round again behind the others.
+                let edit = guard.queue_edit.as_ref().filter(|edit| edit.left_these(&queue_uris));
+                let ended_with = edit.map(|edit| edit.ended_with.clone());
+                // In shuffle a song taken out can be further on in the list's own order.
+                let taken_out = edit.map(|edit| edit.taken_out.clone()).unwrap_or_default();
+                let source = if shuffled { source.into_iter().filter(|uri| !taken_out.contains(uri) || ended_with.as_ref() == Some(uri)).collect() } else { source };
+                (guard.track_start_generation, source, ended_with)
             };
-            let (generation, source) = generation;
-            let uris = uris_from_queue_click(&queue_uris, index, &source);
+            let (generation, source, ended_with) = generation;
+            let uris = uris_from_queue_click(&queue_uris, index, &source, ended_with.as_deref(), shuffled);
             remember_last_track_uri(&state, current_session(&state), &selected.uri);
             if let Some(ui) = ui_weak.upgrade() {
                 set_now_playing_from_track(&ui, &state, &selected, NowPlayingUpdate::Optimistic);
@@ -3598,7 +3794,12 @@ fn bind_callbacks(
         let state = Arc::clone(&state);
         move || {
             if let Some(ui) = ui_weak.upgrade() {
-                edit_queue(&ui, &state, |tracks, _| tracks.clear());
+                let mut rows = Vec::new();
+                let taken = edit_queue(&ui, &state, |tracks, _| rows = std::mem::take(tracks));
+                if taken && !rows.is_empty() {
+                    let moment = QueueMoment::now(&state.lock().unwrap());
+                    offer_undo(&ui, "Next up cleared", Undo::Cleared { rows, moment });
+                }
             }
         }
     });
@@ -3689,6 +3890,14 @@ fn library_key(guard: &AppState, index: i32) -> Option<String> {
     }
 }
 
+/// Where a list is in the library now. The other way round from `library_key`.
+fn library_row(guard: &AppState, uri: &str) -> Option<i32> {
+    if uri == LIKED_SONGS_PLAYLIST_URI {
+        return Some(0);
+    }
+    guard.playlist_uris.iter().position(|kept| kept == uri).map(|at| at as i32 + 1)
+}
+
 /// Shows the lists in the mix under Next up, and whether the page open is one of them.
 fn show_mix(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let (titles, page_mixable, page_in_mix, library_page_in_mix) = {
@@ -3770,6 +3979,7 @@ fn move_mix_source(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<StateMute
 
 /// Deals the mix's songs anew and plays them, carrying on from `keep` if given.
 fn play_mix(ui: &AppWindow, runtime: &Arc<Runtime>, state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::SpotifyApi, keep: Option<FullTrack>) {
+    music_asked_for();
     let position_ms = if keep.is_some() { ui.get_progress_ms().max(0) } else { 0 };
     let songs = {
         let mut guard = state.lock().unwrap();
@@ -3841,13 +4051,14 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMut
             if index < 0 {
                 return;
             }
+            let Some(list) = library_key(&state.lock().unwrap(), index) else { return };
             let session = state.lock().unwrap().session;
             let ui_weak = ui_weak.clone();
             let player_runtime = Arc::clone(&runtime);
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
             runtime.spawn(async move {
-                let loaded = library_playlist_songs(index as usize, &state, &spotify_api).await;
+                let loaded = library_playlist_songs(list, &state, &spotify_api).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_weak.upgrade() else { return };
                     if state.lock().unwrap().session != session {
@@ -3877,15 +4088,15 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMut
         let spotify_api = spotify_api.clone();
         move |section, card| {
             let Some((chosen, _)) = home_card_at(section, card) else { return };
-            let library_index = library_index_of(&chosen, &state);
+            let library_list = library_index_of(&chosen, &state).and_then(|index| library_key(&state.lock().unwrap(), index));
             let session = state.lock().unwrap().session;
             let ui_weak = ui_weak.clone();
             let player_runtime = Arc::clone(&runtime);
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
             runtime.spawn(async move {
-                let loaded = match library_index {
-                    Some(index) => library_playlist_songs(index as usize, &state, &spotify_api).await.map(|_| ()),
+                let loaded = match library_list {
+                    Some(list) => library_playlist_songs(list, &state, &spotify_api).await.map(|_| ()),
                     None => home_card_songs(&chosen, &state, &spotify_api).await.map(|_| ()),
                 };
                 let _ = slint::invoke_from_event_loop(move || {
@@ -3911,6 +4122,29 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMut
     });
 
     let ui_weak = ui.as_weak();
+    ui.on_play_page({
+        let runtime = Arc::clone(&runtime);
+        let state = Arc::clone(&state);
+        let spotify_api = spotify_api.clone();
+        let ui_weak = ui.as_weak();
+        move || {
+            let source = {
+                let mut guard = state.lock().unwrap();
+                let source = detail_page_source(&guard).filter(|source| !source.songs.is_empty());
+                if let Some(source) = &source {
+                    // Under its own name, as another page's songs will take this page's place.
+                    // A playlist in the library has its songs there already.
+                    let library = guard.playlist_uris.contains(&source.key) && guard.playlist_track_cache.get(&source.key).is_some_and(|songs| !songs.is_empty());
+                    if !library {
+                        guard.playlist_track_cache.insert(source.key.clone(), source.songs.clone());
+                    }
+                }
+                source
+            };
+            let Some(source) = source else { return };
+            play_whole_list(&ui_weak, &runtime, &state, &spotify_api, source.key.clone(), Some(source));
+        }
+    });
     ui.on_mix_page({
         let runtime = Arc::clone(&runtime);
         let state = Arc::clone(&state);
@@ -3968,13 +4202,17 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMut
                             .collect(),
                     };
                     guard.saved_mixes.insert(0, saved.clone());
-                    Some((saved, saved_mixes::save(&guard.saved_mixes)))
+                    let kept = saved_mixes::save(&guard.saved_mixes);
+                    if kept.is_err() {
+                        guard.saved_mixes.remove(0);
+                    }
+                    Some((saved, kept))
                 }
             };
             match saved {
                 None => show_toast(&ui, "This mix is already saved", false),
                 Some((_, Err(error))) => {
-                    append_log(&ui, &format!("Couldn't save the mix: {error}"));
+                    write_log(&ui, &format!("Couldn't save the mix: {error}"));
                     show_toast(&ui, "Couldn't save the mix", true);
                 }
                 Some((saved, Ok(()))) => {
@@ -3994,18 +4232,32 @@ fn bind_mix_callbacks(ui: &AppWindow, runtime: Arc<Runtime>, state: Arc<StateMut
             let Some((card, _)) = home_card_at(section, card) else { return };
             let result = {
                 let mut guard = state.lock().unwrap();
-                let Some(at) = guard.saved_mixes.iter().position(|saved| saved.uri == card.uri) else { return };
-                let gone = guard.saved_mixes.remove(at);
-                if let Ok(path) = gone.art_path() {
-                    let _ = std::fs::remove_file(path);
+                let Some(place) = guard.saved_mixes.iter().position(|saved| saved.uri == card.uri) else { return };
+                let mix = guard.saved_mixes.remove(place);
+                match saved_mixes::save(&guard.saved_mixes) {
+                    Ok(()) => Ok((mix, place)),
+                    // It's still in the file, so it stays on Home too.
+                    Err(error) => {
+                        guard.saved_mixes.insert(place, mix);
+                        Err(error)
+                    }
                 }
-                saved_mixes::save(&guard.saved_mixes)
             };
-            if let Err(error) = result {
-                append_log(&ui, &format!("Couldn't save the change to the saved mixes: {error}"));
+            match result {
+                Ok((mix, place)) => {
+                    let art = mix.art_path().ok().and_then(|path| {
+                        let art = std::fs::read(&path).ok();
+                        let _ = std::fs::remove_file(path);
+                        art
+                    });
+                    show_saved_mixes(&ui, &state);
+                    offer_undo(&ui, "Saved mix deleted", Undo::DeletedMix { mix, place, art });
+                }
+                Err(error) => {
+                    write_log(&ui, &format!("Couldn't save the change to the saved mixes: {error}"));
+                    show_toast(&ui, "Couldn't delete the mix", true);
+                }
             }
-            show_saved_mixes(&ui, &state);
-            show_toast(&ui, "Saved mix deleted", false);
         }
     });
     ui.on_remove_mix_source({
@@ -4066,6 +4318,8 @@ fn bind_playback_callbacks(
 
                 let mut guard = state.lock().unwrap();
                 guard.pressed_generation = guard.pressed_generation.wrapping_add(1);
+                // A card still loading doesn't play over it.
+                music_asked_for();
                 if guard.local_is_active() {
                     audio_output::set_paused(!next_is_playing);
                 }
@@ -4170,6 +4424,8 @@ fn bind_playback_callbacks(
             let use_local = {
                 let mut guard = state.lock().unwrap();
                 guard.pressed_generation = guard.pressed_generation.wrapping_add(1);
+                // A card still loading doesn't play over it.
+                music_asked_for();
                 guard.local_is_active()
             };
             if use_local {
@@ -4222,6 +4478,8 @@ fn bind_playback_callbacks(
             let use_local = {
                 let mut guard = state.lock().unwrap();
                 guard.pressed_generation = guard.pressed_generation.wrapping_add(1);
+                // A card still loading doesn't play over it.
+                music_asked_for();
                 guard.local_is_active()
             };
             if use_local {
@@ -4378,6 +4636,7 @@ fn bind_playback_callbacks(
             if index < 0 {
                 return;
             }
+            music_asked_for();
             let liked_track_uris = if index == 0 {
                 Some(state.lock().unwrap().playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI).cloned().unwrap_or_default()
                     .into_iter()
@@ -4391,6 +4650,13 @@ fn bind_playback_callbacks(
             } else {
                 state.lock().unwrap().playlist_uris.get(index as usize - 1).cloned()
             };
+              if liked_track_uris.as_ref().is_some_and(Vec::is_empty) {
+                  // Nothing to start, so what plays and what's next stay as they are.
+                  if let Some(ui) = ui_weak.upgrade() {
+                      show_toast(&ui, "No songs to play", false);
+                  }
+                  return;
+              }
               if let Some(context_uri) = uri {
                   // The source is worked out in its own statement, so the lock is let go
                   // before `note_playing_source` takes it.
@@ -4407,6 +4673,7 @@ fn bind_playback_callbacks(
                               .unwrap_or_default();
                           let mut guard = state.lock().unwrap();
                           guard.active_queue_playlist_uri = LIKED_SONGS_PLAYLIST_URI.to_string();
+                          guard.played_whole = None;
                           guard.queue_override_tracks = liked_tracks.into_iter().skip(1).take(MAX_LOCAL_QUEUE_TRACKS).collect();
                           guard.queue_override_active = true;
                       }
@@ -4432,6 +4699,7 @@ fn bind_playback_callbacks(
                           .unwrap_or_default();
                       let mut guard = state.lock().unwrap();
                       guard.active_queue_playlist_uri = context_uri.clone();
+                      guard.played_whole = None;
                       guard.queue_override_tracks = playlist_tracks.into_iter().skip(1).take(MAX_LOCAL_QUEUE_TRACKS).collect();
                       guard.queue_override_active = true;
                   }
@@ -4470,11 +4738,16 @@ fn bind_playback_callbacks(
                 if list_uri == SEARCH_RESULTS_URI { detail_page_source(&guard) } else { library_source(&guard, &list_uri) }
             };
             note_playing_source(&state, source);
-            play_from_list(&ui_weak, &runtime, &state, &spotify_api, list_uri, index as usize, remember);
+            play_from_list(&ui_weak, &runtime, &state, &spotify_api, list_uri, index as usize, if remember { PlayFrom::Library } else { PlayFrom::Elsewhere });
         }
     });
 
     let ui_weak = ui.as_weak();
+    ui.on_menu_song_there({
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move |index| ui_weak.upgrade().is_some_and(|ui| menu_song(&ui, &state, index).is_some())
+    });
     ui.on_track_context_action({
         let runtime = Arc::clone(&runtime);
         let state = Arc::clone(&state);
@@ -4488,13 +4761,9 @@ fn bind_playback_callbacks(
                 return;
             }
 
+            let track = ui_weak.upgrade().and_then(|ui| menu_song(&ui, &state, index));
             let (track, token, device_id, is_local) = {
                 let guard = state.lock().unwrap();
-                let track = guard
-                    .playlist_track_cache
-                    .get(&guard.selected_playlist_uri)
-                    .and_then(|tracks| tracks.get(index as usize))
-                    .cloned();
                 (
                     track,
                     guard.token.clone(),
@@ -4737,6 +5006,16 @@ fn apply_playlist_rows(
     ui.set_playlist_subtitles(ModelRc::from(Rc::new(VecModel::from(subtitles))));
     ui.set_playlist_images(ModelRc::from(Rc::new(VecModel::from(images))));
     filter_library(ui);
+    // The search box's suggestions go by these rows. Some callers hold the state, so they're
+    // found again just after.
+    if !ui.get_search_query().is_empty() {
+        let ui_weak = ui.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.invoke_search_changed(ui.get_search_query());
+            }
+        });
+    }
 }
 
 /// Which playlists in the library column match what's being looked for there, by name.
@@ -4845,8 +5124,135 @@ fn clicked_artist(artists: Vec<models::Artist>, clicked: &str) -> models::Artist
         .unwrap_or_else(|| models::Artist { id: None, name: clicked.to_string() })
 }
 
+thread_local! {
+    static TRAIL: RefCell<Trail> = RefCell::new(Trail::default());
+}
+
+/// What to say under a list that couldn't load. The log has the reason in full.
+fn list_trouble() -> &'static str {
+    if spotify::rate_limit_wait().is_some() {
+        "Spotify is busy. Try again in a little while."
+    } else {
+        "Check the connection and try again."
+    }
+}
+
+/// How well a playlist's name answers what was typed, lowest first: the name itself, its
+/// start, the start of one of its words, or anywhere in it. `needle` is in lower case.
+fn name_match(name: &str, needle: &str) -> Option<u8> {
+    let name = name.to_lowercase();
+    let at = name.find(needle)?;
+    Some(if name.trim() == needle.trim() {
+        0
+    } else if at == 0 {
+        1
+    } else if name.match_indices(needle).any(|(at, _)| name[..at].chars().next_back().is_some_and(|before| !before.is_alphanumeric())) {
+        2
+    } else {
+        3
+    })
+}
+
+/// An album's own artists: those on every one of its songs. A compilation has none.
+fn album_artists(songs: &[FullTrack]) -> Vec<models::Artist> {
+    let Some((first, rest)) = songs.split_first() else { return Vec::new() };
+    first
+        .artists
+        .iter()
+        .filter(|artist| rest.iter().all(|song| song.artists.iter().any(|other| other.name == artist.name)))
+        .cloned()
+        .collect()
+}
+
+/// A page the window has shown, to go back to.
+#[derive(Clone, PartialEq)]
+enum Place {
+    Home,
+    /// Liked Songs or a playlist in the library, by its link: rows move.
+    List(String),
+    Search(String),
+    Detail(DetailAsk),
+}
+
+/// The pages gone through, so Back retraces them.
+#[derive(Default)]
+struct Trail {
+    here: Option<Place>,
+    before: Vec<Place>,
+}
+
+impl Trail {
+    const KEPT: usize = 50;
+
+    /// Another page opens. The same one again, as when it's asked for once more, is no step.
+    fn arrive(&mut self, place: Place) {
+        if self.here.as_ref() == Some(&place) {
+            return;
+        }
+        // In place of a page that has gone: the one before it, opened again, is no step either.
+        if self.here.is_none() && self.before.last() == Some(&place) {
+            self.before.pop();
+        }
+        if let Some(left) = self.here.replace(place) {
+            self.before.push(left);
+            if self.before.len() > Self::KEPT {
+                self.before.remove(0);
+            }
+        }
+    }
+
+    /// A page that can't be opened any more, and the steps to it.
+    fn forget(&mut self, gone: &Place) {
+        self.before.retain(|place| place != gone);
+        self.before.dedup();
+        if self.here.as_ref() == Some(gone) {
+            self.here = None;
+        }
+    }
+
+    /// The page before this one, which is then where the window is.
+    fn back(&mut self) -> Option<Place> {
+        let place = self.before.pop()?;
+        self.here = Some(place.clone());
+        Some(place)
+    }
+}
+
+fn arrive_at(ui: &AppWindow, place: Place) {
+    TRAIL.with(|trail| {
+        let mut trail = trail.borrow_mut();
+        trail.arrive(place);
+        ui.set_can_go_back(!trail.before.is_empty());
+    });
+}
+
+/// The page now open, asked for once more. The card that lent it its cover isn't there to lend
+/// it again, so the page fetches its own.
+fn ask_again(mut ask: DetailAsk) -> DetailAsk {
+    if let DetailSource::Card { cover_shown, .. } = &mut ask.source {
+        *cover_shown = false;
+    }
+    TRAIL.with(|trail| trail.borrow_mut().here = Some(Place::Detail(ask.clone())));
+    ask
+}
+
+fn forget_trail(ui: &AppWindow) {
+    TRAIL.with(|trail| *trail.borrow_mut() = Trail::default());
+    ui.set_can_go_back(false);
+}
+
+/// A list page asked for: what of, the song playing then, and what the page is called until
+/// its songs are in.
+#[derive(Clone, PartialEq)]
+struct DetailAsk {
+    source: DetailSource,
+    playing: String,
+    title: SharedString,
+    kicker: &'static str,
+}
+
 /// Where a list page's songs come from.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum DetailSource {
     PlayingAlbum,
     PlayingArtist(String),
@@ -4887,6 +5293,8 @@ thread_local! {
 /// Shows an artist's releases and the artists like them under their songs, and fetches the
 /// pictures. An empty `extras` clears them, for a page that isn't an artist's.
 fn show_artist_extras(ui: &AppWindow, extras: ArtistExtras) {
+    // A card's menu holds the card's place in its row, and the rows are about to change.
+    ui.invoke_close_home_card_menu();
     let generation = ARTIST_VIEW.with(|view| {
         let mut view = view.borrow_mut();
         view.0 = view.0.wrapping_add(1);
@@ -5276,14 +5684,18 @@ fn paint_year(ui: &AppWindow) {
 
 fn paint_recent_rows(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let limit = usize::try_from(ui.get_recent_limit()).unwrap_or(0);
+    let moved;
     let songs = {
         let mut guard = state.lock().unwrap();
         let all = guard.playlist_track_cache.get(RECENT_ALL_URI).cloned().unwrap_or_default();
         ui.set_recent_has_more(all.len() > limit);
         let shown = all.into_iter().take(limit).collect::<Vec<_>>();
-        guard.playlist_track_cache.insert(RECENT_URI.to_string(), shown.clone());
+        moved = guard.playlist_track_cache.insert(RECENT_URI.to_string(), shown.clone()).is_none_or(|before| !shown.starts_with(&before));
         shown
     };
+    if moved {
+        ui.invoke_close_side_menu(2);
+    }
     let mut missing = Vec::new();
     let images = songs
         .iter()
@@ -5379,6 +5791,8 @@ async fn load_detail_page(
         DetailSource::Card { card, cover_shown } => {
             let songs = home_card_songs(&card, state, spotify_api).await?;
             let cover = match card.image_url.as_deref().filter(|_| !cover_shown) {
+                // A saved mix's picture is a file of Spotlight's own.
+                Some(path) if card.uri.starts_with(saved_mixes::SAVED_MIX_PREFIX) => Some(PathBuf::from(path)).filter(|path| path.exists()),
                 Some(url) => load_album_art(url).await.ok(),
                 None => None,
             };
@@ -5386,6 +5800,14 @@ async fn load_detail_page(
             Ok((card.title, kicker, songs, cover, ArtistExtras::default()))
         }
     }
+}
+
+/// Goes up each time music is picked to start, so songs still loading for an earlier pick don't
+/// take over from a later one.
+static MUSIC_ASKS: AtomicU64 = AtomicU64::new(0);
+
+fn music_asked_for() -> u64 {
+    MUSIC_ASKS.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// Plays a card's songs, as its Play button does: a playlist in the library as the sidebar
@@ -5399,16 +5821,15 @@ fn play_card(
     chosen: home::HomeCard,
     done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) {
-    static LATEST_PRESS: AtomicU64 = AtomicU64::new(0);
-    let library_index = library_index_of(&chosen, state);
-    let press = LATEST_PRESS.fetch_add(1, Ordering::SeqCst) + 1;
+    let library_list = library_index_of(&chosen, state).and_then(|index| library_key(&state.lock().unwrap(), index));
+    let press = music_asked_for();
     let session = state.lock().unwrap().session;
     let player_runtime = Arc::clone(runtime);
     let state = Arc::clone(state);
     let spotify_api = spotify_api.clone();
     runtime.spawn(async move {
-        let loaded = match library_index {
-            Some(index) => library_playlist_songs(index as usize, &state, &spotify_api).await.map(|_| ()),
+        let loaded = match library_list {
+            Some(list) => library_playlist_songs(list, &state, &spotify_api).await.map(|_| ()),
             None => home_card_songs(&chosen, &state, &spotify_api).await.map(|_| ()),
         };
         let _ = slint::invoke_from_event_loop(move || {
@@ -5418,23 +5839,19 @@ fn play_card(
                 }
             };
             let Some(ui) = ui_weak.upgrade() else { return tell(Err("Spotlight is closing".into())) };
-            // Pressed again since, or by an account that has since signed out.
-            if LATEST_PRESS.load(Ordering::SeqCst) != press || state.lock().unwrap().session != session {
+            // Other music picked since, or by an account that has since signed out.
+            if MUSIC_ASKS.load(Ordering::SeqCst) != press || state.lock().unwrap().session != session {
                 return tell(Err("something else was asked for meanwhile".into()));
             }
-            match (loaded, library_index) {
+            // Its row now: the library may have changed while the songs came.
+            match (loaded, library_index_of(&chosen, &state)) {
                 (Ok(()), Some(index)) => {
                     ui.invoke_activate_playlist(index);
                     tell(Ok(()));
                 }
                 (Ok(()), None) => {
-                    // In shuffle it starts anywhere, as Spotify's own apps do.
-                    let shuffled = state.lock().unwrap().config.play_modes.for_list(&chosen.uri).is_some_and(|modes| modes.shuffle);
-                    let songs = state.lock().unwrap().playlist_track_cache.get(&chosen.uri).map_or(0, Vec::len);
-                    let first = if shuffled && songs > 0 { rand::thread_rng().gen_range(0..songs) } else { 0 };
                     let source = home_card_source(&state.lock().unwrap(), &chosen);
-                    note_playing_source(&state, source);
-                    play_from_list(&ui_weak, &player_runtime, &state, &spotify_api, chosen.uri, first, false);
+                    play_whole_list(&ui_weak, &player_runtime, &state, &spotify_api, chosen.uri, source);
                     tell(Ok(()));
                 }
                 (Err(error), _) => {
@@ -5445,6 +5862,27 @@ fn play_card(
             }
         });
     });
+}
+
+/// Plays a list that isn't in the library, by its songs in the cache: all of them, whatever
+/// "Keep playing the list" says of a song picked from one.
+fn play_whole_list(
+    ui_weak: &slint::Weak<AppWindow>,
+    runtime: &Arc<Runtime>,
+    state: &Arc<StateMutex<AppState>>,
+    spotify_api: &spotify::SpotifyApi,
+    list_uri: String,
+    source: Option<mix::MixSource>,
+) {
+    // In shuffle it starts anywhere, as Spotify's own apps do.
+    let first = {
+        let guard = state.lock().unwrap();
+        let shuffled = guard.config.play_modes.for_list(&list_uri).is_some_and(|modes| modes.shuffle);
+        let songs = guard.playlist_track_cache.get(&list_uri).map_or(0, Vec::len);
+        if shuffled && songs > 0 { rand::thread_rng().gen_range(0..songs) } else { 0 }
+    };
+    note_playing_source(state, source);
+    play_from_list(ui_weak, runtime, state, spotify_api, list_uri, first, PlayFrom::Whole);
 }
 
 /// A Home card's songs, from the cache or fetched and kept there under the card's link, which
@@ -5564,8 +6002,13 @@ thread_local! {
     static HOME_VIEW: RefCell<HomeView> = RefCell::new(HomeView::default());
 }
 
-/// A card on Home, with its cover when one is on screen.
+/// A card on Home, with its cover when one is on screen. Rows below 0 are those of a search's
+/// or an artist's page: the artists found (-1), the albums (-2), and the last row (-3).
 fn home_card_at(section: i32, card: i32) -> Option<(home::HomeCard, Option<slint::Image>)> {
+    if section < 0 {
+        let index = usize::try_from(card).ok()?;
+        return ARTIST_VIEW.with(|view| page_card(&view.borrow().1, section, index)).map(|card| (card, None));
+    }
     HOME_VIEW.with(|view| {
         let view = view.borrow();
         let section = view.sections.get(section.max(0) as usize)?;
@@ -5573,6 +6016,36 @@ fn home_card_at(section: i32, card: i32) -> Option<(home::HomeCard, Option<slint
         let cover = section.cards.row_data(index).filter(|row| row.has_art).map(|row| row.art);
         Some((section.data.cards.get(index)?.clone(), cover))
     })
+}
+
+/// A card from a row of a search's or an artist's page, as Home's are kept.
+fn page_card(extras: &ArtistExtras, row: i32, index: usize) -> Option<home::HomeCard> {
+    let artist = |other: &home::Similar| {
+        let id = other.artist.id.as_deref()?;
+        Some(home::HomeCard {
+            title: other.artist.name.clone(),
+            subtitle: String::new(),
+            uri: format!("spotify:artist:{id}"),
+            image_url: other.image_url.clone(),
+            kind: home::CardKind::Artist,
+        })
+    };
+    match row {
+        -1 => artist(extras.found_artists.get(index)?),
+        -2 => {
+            let album = &extras.releases.get(index)?.album;
+            Some(home::HomeCard {
+                title: album.name.clone(),
+                subtitle: String::new(),
+                uri: format!("spotify:album:{}", album.id.as_deref()?),
+                image_url: album.images.first().map(|image| image.url.clone()),
+                kind: home::CardKind::Album,
+            })
+        }
+        // A search's playlists, or the artists like this one.
+        _ if extras.playlists.is_empty() => artist(extras.similar.get(index)?),
+        _ => extras.playlists.get(index).cloned(),
+    }
 }
 
 /// Where a Home card is in the library list, when it's Liked Songs (0) or one of the owner's
@@ -6370,6 +6843,26 @@ async fn check_for_update(ui_weak: slint::Weak<AppWindow>, http: reqwest::Client
     answered
 }
 
+/// The song at a row of the right column: Next up (1) or Recently played (2).
+fn side_song<'a>(guard: &'a AppState, queue: &'a [FullTrack], list: i32, index: i32) -> Option<&'a FullTrack> {
+    let index = usize::try_from(index).ok()?;
+    if list == 1 { queue.get(index) } else { guard.playlist_track_cache.get(RECENT_URI)?.get(index) }
+}
+
+/// The song whose menu is open.
+fn menu_song(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, index: i32) -> Option<FullTrack> {
+    let list = ui.get_track_context_list();
+    let queue = if list == 1 { current_queue_tracks(state) } else { Vec::new() };
+    let guard = state.lock().unwrap();
+    let song = if list == 0 {
+        guard.playlist_track_cache.get(&guard.selected_playlist_uri)?.get(usize::try_from(index).ok()?)
+    } else {
+        side_song(&guard, &queue, list, index)
+    };
+    // Never a song other than the one the menu opened on: a like or a refresh moves the rows.
+    song.filter(|song| ui.get_track_context_uri() == song.uri.as_str()).cloned()
+}
+
 /// A song just taken out of Liked Songs: which, where it was in the list and when it was
 /// first liked, as far as those are known.
 struct UnlikedSong {
@@ -6379,9 +6872,39 @@ struct UnlikedSong {
     session: u64,
 }
 
+/// What was playing, from which list and where, and when Next up was last changed by hand.
+#[derive(PartialEq)]
+struct QueueMoment {
+    edited_at: Option<Instant>,
+    list: String,
+    starts: u64,
+    song: Option<String>,
+    device: Option<String>,
+}
+
+impl QueueMoment {
+    fn now(guard: &AppState) -> Self {
+        Self {
+            edited_at: guard.queue_edited_at,
+            list: guard.active_queue_playlist_uri.clone(),
+            starts: guard.track_start_generation,
+            song: guard.current_track_uri.clone(),
+            device: guard.active_device_id.clone(),
+        }
+    }
+}
+
+/// What the toast's "Undo" puts back.
+enum Undo {
+    Unliked(UnlikedSong),
+    /// Next up as it was before Clear, for as long as nothing else has started since.
+    Cleared { rows: Vec<FullTrack>, moment: QueueMoment },
+    /// A saved mix, its place among them and its picture.
+    DeletedMix { mix: saved_mixes::SavedMix, place: usize, art: Option<Vec<u8>> },
+}
+
 thread_local! {
-    /// The song the toast is offering to put back.
-    static UNLIKED: RefCell<Option<UnlikedSong>> = const { RefCell::new(None) };
+    static UNDO: RefCell<Option<Undo>> = const { RefCell::new(None) };
 }
 
 /// Where a song is in Liked Songs, as far as the list has been read.
@@ -6389,14 +6912,20 @@ fn liked_place(guard: &AppState, uri: &str) -> Option<usize> {
     guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI)?.iter().position(|song| song.uri == uri)
 }
 
-/// Says a song has left Liked Songs, with "Undo" beside it for a few seconds.
-fn offer_undo(ui: &AppWindow, unliked: UnlikedSong) {
-    UNLIKED.with(|kept| *kept.borrow_mut() = Some(unliked));
-    show_toast(ui, "Removed from Liked Songs", false);
+/// Says what was done, with "Undo" beside it for a few seconds.
+fn offer_undo(ui: &AppWindow, message: &str, undo: Undo) {
+    UNDO.with(|kept| *kept.borrow_mut() = Some(undo));
+    show_toast_for(ui, message, false, LONG_TOAST);
     ui.set_toast_action("Undo".into());
 }
 
+const LONG_TOAST: Duration = Duration::from_millis(4_500);
+
 fn show_toast(ui: &AppWindow, message: &str, is_error: bool) {
+    show_toast_for(ui, message, is_error, if is_error { LONG_TOAST } else { Duration::from_millis(2_400) });
+}
+
+fn show_toast_for(ui: &AppWindow, message: &str, is_error: bool, shown_for: Duration) {
     // Only the toast that offers it can undo.
     ui.set_toast_action("".into());
     let seq = TOAST_SEQ.with(|seq| {
@@ -6408,7 +6937,7 @@ fn show_toast(ui: &AppWindow, message: &str, is_error: bool) {
     ui.set_toast_error(is_error);
     ui.set_toast_visible(true);
     let ui_weak = ui.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(if is_error || message == "Removed from Liked Songs" { 4_500 } else { 2_400 }), move || {
+    slint::Timer::single_shot(shown_for, move || {
         if TOAST_SEQ.with(|current| *current.borrow()) != seq {
             return;
         }
@@ -6744,7 +7273,15 @@ fn paint_queue_rows(
         start_queue_slide(ui, state);
         return;
     }
-    state.lock().unwrap().queue_painted_uris = uris.clone();
+    let moved = {
+        let mut guard = state.lock().unwrap();
+        let moved = guard.queue_painted_uris != uris;
+        guard.queue_painted_uris = uris.clone();
+        moved
+    };
+    if moved {
+        ui.invoke_close_side_menu(1);
+    }
     let mut missing = Vec::new();
     let art_paths = tracks
         .iter()
@@ -6805,6 +7342,8 @@ fn queue_slide_shows(ui: &AppWindow) -> bool {
 fn start_queue_slide(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     let turn = QUEUE_SLIDES.get().wrapping_add(1);
     QUEUE_SLIDES.set(turn);
+    // The rows are one song on already, so an open menu's row is another song.
+    ui.invoke_close_side_menu(1);
     ui.set_queue_sliding(true);
     ui.set_queue_advances(ui.get_queue_advances().wrapping_add(1));
     // The list answers when its rows have moved. It isn't always there to answer, so the
@@ -6888,9 +7427,7 @@ fn optimistic_advance_queue(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -
                 if shuffled {
                     return false;
                 }
-                let Some(tracks) = guard.playlist_track_cache.get(&guard.active_queue_playlist_uri) else {
-                    return false;
-                };
+                let tracks = list_as_played(&guard);
                 let Some(current_index) = tracks.iter().position(|track| &track.uri == current_track_uri) else {
                     return false;
                 };
@@ -6928,9 +7465,7 @@ fn optimistic_previous(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> boo
         let Some(current_track_uri) = guard.current_track_uri.as_ref() else {
             return false;
         };
-        let Some(tracks) = guard.playlist_track_cache.get(&guard.active_queue_playlist_uri) else {
-            return false;
-        };
+        let tracks = list_as_played(&guard);
         let Some(current_index) = tracks.iter().position(|track| &track.uri == current_track_uri) else {
             return false;
         };
@@ -7342,24 +7877,6 @@ fn reset_album_art_to_logo(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
     ui.set_bar_backdrop(slint::Image::default());
 }
 
-fn build_track_queue_from_playlist(
-    state: &Arc<StateMutex<AppState>>,
-    playlist_uri: &str,
-    start_index: usize,
-) -> Vec<String> {
-    state
-        .lock()
-        .unwrap()
-        .playlist_track_cache
-        .get(playlist_uri)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .skip(start_index)
-        .map(|track| track.uri)
-        .collect()
-}
-
 async fn build_startup_queue_from_playlist(
     state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
@@ -7430,10 +7947,9 @@ fn current_queue_tracks(state: &Arc<StateMutex<AppState>>) -> Vec<FullTrack> {
     if let Some(start) = queue_tail_start(last_queue.iter().map(|track| track.uri.as_str()), current_track_uri) {
         return last_queue.iter().skip(start).take(MAX_LOCAL_QUEUE_TRACKS).cloned().collect();
     }
-    if let Some(tracks) = guard.playlist_track_cache.get(&guard.active_queue_playlist_uri) {
-        if let Some(start) = queue_tail_start(tracks.iter().map(|track| track.uri.as_str()), current_track_uri) {
-            return tracks.iter().skip(start).take(MAX_LOCAL_QUEUE_TRACKS).cloned().collect();
-        }
+    let tracks = list_as_played(&guard);
+    if let Some(start) = queue_tail_start(tracks.iter().map(|track| track.uri.as_str()), current_track_uri) {
+        return tracks.iter().skip(start).take(MAX_LOCAL_QUEUE_TRACKS).cloned().collect();
     }
     // Something else started. Hold the old list for the moment the refresh takes
     // rather than flashing "Nothing queued", but never leave it up for long.
@@ -7596,6 +8112,8 @@ struct QueueEdit {
     /// behind the rows, whatever is done to the rows. Empty if there were no rows or they
     /// were all taken off since, which ends the list: nothing is behind the rows then.
     ended_with: String,
+    /// Songs taken out by hand, in this change and those before it.
+    taken_out: Vec<String>,
 }
 
 impl QueueEdit {
@@ -7607,17 +8125,17 @@ impl QueueEdit {
 }
 
 /// Applies a change to the queue as it stands on screen, then shows it and passes it to the
-/// player, whose list changes without the song being touched.
+/// player, whose list changes without the song being touched. False if the player didn't take it.
 fn edit_queue(
     ui: &AppWindow,
     state: &Arc<StateMutex<AppState>>,
     edit: impl FnOnce(&mut Vec<FullTrack>, &[String]),
-) {
+) -> bool {
     let shown = current_queue_tracks(state);
     let shuffled = ui.get_shuffle_enabled();
     let (before, after, send_to_player) = {
         let mut guard = state.lock().unwrap();
-        let playlist = guard.playlist_track_cache.get(&guard.active_queue_playlist_uri).map_or(&[][..], Vec::as_slice);
+        let playlist = list_as_played(&guard);
         let held = if guard.queue_override_active { guard.queue_override_tracks.as_slice() } else { &[] };
         let mut tracks = queue_to_edit(&shown, held, playlist, shuffled);
         let before = track_uris(&tracks);
@@ -7625,12 +8143,14 @@ fn edit_queue(
         let after = track_uris(&tracks);
         // Rows changed before still end where they did before the first change. Emptying
         // them ends the list in the player, so nothing follows them from then on.
-        let ended_with = match guard.queue_edit.take() {
-            _ if after.is_empty() => String::new(),
-            Some(earlier) if earlier.left_these(&before) => earlier.ended_with,
-            _ => before.last().cloned().unwrap_or_default(),
+        let earlier = guard.queue_edit.take().filter(|earlier| earlier.left_these(&before));
+        let (ended_with, mut taken_out) = match earlier {
+            Some(earlier) => (earlier.ended_with, earlier.taken_out),
+            None => (before.last().cloned().unwrap_or_default(), Vec::new()),
         };
-        guard.queue_edit = Some(QueueEdit { rows: after.clone(), ended_with });
+        let ended_with = if after.is_empty() { String::new() } else { ended_with };
+        taken_out.extend(before.iter().filter(|uri| !after.contains(uri)).cloned());
+        guard.queue_edit = Some(QueueEdit { rows: after.clone(), ended_with, taken_out });
         guard.queue_override_tracks = tracks;
         guard.queue_override_active = true;
         guard.queue_edited_at = Some(Instant::now());
@@ -7642,7 +8162,9 @@ fn edit_queue(
     note_left_off(ui, state);
     if send_to_player && run_local_player_command(Arc::clone(state), |engine| engine.set_upcoming(before, after)).is_err() {
         show_toast(ui, "Couldn't update the queue", true);
+        return false;
     }
+    true
 }
 
 fn track_uris(tracks: &[FullTrack]) -> Vec<String> {
@@ -7757,6 +8279,7 @@ fn play_song_next(
     spotify_api: &spotify::SpotifyApi,
     track: FullTrack,
 ) -> bool {
+    music_asked_for();
     let was_paused = !ui.get_is_playing();
     let (has_song, here, elsewhere) = {
         let guard = state.lock().unwrap();
@@ -7861,9 +8384,37 @@ fn skip_here(
     });
 }
 
-/// Plays the list kept in the cache under `list_uri`, starting with the song at `index`, with
-/// the songs after it queued when autoplay is on. `remember` keeps the list as the one to come
-/// back to on the next start. A song from search plays alone: nobody wants all the results.
+/// A list's songs from the one at `index` on. With `whole`, the ones before it come after the
+/// last, so a list started part way in shuffle still plays all of them.
+fn songs_from(songs: &[FullTrack], index: usize, whole: bool) -> impl Iterator<Item = &FullTrack> {
+    let (before, on) = songs.split_at(index.min(songs.len()));
+    on.iter().chain(if whole { before } else { &[] })
+}
+
+/// The playing list in the order it was started in.
+fn list_as_played(guard: &AppState) -> &[FullTrack] {
+    let list = &guard.active_queue_playlist_uri;
+    match &guard.played_whole {
+        Some((played, songs)) if played == list => songs,
+        _ => guard.playlist_track_cache.get(list).map_or(&[], Vec::as_slice),
+    }
+}
+
+/// What was pressed to play from a list.
+#[derive(Clone, Copy, PartialEq)]
+enum PlayFrom {
+    /// A song in a library list, which the app reopens on.
+    Library,
+    /// A song anywhere else.
+    Elsewhere,
+    /// The list's own Play button.
+    Whole,
+}
+
+/// Plays the list kept in the cache under `list_uri`, starting with the song at `index`. The
+/// songs after it follow when autoplay is on, and always when the whole list was asked for. A
+/// song in a library list keeps that list as the one to come back to on the next start. A song
+/// from search plays alone: nobody wants all the results.
 fn play_from_list(
     ui_weak: &slint::Weak<AppWindow>,
     runtime: &Arc<Runtime>,
@@ -7871,8 +8422,9 @@ fn play_from_list(
     spotify_api: &spotify::SpotifyApi,
     list_uri: String,
     index: usize,
-    remember: bool,
+    from: PlayFrom,
 ) {
+    music_asked_for();
     // A song from the list that's already playing carries on as it is.
     let starts_list = state.lock().unwrap().active_queue_playlist_uri != list_uri;
     let modes = if starts_list { start_play_modes(ui_weak, state, &list_uri) } else { None };
@@ -7894,26 +8446,24 @@ fn play_from_list(
         // independently by an async library refresh.
         let track_uri = selected_track.uri.clone();
         remember_last_track_uri(state, current_session(state), &track_uri);
-        if remember {
+        if from == PlayFrom::Library {
             remember_last_playlist_uri(state, current_session(state), &list_uri);
         }
-        let rest_follows = !plays_alone(&list_uri) && state.lock().unwrap().config.autoplay_similar;
+        let rest_follows = !plays_alone(&list_uri) && (from == PlayFrom::Whole || state.lock().unwrap().config.autoplay_similar);
         {
             let mut guard = state.lock().unwrap();
+            let whole = (from == PlayFrom::Whole).then(|| {
+                let songs = guard.playlist_track_cache.get(&list_uri).map_or(&[][..], Vec::as_slice);
+                (list_uri.clone(), songs_from(songs, index, true).cloned().collect())
+            });
             let override_tracks = if rest_follows {
-                guard
-                    .playlist_track_cache
-                    .get(&list_uri)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .skip(index + 1)
-                    .take(MAX_LOCAL_QUEUE_TRACKS)
-                    .collect::<Vec<_>>()
+                let songs = guard.playlist_track_cache.get(&list_uri).map_or(&[][..], Vec::as_slice);
+                songs_from(songs, index, from == PlayFrom::Whole).skip(1).take(MAX_LOCAL_QUEUE_TRACKS).cloned().collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
             guard.active_queue_playlist_uri = list_uri.clone();
+            guard.played_whole = whole;
             guard.queue_override_tracks = override_tracks;
             guard.queue_override_active = true;
         }
@@ -7975,7 +8525,9 @@ fn play_from_list(
         }
         if list_uri != LIKED_SONGS_PLAYLIST_URI {
             let mut queue_tracks = if rest_follows {
-                build_track_queue_from_playlist(&state, &list_uri, index)
+                let guard = state.lock().unwrap();
+                let songs = guard.playlist_track_cache.get(&list_uri).map_or(&[][..], Vec::as_slice);
+                songs_from(songs, index, from == PlayFrom::Whole).map(|song| song.uri.clone()).collect()
             } else {
                 Vec::new()
             };
@@ -8069,22 +8621,11 @@ fn remember_last_playlist_uri(state: &Arc<StateMutex<AppState>>, session: u64, p
 /// A library playlist's songs, from the cache when it has them in full, otherwise fetched and
 /// kept there. Index 0 is Liked Songs. Returns the playlist's link with them.
 async fn library_playlist_songs(
-    playlist_index: usize,
+    playlist_uri: String,
     state: &Arc<StateMutex<AppState>>,
     spotify_api: &spotify::SpotifyApi,
 ) -> Result<(String, Vec<FullTrack>)> {
     let session = state.lock().unwrap().session;
-    let playlist_uri = if playlist_index == 0 {
-        LIKED_SONGS_PLAYLIST_URI.to_string()
-    } else {
-        state
-            .lock()
-            .unwrap()
-            .playlist_uris
-            .get(playlist_index.saturating_sub(1))
-            .cloned()
-            .ok_or_else(|| anyhow!("playlist selection out of range"))?
-    };
     let (cached_tracks, latest_version) = {
         let guard = state.lock().unwrap();
         let latest_version = guard
@@ -8125,13 +8666,13 @@ async fn library_playlist_songs(
 }
 
 async fn populate_tracks_for_playlist(
-    playlist_index: usize,
+    playlist_uri: String,
     generation: u64,
     ui_weak: slint::Weak<AppWindow>,
     state: Arc<StateMutex<AppState>>,
     spotify_api: spotify::SpotifyApi,
 ) -> Result<()> {
-    let (playlist_uri, tracks) = library_playlist_songs(playlist_index, &state, &spotify_api).await?;
+    let (playlist_uri, tracks) = library_playlist_songs(playlist_uri, &state, &spotify_api).await?;
     let playlist_label = if playlist_uri == LIKED_SONGS_PLAYLIST_URI {
         "Liked Songs".to_string()
     } else {
@@ -8154,12 +8695,17 @@ async fn populate_tracks_for_playlist(
                 return;
             }
             ui.set_track_view_loading(false);
+            ui.set_track_view_trouble("".into());
             {
                 // Browsing a playlist must not touch the queue of whatever is
                 // currently playing; only starting playback replaces it.
                 let mut guard = state.lock().unwrap();
                 guard.track_uris = track_uris;
                 guard.selected_playlist_uri = playlist_uri.clone();
+            }
+            // The library may have changed its order while the songs came.
+            if let Some(row) = library_row(&state.lock().unwrap(), &playlist_uri) {
+                ui.set_selected_playlist_index(row);
             }
             show_tracks(&ui, tracks);
             show_more_to_load(&ui, &state);
@@ -8741,16 +9287,21 @@ fn pick_start_device(active: Option<&String>, last_used: Option<&String>, availa
 /// Songs to send when a queue row is clicked: that row, the rows after it, then
 /// whatever follows the last row in the list the queue came from (the panel only
 /// shows part of it).
-fn uris_from_queue_click(queue: &[String], index: usize, source: &[String]) -> Vec<String> {
+/// In shuffle the rows are in the player's order, so the list's order can have some of them
+/// again after the last: those aren't added twice.
+///
+/// `ended_with` is the last row there was before the rows were changed by hand, if they were.
+fn uris_from_queue_click(queue: &[String], index: usize, source: &[String], ended_with: Option<&str>, shuffled: bool) -> Vec<String> {
     let Some(from_queue) = queue.get(index..).filter(|rows| !rows.is_empty()) else {
         return Vec::new();
     };
     let mut uris = from_queue.to_vec();
-    if let Some(after_last) = queue
-        .last()
+    if let Some(after_last) = ended_with
+        .or(queue.last().map(String::as_str))
         .and_then(|last| source.iter().position(|uri| uri == last))
     {
-        uris.extend(source[after_last + 1..].iter().cloned());
+        let rows = if shuffled { queue.iter().collect::<HashSet<_>>() } else { HashSet::new() };
+        uris.extend(source[after_last + 1..].iter().filter(|uri| !rows.contains(uri)).cloned());
     }
     uris
 }
@@ -9105,7 +9656,7 @@ fn apply_playback_to_ui(
         }
     }
 
-    let (suppress_shuffle_state, suppress_repeat_state, suppress_play_state) = {
+    let (suppress_shuffle_state, suppress_repeat_state, suppress_play_state, own_player_has_it) = {
         let guard = state.lock().unwrap();
         let suppress_shuffle = guard
             .optimistic_shuffle_until
@@ -9132,7 +9683,7 @@ fn apply_playback_to_ui(
             || optimistic_is_playing
                 .map(|expected| expected != playback.is_playing)
                 .unwrap_or(false);
-        (suppress_shuffle, suppress_repeat, suppress_play)
+        (suppress_shuffle, suppress_repeat, suppress_play, own_player_has_it)
     };
 
     if !suppress_shuffle_state {
@@ -9158,7 +9709,12 @@ fn apply_playback_to_ui(
         .and_then(|context| context.uri.clone())
         .filter(|uri| uri.starts_with("spotify:playlist:"))
     {
-        state.lock().unwrap().active_queue_playlist_uri = context_uri;
+        let mut guard = state.lock().unwrap();
+        guard.active_queue_playlist_uri = context_uri;
+        // Another device plays the list in its own order, not the one it was started in here.
+        if !own_player_has_it {
+            guard.played_whole = None;
+        }
     }
 
     let Some(track) = playback.item else {
@@ -9686,6 +10242,7 @@ async fn refresh_everything(
         .map(|d| d.id.clone().unwrap_or_default())
         .collect::<Vec<_>>();
     let device_names = ordered_devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
+    let shown_devices = ordered_devices.iter().map(|d| (d.id.clone().unwrap_or_default(), d.name.clone())).collect::<Vec<_>>();
     {
         let mut guard = state.lock().unwrap();
         // These are the devices of the account before, if it signed out meanwhile.
@@ -10012,6 +10569,7 @@ async fn refresh_everything(
             };
             let liked_uris = liked_uris.filter(|_| !liked_superseded);
             let liked_table_columns = liked_table_columns.filter(|_| !liked_superseded);
+            let mut library_moved = false;
             {
                 let mut guard = state.lock().unwrap();
                 // Rows index into the track cache, so whenever fresh liked songs are
@@ -10038,6 +10596,7 @@ async fn refresh_everything(
                         (playlist_uris, playlist_track_hrefs, playlist_track_counts, guard.playlists_revision == asked_at_revision)
                     {
                         guard.playlists_revision = asked_at_revision.wrapping_add(1);
+                        library_moved = guard.playlist_uris != playlist_uris;
                         guard.playlist_uris = playlist_uris;
                         guard.playlist_track_hrefs = playlist_track_hrefs;
                         guard.playlist_track_counts = playlist_track_counts;
@@ -10052,6 +10611,30 @@ async fn refresh_everything(
                         guard.config.library_snapshot.liked_songs_total = loaded.total;
                     }
                     config::save_config_background(&guard.config);
+                }
+            }
+            if library_moved {
+                ui.invoke_close_library_menu();
+                ui.set_search_highlight(-1);
+                // The page open goes by its row in the library, which may be another one now.
+                // The history knows it by its link, also while it loads and when it couldn't.
+                let open = TRAIL.with(|trail| match &trail.borrow().here {
+                    Some(Place::List(uri)) => Some(uri.clone()),
+                    _ => None,
+                });
+                if let Some(uri) = open.filter(|_| ui.get_selected_playlist_index() > 0) {
+                    let row = library_row(&state.lock().unwrap(), &uri);
+                    if let Some(row) = row {
+                        ui.set_selected_playlist_index(row);
+                    } else {
+                        // It's no longer in the library. What is open over it stays.
+                        TRAIL.with(|trail| trail.borrow_mut().forget(&Place::List(uri)));
+                        let (settings, lyrics, stage) = (ui.get_show_settings(), ui.get_lyrics_open(), ui.get_stage_open());
+                        ui.invoke_open_home();
+                        ui.set_show_settings(settings);
+                        ui.set_lyrics_open(lyrics);
+                        ui.set_stage_open(stage);
+                    }
                 }
             }
             {
@@ -10082,6 +10665,7 @@ async fn refresh_everything(
             }
             let should_update_devices = {
                 let mut guard = state.lock().unwrap();
+                guard.shown_devices = shown_devices;
                 if guard.last_device_display != device_display_strings {
                     guard.last_device_display = device_display_strings.clone();
                     true
@@ -11038,7 +11622,7 @@ fn moving_list(state: &Arc<StateMutex<AppState>>, playback: &PlaybackState, queu
     let on_screen = (guard.current_track_uri.as_deref() == Some(song.as_str())).then_some(on_screen);
     let just_edited = guard.queue_override_active && guard.queue_edited_at.is_some_and(|at| at.elapsed() < QUEUE_EDIT_SETTLE);
     let held = if guard.queue_override_active { guard.queue_override_tracks.as_slice() } else { &[] };
-    let playlist = guard.playlist_track_cache.get(&guard.active_queue_playlist_uri).map_or(&[][..], Vec::as_slice);
+    let playlist = list_as_played(&guard);
     let shown = songs_shown_coming_up(reported, on_screen, just_edited);
     // Where the list held ended before it was changed by hand, if it was. Only this PC's own
     // player takes such changes: on another device they are on screen and no more.
@@ -12524,7 +13108,7 @@ async fn remote_request(
                     on_ui(&ui_weak, move |ui| {
                         state.lock().unwrap().playlist_track_cache.insert(ASKED_URI.to_string(), vec![track]);
                         note_playing_source(&state, None);
-                        play_from_list(&ui.as_weak(), &runtime, &state, &spotify_api, ASKED_URI.to_string(), 0, false);
+                        play_from_list(&ui.as_weak(), &runtime, &state, &spotify_api, ASKED_URI.to_string(), 0, PlayFrom::Elsewhere);
                     })
                     .await?;
                 }
@@ -13051,11 +13635,8 @@ fn left_off_now(state: &Arc<StateMutex<AppState>>) -> Option<left_off::LeftOff> 
     let position_ms = guard.playback_clock.displayed_progress_ms().max(0);
     let track = guard.now_playing.clone().filter(|track| guard.current_track_uri.as_deref() == Some(track.uri.as_str()))?;
     let list_uri = guard.active_queue_playlist_uri.clone();
-    let rest = match guard.playlist_track_cache.get(&list_uri) {
-        // Search results and pages like an album's start one song, not their list.
-        Some(list) if !plays_alone(&list_uri) => left_off::rest_of_list(list, &track.uri, &upcoming, shuffle),
-        _ => Vec::new(),
-    };
+    // A song from search starts by itself, not with its list.
+    let rest = if plays_alone(&list_uri) { Vec::new() } else { left_off::rest_of_list(list_as_played(&guard), &track.uri, &upcoming, shuffle) };
     Some(left_off::LeftOff { track, position_ms, upcoming, rest, list_uri, shuffle, repeat })
 }
 
@@ -13084,6 +13665,7 @@ fn show_left_off(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, left_off: le
         guard.queue_override_active = true;
         if !left_off.list_uri.is_empty() {
             guard.active_queue_playlist_uri = left_off.list_uri.clone();
+            guard.played_whole = None;
         }
         guard.current_album_art_url = art_url.clone();
         guard.left_off_modes = (shuffle, repeat.clone());
@@ -13127,6 +13709,7 @@ fn pick_up_left_off(ui_weak: &slint::Weak<AppWindow>, runtime: &Arc<Runtime>, st
             return;
         }
         let Some(parked) = guard.parked.as_ref() else { return };
+        music_asked_for();
         let position = match from {
             PickUp::WhereItWas => parked.position_ms,
             PickUp::FromTheStart | PickUp::NextSong => 0,
@@ -13292,7 +13875,8 @@ fn show_lyrics(ui: &AppWindow, runtime: &Runtime, state: &Arc<StateMutex<AppStat
                 }
                 Ok(None) => ui.set_lyrics_state("none".into()),
                 Err(error) => {
-                    append_log(&ui, &format!("Lyrics failed: {error}"));
+                    // The lyrics page says so itself, and another page may be open.
+                    write_log(&ui, &format!("Lyrics failed: {error}"));
                     ui.set_lyrics_state("error".into());
                 }
             }
@@ -13730,7 +14314,7 @@ mod queue_edit_tests {
     #[test]
     fn a_change_to_the_queue_is_still_known_as_its_songs_play() {
         let rows = |uris: &[&str]| uris.iter().map(|uri| uri.to_string()).collect::<Vec<_>>();
-        let edit = QueueEdit { rows: rows(&["b", "c", "d"]), ended_with: "e".to_string() };
+        let edit = QueueEdit { rows: rows(&["b", "c", "d"]), ended_with: "e".to_string(), taken_out: Vec::new() };
         assert!(edit.left_these(&rows(&["b", "c", "d"])));
         assert!(edit.left_these(&rows(&["c", "d"])), "a song has played since");
         assert!(!edit.left_these(&rows(&["b", "c"])), "other rows");
@@ -14019,10 +14603,19 @@ mod device_and_queue_tests {
     fn clicking_a_queue_row_plays_on_from_there() {
         let queue = ids(&["b", "c", "d"]);
         let source = ids(&["a", "b", "c", "d", "e", "f"]);
-        assert_eq!(uris_from_queue_click(&queue, 1, &source), ids(&["c", "d", "e", "f"]));
-        assert_eq!(uris_from_queue_click(&queue, 2, &source), ids(&["d", "e", "f"]));
-        assert_eq!(uris_from_queue_click(&queue, 1, &[]), ids(&["c", "d"]), "queue from another app");
-        assert!(uris_from_queue_click(&queue, 3, &source).is_empty());
+        assert_eq!(uris_from_queue_click(&queue, 1, &source, None, false), ids(&["c", "d", "e", "f"]));
+        assert_eq!(uris_from_queue_click(&queue, 2, &source, None, false), ids(&["d", "e", "f"]));
+        assert_eq!(uris_from_queue_click(&queue, 1, &[], None, false), ids(&["c", "d"]), "queue from another app");
+        assert!(uris_from_queue_click(&queue, 3, &source, None, false).is_empty());
+        let mixed_up = ids(&["e", "b", "c"]);
+        assert_eq!(uris_from_queue_click(&mixed_up, 1, &source, None, true), ids(&["b", "c", "d", "f"]), "no row twice in shuffle");
+        // Started whole at c, so a and b come last and nothing comes after them.
+        let from_c = ids(&["c", "d", "e", "f", "a", "b"]);
+        assert_eq!(uris_from_queue_click(&from_c[1..], 3, &from_c, None, false), ids(&["a", "b"]));
+        // d was dragged above b: it isn't played again after c.
+        let moved = ids(&["d", "b", "c"]);
+        assert_eq!(uris_from_queue_click(&moved, 0, &source, Some("d"), false), ids(&["d", "b", "c", "e", "f"]));
+        assert_eq!(uris_from_queue_click(&moved, 0, &source, Some(""), false), moved, "an emptied list has nothing behind it");
     }
 
     #[test]
@@ -14312,5 +14905,90 @@ mod tests {
             "spotify:track:expected",
             now,
         ));
+    }
+}
+
+#[cfg(test)]
+mod list_page_tests {
+    use super::*;
+
+    #[test]
+    fn the_playlist_typed_in_full_comes_before_ones_that_only_hold_the_word() {
+        let mut names = ["Ren and NF singing", "Confetti", "NF Hope", "NF"];
+        names.sort_by_key(|name| name_match(name, "nf"));
+        assert_eq!(names, ["NF", "NF Hope", "Ren and NF singing", "Confetti"]);
+        assert_eq!(name_match("Gym", "nf"), None);
+    }
+
+    #[test]
+    fn a_later_word_counts_even_when_the_letters_come_up_earlier() {
+        assert_eq!(name_match("Info NF", "nf"), Some(2));
+        assert_eq!(name_match("Été 2024", "été"), Some(1));
+    }
+
+    #[test]
+    fn back_retraces_the_pages_and_asking_again_is_no_step() {
+        let list = |uri: &str| Place::List(uri.to_string());
+        let mut trail = Trail::default();
+        assert!(trail.back().is_none());
+        for place in [Place::Home, list("a"), list("a"), Place::Search("nf".into()), list("b")] {
+            trail.arrive(place);
+        }
+        assert!(trail.back() == Some(Place::Search("nf".into())));
+        // Opening the page gone back to doesn't add it again.
+        trail.arrive(Place::Search("nf".into()));
+        assert!(trail.back() == Some(list("a")));
+        assert!(trail.back() == Some(Place::Home));
+        assert!(trail.back().is_none());
+    }
+
+    #[test]
+    fn a_page_that_has_gone_leaves_no_steps_to_it() {
+        let gone = Place::List("gone".into());
+        let mut trail = Trail::default();
+        for place in [Place::Home, gone.clone(), Place::Home, gone.clone()] {
+            trail.arrive(place);
+        }
+        trail.forget(&gone);
+        trail.arrive(Place::Home);
+        assert!(trail.here == Some(Place::Home));
+        assert!(trail.back().is_none());
+    }
+
+    #[test]
+    fn a_whole_list_started_part_way_still_plays_every_song() {
+        let songs: Vec<FullTrack> = ["a", "b", "c"].iter().map(|uri| FullTrack { uri: uri.to_string(), ..Default::default() }).collect();
+        let order = |index, whole| songs_from(&songs, index, whole).map(|song| song.uri.as_str()).collect::<String>();
+        assert_eq!(order(2, true), "cab");
+        assert_eq!(order(0, true), "abc");
+        assert_eq!(order(1, false), "bc");
+        assert_eq!(order(9, false), "");
+    }
+
+    #[test]
+    fn a_page_card_is_known_by_its_spotify_link() {
+        let similar = |id: Option<&str>| home::Similar { artist: models::Artist { id: id.map(str::to_string), name: "NF".into() }, image_url: None };
+        let mut extras = ArtistExtras { found_artists: vec![similar(Some("1")), similar(None)], similar: vec![similar(Some("2"))], ..Default::default() };
+        assert_eq!(page_card(&extras, -1, 0).unwrap().uri, "spotify:artist:1");
+        assert!(page_card(&extras, -1, 1).is_none());
+        assert!(page_card(&extras, -2, 0).is_none());
+        assert_eq!(page_card(&extras, -3, 0).unwrap().uri, "spotify:artist:2");
+        extras.playlists = vec![home::HomeCard { title: "Gym".into(), subtitle: String::new(), uri: "spotify:playlist:3".into(), image_url: None, kind: home::CardKind::Playlist }];
+        assert_eq!(page_card(&extras, -3, 0).unwrap().uri, "spotify:playlist:3");
+    }
+
+    #[test]
+    fn an_albums_artists_are_those_on_every_song() {
+        let song = |names: &[&str]| FullTrack {
+            name: "Song".into(),
+            uri: "spotify:track:x".into(),
+            duration_ms: 1,
+            album: models::Album { id: None, name: "Album".into(), release_date: None, images: Vec::new() },
+            artists: names.iter().map(|name| models::Artist { id: None, name: name.to_string() }).collect(),
+        };
+        let names = |songs: &[FullTrack]| album_artists(songs).into_iter().map(|artist| artist.name).collect::<Vec<_>>();
+        assert_eq!(names(&[song(&["Rihanna", "JAŸ-Z"]), song(&["Rihanna"])]), ["Rihanna"]);
+        assert!(names(&[song(&["Adele"]), song(&["NF"])]).is_empty());
+        assert!(names(&[]).is_empty());
     }
 }
