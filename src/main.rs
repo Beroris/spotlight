@@ -8025,6 +8025,11 @@ fn update_spotify_queue(
     {
         return;
     }
+    let before = guard.spotify_queue_tracks.as_deref().unwrap_or_default();
+    if queue_is_of_the_song_before(guard.spotify_queue_current_uri.as_deref(), before, queue_uri, &queue.queue) {
+        file_log("Spotify named the new song with the queue of the one before, so that queue was left out");
+        return;
+    }
     let just_edited = guard.queue_edited_at.is_some_and(|at| at.elapsed() < QUEUE_EDIT_SETTLE);
     if spotify_queue_replaces_ours(&queue.queue, &guard.queue_override_tracks, just_edited) {
         guard.queue_override_active = false;
@@ -8036,6 +8041,14 @@ fn update_spotify_queue(
 
 fn starts_with_tracks(tracks: &[FullTrack], start: &[FullTrack]) -> bool {
     tracks.len() >= start.len() && tracks.iter().zip(start).all(|(track, other)| track.uri == other.uri)
+}
+
+/// Whether Spotify gives another song the very queue it gave the song before. Going on to the
+/// next song takes at least that song off it, so the queue hasn't caught up with music just
+/// started. Taken as it is, the old songs would show as Next up, and the next change to Next up
+/// would send them to the player behind the new music.
+fn queue_is_of_the_song_before(song_before: Option<&str>, queue_before: &[FullTrack], song: Option<&str>, queue: &[FullTrack]) -> bool {
+    song_before.is_some() && song_before != song && !queue.is_empty() && queue.len() == queue_before.len() && starts_with_tracks(queue, queue_before)
 }
 
 /// Spotify's list is the truth, unless it can't have heard of an edit yet. It only reports the
@@ -14424,6 +14437,17 @@ mod queue_edit_tests {
     fn editing_rows_from_outside_the_playlist_keeps_just_them() {
         let shown = tracks(&["x", "y"]);
         assert_eq!(uris(&queue_to_edit(&shown, &[], &tracks(&["a"]), false)), ["x", "y"]);
+    }
+
+    #[test]
+    fn a_new_song_with_the_old_queue_is_a_late_report() {
+        let old = tracks(&["b", "c", "d"]);
+        assert!(queue_is_of_the_song_before(Some("a"), &old, Some("x"), &tracks(&["b", "c", "d"])));
+        assert!(!queue_is_of_the_song_before(Some("a"), &old, Some("b"), &tracks(&["c", "d"])), "the next song");
+        assert!(!queue_is_of_the_song_before(Some("a"), &old, Some("b"), &tracks(&["c", "d", "e"])), "the next song of a longer list");
+        assert!(!queue_is_of_the_song_before(Some("a"), &old, Some("a"), &old), "the same song asked about again");
+        assert!(!queue_is_of_the_song_before(Some("a"), &[], Some("x"), &[]), "nothing comes up either time");
+        assert!(!queue_is_of_the_song_before(None, &old, Some("x"), &old), "nothing known of before");
     }
 
     #[test]
