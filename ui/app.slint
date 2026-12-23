@@ -995,9 +995,7 @@ component GlassSegments inherits Rectangle {
         width: root.segment-width;
         height: root.segment-height;
         border-radius: 6px;
-        background: AppTheme.text.with-alpha(0.11);
-        border-width: 1px;
-        border-color: AppTheme.text.with-alpha(0.06);
+        background: AppTheme.text.with-alpha(0.13);
         animate x { duration: AppTheme.motion-slow; easing: ease-out; }
     }
     for option[index] in root.options : Rectangle {
@@ -1020,27 +1018,25 @@ component GlassSegments inherits Rectangle {
 }
 
 // A label on the left, its description under it, and whatever control goes on the right.
-// Rows sit in a SettingsGroup: each draws the hairline over itself, and the group cuts off
-// its first row's.
+// Rows sit straight on the page, as songs do: nothing is drawn around or between them, and one
+// that can be clicked lights as a song's row does. Where the page is narrow, a wide control
+// goes under the words.
 component SettingRow inherits Rectangle {
     in property <string> label;
     in property <string> description;
     in property <length> control-width: 44px;
     in property <bool> clickable: false;
     out property <bool> pressed: row-touch.pressed;
+    out property <bool> stacked: root.width < 540px && root.control-width > 180px;
     callback clicked();
 
-    property <length> words-width: root.width - root.control-width - 48px;
+    property <length> words-width: root.stacked ? root.width - 24px : root.width - root.control-width - 56px;
     // A long description runs on to a second line, and the row grows to hold it.
-    height: root.description == "" ? 44px : max(56px, row-description.preferred-height + 41px);
+    property <length> words-height: root.description == "" ? 44px : max(56px, row-description.preferred-height + 41px);
+    height: root.words-height + (root.stacked ? 38px : 0px);
 
-    Rectangle {
-        y: -1px;
-        height: 1px;
-        background: AppTheme.text.with-alpha(0.06);
-    }
     // Only a row that does something lights under the pointer.
-    GlassHover { radius: 0px; strength: 0.7; lit: root.clickable && row-touch.has-hover; pressed: root.clickable && row-touch.pressed; }
+    GlassHover { radius: 10px; lit: root.clickable && row-touch.has-hover; pressed: root.clickable && row-touch.pressed; }
     row-touch := TouchArea {
         mouse-cursor: root.clickable ? pointer : default;
         clicked => {
@@ -1050,8 +1046,8 @@ component SettingRow inherits Rectangle {
         }
 
         Text {
-            x: 16px;
-            y: root.description == "" ? (root.height - self.height) / 2 : 10px;
+            x: 12px;
+            y: root.description == "" ? (root.words-height - self.height) / 2 : 10px;
             width: root.words-width;
             text: root.label;
             color: AppTheme.text;
@@ -1061,7 +1057,7 @@ component SettingRow inherits Rectangle {
         }
         row-description := Text {
             visible: root.description != "";
-            x: 16px;
+            x: 12px;
             y: 30px;
             width: root.words-width;
             height: self.preferred-height;
@@ -1071,8 +1067,10 @@ component SettingRow inherits Rectangle {
             wrap: word-wrap;
         }
         Rectangle {
-            x: root.width - root.control-width - 16px;
+            x: root.stacked ? 12px : root.width - root.control-width - 12px;
+            y: root.stacked ? root.words-height - 6px : 0px;
             width: root.control-width;
+            height: root.stacked ? 32px : root.height;
             @children
         }
     }
@@ -1095,7 +1093,8 @@ component SettingToggle inherits SettingRow {
         // Just under a full pill: at exactly half the height the renderer leaves a stray
         // pixel at each end.
         border-radius: 9.5px;
-        background: root.checked ? AppTheme.accent : AppTheme.text.with-alpha(AppTheme.is-light ? 0.2 : 0.14);
+        // On is the text's color, not the accent: a page of these would shout over the music.
+        background: root.checked ? AppTheme.text.with-alpha(0.92) : AppTheme.text.with-alpha(AppTheme.is-light ? 0.2 : 0.16);
         animate background { duration: AppTheme.motion-spring; easing: ease-out; }
 
         Rectangle {
@@ -1103,7 +1102,7 @@ component SettingToggle inherits SettingRow {
             width: root.pressed ? 17px : 14px;
             height: 14px;
             border-radius: 7px;
-            background: root.checked ? AppTheme.on-accent : AppTheme.text.with-alpha(0.8);
+            background: root.checked ? AppTheme.window-bg : (AppTheme.is-light ? #ffffff : AppTheme.text.with-alpha(0.8));
             animate x, width { duration: AppTheme.motion-spring; easing: ease-out; }
             animate background { duration: AppTheme.motion-spring; easing: ease-out; }
         }
@@ -1249,165 +1248,201 @@ component ShortcutField inherits Rectangle {
     }
 }
 
-// A few settings on one pane, with a small heading over them when they need one. The pane
-// cuts off what reaches past it, which hides the hairline over its first row.
+// A heading over a few settings.
+component SettingsLabel inherits Rectangle {
+    in property <string> text;
+    height: 36px;
+    Text {
+        x: 12px;
+        text: root.text;
+        color: AppTheme.text;
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.1px;
+        vertical-alignment: center;
+    }
+}
+
+// A few settings, under a heading when they need one.
 component SettingsGroup inherits Rectangle {
     in property <string> title;
-    property <length> head: root.title == "" ? 0px : 26px;
-    property <color> ink: AppTheme.is-light ? #000000 : #ffffff;
+    property <length> head: root.title == "" ? 0px : 38px;
 
     height: root.head + group-rows.preferred-height;
 
-    if root.title != "" : Text {
-        x: 2px;
+    if root.title != "" : SettingsLabel {
+        x: 0px;
         y: 0px;
-        height: 18px;
+        width: parent.width;
         text: root.title;
-        color: AppTheme.subtle-text;
-        font-size: 12px;
-        font-weight: 600;
-        vertical-alignment: center;
     }
-    Rectangle {
+    group-rows := VerticalLayout {
         y: root.head;
-        height: group-rows.preferred-height;
-        border-radius: 12px;
-        clip: true;
-        background: root.ink.with-alpha(0.035);
-        border-width: 1px;
-        border-color: root.ink.with-alpha(0.07);
-        group-rows := VerticalLayout {
-            spacing: 1px;
-            @children
-        }
+        height: self.preferred-height;
+        @children
     }
 }
 
-// The same small heading, over something that isn't a group.
-component SettingsLabel inherits Rectangle {
-    in property <string> text;
-    height: 18px;
-    Text {
-        x: 2px;
-        text: root.text;
-        color: AppTheme.subtle-text;
-        font-size: 12px;
-        font-weight: 600;
-        vertical-alignment: center;
-    }
-}
-
-// A small drawing of the window: the library, a few lines of a page, and a player bar.
+// A small drawing of the window as it looks now: the page's color fading down it, the library's
+// covers, a page, what's playing, and the player bar.
 component MiniWindow inherits Rectangle {
     in property <bool> light: false;
-    // Which player bar to draw: "Docked", "Bar", "Islands", or none.
-    in property <string> bar: "";
+    // Which player bar to draw: "Docked", "Bar" or "Islands".
+    in property <string> bar: "Docked";
+    in property <image> art;
     property <color> ink: root.light ? #000000 : #ffffff;
-    property <color> bar-ink: root.ink.with-alpha(root.light ? 0.5 : 0.6);
+    property <color> base: root.light ? #f2f2f2 : #121212;
+    property <color> top: AppTheme.flat ? root.base
+        : AppTheme.is-light == root.light ? AppTheme.ambient : AppTheme.ambient.mix(root.base, 0.22);
+    property <color> bar-fill: root.light ? #dedede : #303030;
+    property <length> bar-y: root.height - (root.bar == "Docked" ? 16px : 21px);
 
-    background: root.light ? #f1f1f3 : #0e0e0e;
+    background: @linear-gradient(180deg, root.top 0%, root.base 85%);
 
+    for i in 6 : Rectangle {
+        x: 8px;
+        y: 9px + i * 13px;
+        width: 9px;
+        height: 9px;
+        border-radius: 2px;
+        background: root.ink.with-alpha(0.16);
+    }
     Rectangle {
-        x: 6px;
-        y: 6px;
+        x: 26px;
+        y: 9px;
+        width: (parent.width - 72px) * 0.5;
+        height: 7px;
+        border-radius: 2px;
+        background: root.ink.with-alpha(0.34);
+    }
+    for i in 4 : Rectangle {
+        x: 26px;
+        y: 25px + i * 11px;
+        width: (parent.width - 72px) * (mod(i, 2) == 0 ? 0.92 : 0.74);
+        height: 4px;
+        border-radius: 2px;
+        background: root.ink.with-alpha(0.13);
+    }
+    Rectangle {
+        x: parent.width - 38px;
+        y: 9px;
         width: 30px;
-        height: parent.height - 12px - (root.bar == "" ? 0px : (root.bar == "Docked" ? 11px : 16px));
+        height: 30px;
         border-radius: 3px;
-        background: root.ink.with-alpha(0.08);
+        clip: true;
+        background: root.ink.with-alpha(0.16);
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.art;
+            image-fit: cover;
+        }
     }
-    Rectangle {
-        x: 42px;
-        y: 6px;
-        width: parent.width - 48px;
-        height: 8px;
-        border-radius: 2px;
-        background: root.ink.with-alpha(0.11);
+    for i in 2 : Rectangle {
+        x: parent.width - 38px;
+        y: 45px + i * 7px;
+        width: i == 0 ? 24px : 16px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.ink.with-alpha(i == 0 ? 0.3 : 0.16);
     }
-    Rectangle {
-        x: 42px;
-        y: 20px;
-        width: parent.width - 86px;
-        height: 5px;
-        border-radius: 2px;
-        background: root.ink.with-alpha(0.07);
-    }
+
+    // The bar's back, whole or in three.
     if root.bar == "Docked" : Rectangle {
         x: 0px;
-        y: parent.height - 11px;
+        y: root.bar-y;
         width: parent.width;
-        height: 11px;
-        background: root.bar-ink;
+        height: 16px;
+        background: root.bar-fill;
     }
     if root.bar == "Bar" : Rectangle {
-        x: 6px;
-        y: parent.height - 17px;
-        width: parent.width - 12px;
-        height: 11px;
+        x: 8px;
+        y: root.bar-y;
+        width: parent.width - 16px;
+        height: 15px;
         border-radius: 5px;
-        background: root.bar-ink;
+        background: root.bar-fill;
     }
     if root.bar == "Islands" : Rectangle {
-        y: parent.height - 17px;
-        height: 11px;
-        Rectangle {
-            x: 6px;
-            width: 40px;
+        y: root.bar-y;
+        height: 15px;
+        for i in 3 : Rectangle {
+            x: i == 0 ? 8px : (i == 1 ? 48px : parent.width - 42px);
+            width: i == 1 ? parent.width - 96px : 34px;
             border-radius: 5px;
-            background: root.bar-ink;
+            background: root.bar-fill;
         }
-        Rectangle {
-            x: (parent.width - 60px) / 2;
-            width: 60px;
-            border-radius: 5px;
-            background: root.bar-ink;
-        }
-        Rectangle {
-            x: parent.width - 46px;
-            width: 40px;
-            border-radius: 5px;
-            background: root.bar-ink;
-        }
+    }
+    // Play, the song's line and the volume, on whichever it is.
+    Rectangle {
+        x: root.bar == "Docked" ? 10px : 21px;
+        y: root.bar-y + (root.bar == "Docked" ? 4px : 3.5px);
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.ink.with-alpha(0.85);
+    }
+    Rectangle {
+        x: 60px;
+        y: root.bar-y + (root.bar == "Docked" ? 7px : 6.5px);
+        width: parent.width - 120px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.ink.with-alpha(0.4);
+    }
+    Rectangle {
+        x: parent.width - 34px;
+        y: root.bar-y + (root.bar == "Docked" ? 7px : 6.5px);
+        width: 18px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.ink.with-alpha(0.4);
     }
 }
 
-// One of a few choices shown as pictures. The chosen one has a bright rim.
+// One of a few choices shown as pictures. The chosen one has a ring around it, as the chosen
+// accent color does.
 component PickTile inherits Rectangle {
     in property <string> caption;
     in property <bool> chosen;
     callback clicked();
-    property <color> ink: AppTheme.is-light ? #000000 : #ffffff;
 
-    height: 106px;
-    border-radius: 12px;
-    background: root.ink.with-alpha(root.chosen ? 0.06 : (tile-touch.has-hover ? 0.055 : 0.035));
-    border-width: 1px;
-    border-color: root.ink.with-alpha(root.chosen ? 0.5 : 0.07);
-    animate border-color { duration: AppTheme.motion-duration; easing: ease-out; }
+    height: 146px;
 
     Rectangle {
-        x: 10px;
-        y: 10px;
-        width: parent.width - 20px;
-        height: 64px;
-        border-radius: 7px;
+        y: 0px;
+        height: 116px;
+        border-radius: 13px;
+        border-width: 1.5px;
+        border-color: AppTheme.text.with-alpha(root.chosen ? 0.75 : 0);
+        animate border-color { duration: AppTheme.motion-duration; easing: ease-out; }
+    }
+    Rectangle {
+        x: 4px;
+        y: 4px;
+        width: parent.width - 8px;
+        height: 108px;
+        border-radius: 9px;
         clip: true;
         @children
-        // An edge for the picture, as a light one would melt into a light tile.
+        // An edge for the picture, as it would melt into the page it's a picture of.
         Rectangle {
-            border-radius: 7px;
+            border-radius: 9px;
             border-width: 1px;
-            border-color: root.ink.with-alpha(0.08);
+            border-color: AppTheme.text.with-alpha(0.1);
         }
     }
     Text {
-        y: 80px;
+        x: 4px;
+        y: 122px;
+        width: parent.width - 8px;
         height: 18px;
         text: root.caption;
-        color: root.chosen ? AppTheme.text : AppTheme.secondary-text;
-        font-size: 12px;
+        color: root.chosen || tile-touch.has-hover ? AppTheme.text : AppTheme.subtle-text;
+        font-size: 13px;
         font-weight: 500;
-        horizontal-alignment: center;
         vertical-alignment: center;
+        animate color { duration: AppTheme.motion-duration; easing: ease-out; }
     }
     tile-touch := TouchArea {
         mouse-cursor: pointer;
@@ -1415,38 +1450,37 @@ component PickTile inherits Rectangle {
     }
 }
 
-// A page in the list down the left of Settings.
+// A page in the list down the left of Settings, or in a row over it where there's no room
+// beside. It reads as Next up and Recently played do: the page that shows is the bright one.
 component SettingsNavItem inherits Rectangle {
     in property <string> name;
     in property <image> icon;
     in property <bool> chosen;
+    in property <bool> in-row: false;
     callback clicked();
-    property <color> tint: root.chosen || nav-touch.has-hover ? AppTheme.text : AppTheme.secondary-text;
+    property <color> tint: root.chosen ? AppTheme.text : (nav-touch.has-hover ? AppTheme.secondary-text : AppTheme.subtle-text);
     animate tint { duration: AppTheme.motion-duration; easing: ease-out; }
 
-    height: 34px;
-    border-radius: 8px;
-    GlassHover { chosen: root.chosen; lit: nav-touch.has-hover; pressed: nav-touch.pressed; }
-    Image {
-        x: 10px;
-        width: 16px;
-        height: 16px;
+    height: 36px;
+    width: root.in-row ? ceil(nav-name.preferred-width / 1phx) * 1phx : 168px;
+    if !root.in-row : Image {
+        x: 0px;
+        width: 18px;
+        height: 18px;
         source: root.icon;
         colorize: root.tint;
         image-fit: contain;
     }
-    Text {
-        x: 38px;
-        width: parent.width - 48px;
+    nav-name := Text {
+        x: root.in-row ? 0px : 30px;
         text: root.name;
         color: root.tint;
-        font-size: 13px;
-        font-weight: 500;
+        font-size: root.in-row ? 13px : 15px;
+        font-weight: 600;
         vertical-alignment: center;
-        overflow: elide;
     }
     nav-touch := TouchArea {
-        mouse-cursor: pointer;
+        mouse-cursor: root.chosen ? MouseCursor.default : MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -3808,6 +3842,18 @@ export component AppWindow inherits Window {
     // The lyrics opened, or the song changed while they were open.
     callback lyrics_wanted();
     in-out property <bool> stage_open: false;
+    // Settings takes the middle over any page, and closing it shows that page again.
+    property <bool> stage-shown: root.stage_open && !root.show_settings;
+    property <bool> lyrics-shown: root.lyrics_open && !root.show_settings;
+    // The cover was clicked, so the stage opens or closes. Under Settings it only comes back.
+    function toggle-stage() {
+        if (root.stage-shown) {
+            root.close-stage();
+        } else {
+            root.show_settings = false;
+            root.stage_open = true;
+        }
+    }
     changed stage_open => {
         if (root.stage_open) {
             root.lyrics-behind-stage = root.lyrics_open;
@@ -4760,6 +4806,7 @@ export component AppWindow inherits Window {
             root.record_shortcut("");
         }
         if (root.show_settings) {
+            root.page-enter();
             root.refresh_output_devices();
             root.measure_cover_cache();
             root.measure_song_cache();
@@ -5534,7 +5581,7 @@ export component AppWindow inherits Window {
                     clip: true;
 
                     // Signed out
-                    if !root.signed_in : VerticalLayout {
+                    if !root.signed_in && !root.show_settings : VerticalLayout {
                         alignment: center;
                         spacing: 14px;
                         padding: 40px;
@@ -5580,7 +5627,7 @@ export component AppWindow inherits Window {
 
                     // Home
                     Rectangle {
-                        property <float> fade: root.stage_open || root.lyrics_open ? 0 : 1;
+                        property <float> fade: root.stage_open || root.lyrics_open || root.show_settings ? 0 : 1;
                         animate fade { duration: AppTheme.motion-spring; easing: ease-out; }
                         visible: root.signed_in && root.show_home && self.fade > 0.01;
                         opacity: self.fade > 0.01 ? self.fade : 1;
@@ -6108,7 +6155,7 @@ export component AppWindow inherits Window {
 
                     // Track view
                     Rectangle {
-                      property <float> fade: root.stage_open || root.lyrics_open ? 0 : 1;
+                      property <float> fade: root.stage_open || root.lyrics_open || root.show_settings ? 0 : 1;
                       animate fade { duration: AppTheme.motion-spring; easing: ease-out; }
                       visible: root.signed_in && !root.show_home && self.fade > 0.01;
                       opacity: self.fade > 0.01 ? self.fade : 1;
@@ -6624,7 +6671,7 @@ export component AppWindow inherits Window {
                                     item: row;
                                     playing: root.current_track_uri != "" && row.uri == root.current_track_uri;
                                     paused: !root.is_playing;
-                                    unseen: root.window_hidden || root.mini_mode || root.show_home || root.stage_open || root.lyrics_open;
+                                    unseen: root.window_hidden || root.mini_mode || root.show_home || root.stage_open || root.lyrics_open || root.show_settings;
                                     selected: root.selected_liked_song_index == index;
                                     show-album: root.album-column;
                                     playing-icon: root.volume_icon;
@@ -6738,13 +6785,13 @@ export component AppWindow inherits Window {
 
                     // Stage: the current song, large, in place of the list.
                     stage := Rectangle {
-                        property <float> fade: root.stage_open ? 1 : 0;
+                        property <float> fade: root.stage-shown ? 1 : 0;
                         animate fade { duration: AppTheme.motion-slow; easing: ease-out; }
                         visible: self.fade > 0.01;
                         opacity: self.fade > 0.01 ? self.fade : 1;
 
                         property <length> art-size: max(200px, min(min(self.width - 96px, self.height - 200px - 70px), 620px));
-                        property <length> shown-size: root.stage_open ? self.art-size : self.art-size * 0.88;
+                        property <length> shown-size: root.stage-shown ? self.art-size : self.art-size * 0.88;
                         animate shown-size { duration: AppTheme.reduce-motion ? 0ms : 420ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                         // Eases in and out over 14 seconds while the stage is open and music plays.
                         // Moves about a fifth of a pixel a step, so 15 steps a second looks the same as
@@ -6755,7 +6802,7 @@ export component AppWindow inherits Window {
                         property <float> drift: 1 + 0.08 * self.drift-phase * self.drift-phase * (3 - 2 * self.drift-phase);
                         Timer {
                             interval: 66ms;
-                            running: root.stage_open && root.is_playing && !AppTheme.reduce-motion && !root.window_hidden;
+                            running: root.stage-shown && root.is_playing && !AppTheme.reduce-motion && !root.window_hidden;
                             triggered => {
                                 stage.drift-phase = max(0, min(1, stage.drift-phase + stage.drift-way * 0.066 / 14));
                                 if (stage.drift-phase >= 1) { stage.drift-way = -1; }
@@ -6848,7 +6895,7 @@ export component AppWindow inherits Window {
 
                     // Lyrics: the song's words, large, in place of the list.
                     lyrics-page := Rectangle {
-                        property <float> fade: root.lyrics_open ? 1 : 0;
+                        property <float> fade: root.lyrics-shown ? 1 : 0;
                         animate fade { duration: AppTheme.motion-slow; easing: ease-out; }
                         visible: self.fade > 0.01;
                         opacity: self.fade > 0.01 ? self.fade : 1;
@@ -6866,6 +6913,951 @@ export component AppWindow inherits Window {
                             }
                             close => { root.lyrics_open = false; }
                             retry => { root.lyrics_wanted(); }
+                        }
+                    }
+
+                    // Settings: a page like the others, on the window's own color, with the library,
+                    // the queue and the player bar still around it. Exists only while open.
+                    settings-face := Rectangle {
+                        property <float> open: root.show_settings ? 1 : 0;
+                        animate open { duration: AppTheme.motion-spring; easing: ease-out; }
+                        visible: self.open > 0.01;
+                        opacity: self.open > 0.01 ? self.open : 1;
+
+                        if root.show_settings || settings-face.open > 0.01 : settings-panel := Rectangle {
+                            // The page that shows. Developer's page goes away with its switch.
+                            property <int> page: root.settings-page == 5 && !root.developer_mode ? 0 : root.settings-page;
+                            // Stays true once typing starts, or the field would vanish at the first letter.
+                            property <bool> asks-client-id: false;
+                            function open-afresh() {
+                                self.asks-client-id = root.client_id == "";
+                                // Signed out, the account is what needs doing first.
+                                root.settings-page = root.signed_in ? 0 : 4;
+                                settings-scroll.viewport-y = 0px;
+                            }
+                            init => { self.open-afresh(); }
+                            // Opened again before it had faded away, this is still the same panel.
+                            property <bool> showing: root.show_settings;
+                            changed showing => {
+                                if (self.showing) {
+                                    self.open-afresh();
+                                }
+                            }
+                            // Each page opens at its top, and a half-given reset is dropped.
+                            changed page => {
+                                settings-scroll.viewport-y = 0px;
+                                root.reset-armed = false;
+                                root.page-enter();
+                            }
+                            // Each page's name and its icon. Developer comes after these, when it's on.
+                            property <[{name: string, icon: image}]> pages: [
+                                { name: "General", icon: Glyphs.page-general },
+                                { name: "Playback", icon: Glyphs.page-playback },
+                                { name: "Appearance", icon: Glyphs.page-appearance },
+                                { name: "Shortcuts", icon: Glyphs.page-shortcuts },
+                                { name: "Account", icon: Glyphs.page-account },
+                            ];
+                            function show-page(page: int) {
+                                root.settings-page = page;
+                                keys.focus();
+                            }
+
+                            // Too narrow for the list beside the page: it goes in a row over it.
+                            property <bool> narrow: self.width < 740px;
+                            // It starts where Home does. Only a very wide middle moves it in, so the page
+                            // isn't left at one side of an empty window.
+                            property <length> frame-width: min(self.width - 48px, 920px);
+                            property <length> frame-x: round(max(24px, (self.width - 1320px) / 2) / 1phx) * 1phx;
+                            property <length> nav-width: self.narrow ? 0px : 216px;
+                            property <length> body-y: self.narrow ? 106px : 66px;
+
+                            // A click on nothing leaves a text box.
+                            TouchArea {
+                                clicked => { keys.focus(); }
+                            }
+
+                            Text {
+                                x: settings-panel.frame-x;
+                                y: 0px;
+                                height: 62px;
+                                text: "Settings";
+                                color: AppTheme.text;
+                                font-size: 26px;
+                                font-weight: 700;
+                                letter-spacing: -0.3px;
+                                vertical-alignment: center;
+                            }
+                            QueueGlyph {
+                                x: parent.width - self.width - 16px;
+                                y: 18px;
+                                clicked => { root.show_settings = false; }
+                            }
+
+                            // The list of pages.
+                            if !settings-panel.narrow : VerticalLayout {
+                                x: settings-panel.frame-x;
+                                y: settings-panel.body-y;
+                                width: 168px;
+                                height: self.preferred-height;
+                                spacing: 2px;
+                                for item[index] in settings-panel.pages : SettingsNavItem {
+                                    name: item.name;
+                                    icon: item.icon;
+                                    chosen: settings-panel.page == index;
+                                    clicked => { settings-panel.show-page(index); }
+                                }
+                                if root.developer_mode : SettingsNavItem {
+                                    name: "Developer";
+                                    icon: Glyphs.page-developer;
+                                    chosen: settings-panel.page == 5;
+                                    clicked => { settings-panel.show-page(5); }
+                                }
+                            }
+                            if settings-panel.narrow : HorizontalLayout {
+                                x: settings-panel.frame-x;
+                                y: 60px;
+                                width: self.preferred-width;
+                                height: 36px;
+                                spacing: root.developer_mode ? 12px : 20px;
+                                for item[index] in settings-panel.pages : SettingsNavItem {
+                                    in-row: true;
+                                    name: item.name;
+                                    chosen: settings-panel.page == index;
+                                    clicked => { settings-panel.show-page(index); }
+                                }
+                                if root.developer_mode : SettingsNavItem {
+                                    in-row: true;
+                                    name: "Developer";
+                                    chosen: settings-panel.page == 5;
+                                    clicked => { settings-panel.show-page(5); }
+                                }
+                            }
+
+                            // The chosen page. A row's fill reaches 12px past its words on either
+                            // side, so the words line up with the rest.
+                            Rectangle {
+                                x: settings-panel.frame-x + settings-panel.nav-width - 12px;
+                                y: settings-panel.body-y;
+                                width: settings-panel.frame-width - settings-panel.nav-width + 24px;
+                                height: parent.height - self.y;
+                                clip: true;
+
+                                settings-scroll := ScrollView {
+                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    viewport-width: self.visible-width;
+                                    // Whole pixels, so the words stay sharp.
+                                    changed viewport-y => { self.viewport-y = round(self.viewport-y / 1phx) * 1phx; }
+
+                                    VerticalLayout {
+                                        x: 0px;
+                                        width: settings-scroll.visible-width;
+                                        padding-top: root.rise(root.page-in);
+                                        // Clear of the player bar.
+                                        padding-bottom: 116px;
+                                        alignment: start;
+                                        opacity: root.page-in;
+
+                                        // ── General ──
+                                        if settings-panel.page == 0 : VerticalLayout {
+                                            spacing: 20px;
+
+                                            // Only while a newer version is out.
+                                            if root.update_version != "" : SettingsGroup {
+                                                title: "New version";
+                                                SettingRow {
+                                                    label: "Spotlight " + root.update_version + " is out";
+                                                    description: root.update_busy == "downloading" ? "Downloading… " + round(root.update_progress * 100) + "%"
+                                                        : root.update_busy == "installing" ? "Installing…"
+                                                        : root.update_confirming ? "GitHub lists no checksum for this file, so Spotlight can't check it's the real one."
+                                                        : root.update_error != "" ? root.update_error
+                                                        : root.update_installs_here ? "Updating restarts Spotlight, so the music stops for a moment."
+                                                        : "This copy can't update itself. Download the new version from GitHub.";
+                                                    control-width: root.update_confirming && root.update_busy == "" ? 252px : 222px;
+                                                    TextButton {
+                                                        x: 0px;
+                                                        text: "What's new";
+                                                        button-width: 106px;
+                                                        clicked => { root.open_update_notes(); }
+                                                    }
+                                                    TextButton {
+                                                        x: 116px;
+                                                        text: !root.update_installs_here ? "Download"
+                                                            : root.update_busy == "downloading" ? round(root.update_progress * 100) + "%"
+                                                            : root.update_confirming ? "Update anyway"
+                                                            : "Update";
+                                                        primary: true;
+                                                        enabled: root.update_busy == "";
+                                                        button-width: root.update_confirming && root.update_busy == "" ? 136px : 106px;
+                                                        clicked => { root.install_update(); }
+                                                    }
+                                                }
+                                            }
+
+                                            if root.is-windows : SettingsGroup {
+                                                title: "Window";
+                                                SettingToggle { label: "Minimize to tray"; description: "Keep running in the tray when minimized."; checked <=> root.minimize_to_tray; toggled => { root.save_settings(); } }
+                                                SettingToggle { label: "Close to tray"; description: "The close button hides the window instead of quitting."; checked <=> root.close_to_tray; toggled => { root.save_settings(); } }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Startup";
+                                                if root.is_linux : SettingToggle { label: "Open at sign-in"; description: "Start Spotlight, minimized, when you sign in to this computer."; checked <=> root.open_at_sign_in; toggled => { root.open_at_sign_in_changed(root.open_at_sign_in); } }
+                                                SettingToggle { label: "Start minimized"; description: "Open quietly in the background."; checked <=> root.start_minimized; toggled => { root.save_settings(); } }
+                                                if root.is-windows : SettingToggle { label: "Start in the tray at sign-in"; description: "When Spotlight starts with Windows, it waits in the tray."; checked <=> root.tray_at_sign_in; toggled => { root.save_settings(); } }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Resources";
+                                                SettingToggle { label: "Save resources in the background"; description: "Check Spotify less often when Spotlight isn't in front."; checked <=> root.low_resource_mode; toggled => { root.save_settings(); } }
+                                                SettingRow {
+                                                    label: "Saved covers";
+                                                    description: root.cover_cache_note != "" ? root.cover_cache_note : "Album covers kept on " + root.this-computer + ", so they show at once.";
+                                                    control-width: 80px;
+                                                    TextButton {
+                                                        text: "Clear";
+                                                        button-width: 80px;
+                                                        enabled: root.cover_cache_clearable;
+                                                        clicked => { root.clear_cover_cache(); }
+                                                    }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Updates";
+                                                SettingRow {
+                                                    label: "Spotlight " + root.app_version;
+                                                    description: root.update_busy == "checking" ? "Checking for updates…"
+                                                        : root.update_version != "" ? "Version " + root.update_version + " is out."
+                                                        : root.update_note != "" ? root.update_note
+                                                        : "New versions come from Spotlight's page on GitHub.";
+                                                    control-width: 112px;
+                                                    if root.is-windows : TextButton {
+                                                        text: root.update_busy == "checking" ? "Checking…" : "Check now";
+                                                        enabled: root.update_busy == "";
+                                                        button-width: 112px;
+                                                        clicked => { root.check_for_update(); }
+                                                    }
+                                                }
+                                                if root.is-windows : SettingToggle { label: "Check for updates"; description: "Look for a new version when Spotlight opens, and once a day."; checked <=> root.check_for_updates; toggled => { root.save_settings(); } }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Advanced";
+                                                SettingToggle { label: "Developer options"; description: "Show connection details, logs and advanced settings."; checked <=> root.developer_mode; toggled => { root.save_settings(); } }
+                                            }
+                                        }
+
+                                        // ── Playback ──
+                                        if settings-panel.page == 1 : VerticalLayout {
+                                            spacing: 20px;
+
+                                            SettingsGroup {
+                                                title: "Sound";
+                                                device-row := SettingRow {
+                                                    label: "Output device";
+                                                    description: root.output_device_missing ? (root.is_mac ? "Not connected right now, so Spotlight is using the Mac's own choice." : root.is_linux ? "Not connected right now, so Spotlight is using the system default." : "Not connected right now, so Spotlight is using the Windows default.") : (root.is_mac ? "Where Spotlight plays, whatever the Mac is set to." : root.is_linux ? "Where Spotlight plays, whatever the system is set to." : "Where Spotlight plays, whatever Windows is set to.");
+                                                    control-width: 260px;
+                                                    clickable: true;
+                                                    clicked => {
+                                                        root.refresh_output_devices();
+                                                        device-menu.show();
+                                                    }
+                                                    device-box := Rectangle {
+                                                        x: device-row.stacked ? 0px : 260px - self.width;
+                                                        width: min(260px, device-label.preferred-width + 40px);
+                                                        height: 32px;
+                                                        border-radius: 8px;
+                                                        background: AppTheme.text.with-alpha(0.07);
+                                                        border-width: 1px;
+                                                        border-color: AppTheme.text.with-alpha(0.06);
+                                                        device-label := Text {
+                                                            x: 12px;
+                                                            width: parent.width - 40px;
+                                                            text: root.output_device == "" ? root.default-device-label : root.output_device;
+                                                            color: AppTheme.text;
+                                                            font-size: 13px;
+                                                            font-weight: 600;
+                                                            horizontal-alignment: left;
+                                                            overflow: elide;
+                                                        }
+                                                        Path {
+                                                            x: parent.width - 22px;
+                                                            width: 10px;
+                                                            height: 10px;
+                                                            commands: "M2 4 L6 8 L10 4";
+                                                            viewbox-width: 12;
+                                                            viewbox-height: 12;
+                                                            fill: transparent;
+                                                            stroke: AppTheme.subtle-text;
+                                                            stroke-width: 1.4px;
+                                                        }
+                                                    }
+                                                    device-menu := PopupWindow {
+                                                        close-policy: close-on-click-outside;
+                                                        width: 320px;
+                                                        height: min(368px, 41px + root.output_devices.length * 34px);
+                                                        // `parent` is the whole row here, not the box its control sits in.
+                                                        x: device-row.stacked ? 12px : parent.width - self.width - 12px;
+                                                        y: device-row.stacked ? parent.height - 8px : (parent.height + 32px) / 2 + 4px;
+
+                                                        MenuSurface {
+                                                            blur: root.bar_blur;
+                                                            page-y: device-box.absolute-position.y + device-box.height + 4px;
+                                                            device-list := ScrollView {
+                                                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                                                viewport-width: self.visible-width;
+                                                                VerticalLayout {
+                                                                    x: 0px;
+                                                                    width: device-list.visible-width;
+                                                                    padding-left: 4px;
+                                                                    padding-right: 4px;
+                                                                    padding-top: 3px;
+                                                                    padding-bottom: 3px;
+                                                                    spacing: 2px;
+                                                                    alignment: start;
+                                                                    MenuItem {
+                                                                        text: root.default-device-label;
+                                                                        ticked: root.output_device == "";
+                                                                        clicked => {
+                                                                            // Last: closing destroys this row and its name.
+                                                                            root.output_device = "";
+                                                                            root.output_device_missing = false;
+                                                                            root.save_settings();
+                                                                            device-menu.close();
+                                                                        }
+                                                                    }
+                                                                    Divider { height: 1px; background: AppTheme.text.transparentize(0.9); }
+                                                                    for name in root.output_devices : MenuItem {
+                                                                        text: name;
+                                                                        ticked: root.output_device == name;
+                                                                        clicked => {
+                                                                            // Last: closing destroys this row and its name.
+                                                                            root.output_device = name;
+                                                                            root.output_device_missing = false;
+                                                                            root.save_settings();
+                                                                            device-menu.close();
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                SettingSegments {
+                                                    label: "Audio quality";
+                                                    description: "Higher quality uses more data.";
+                                                    options: ["Low", "Normal", "High"];
+                                                    selected: root.audio_quality == "Low" ? 0 : (root.audio_quality == "Normal" ? 1 : 2);
+                                                    chosen(index) => {
+                                                        root.audio_quality = index == 0 ? "Low" : (index == 1 ? "Normal" : "High");
+                                                        root.save_settings();
+                                                    }
+                                                }
+                                                SettingToggle { label: "Even out volume"; description: "Keep songs at a similar loudness."; checked <=> root.normalize_volume; toggled => { root.save_settings(); } }
+                                                SettingSegments {
+                                                    label: "Crossfade";
+                                                    description: "Fade each song into the next. Albums played in order run on.";
+                                                    options: ["Off", "3 s", "5 s", "8 s", "12 s"];
+                                                    segment-width: 52px;
+                                                    selected: root.crossfade_seconds <= 0 ? 0 : (root.crossfade_seconds <= 3 ? 1 : (root.crossfade_seconds <= 5 ? 2 : (root.crossfade_seconds <= 8 ? 3 : 4)));
+                                                    chosen(index) => {
+                                                        root.crossfade_seconds = [0, 3, 5, 8, 12][index];
+                                                        root.save_settings();
+                                                    }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Saved songs";
+                                                SettingSegments {
+                                                    label: "Keep played songs";
+                                                    description: "Songs you've played before start at once and use no data. They play only in Spotlight.";
+                                                    options: ["Off", "2 GB", "5 GB", "10 GB", "20 GB"];
+                                                    segment-width: 58px;
+                                                    selected: root.song_cache_gb <= 0 ? 0 : (root.song_cache_gb <= 2 ? 1 : (root.song_cache_gb <= 5 ? 2 : (root.song_cache_gb <= 10 ? 3 : 4)));
+                                                    chosen(index) => {
+                                                        root.song_cache_gb = [0, 2, 5, 10, 20][index];
+                                                        root.save_settings();
+                                                    }
+                                                }
+                                                SettingRow {
+                                                    label: "Saved so far";
+                                                    description: root.song_cache_note != "" ? root.song_cache_note : "Songs kept on " + root.this-computer + ".";
+                                                    control-width: 80px;
+                                                    TextButton {
+                                                        text: "Clear";
+                                                        button-width: 80px;
+                                                        enabled: root.song_cache_clearable;
+                                                        clicked => { root.clear_song_cache(); }
+                                                    }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Volume";
+                                                SettingToggle { label: "Remember volume"; description: "Start at the volume you last used."; checked <=> root.remember_volume; toggled => { root.save_settings(); } }
+                                                SettingSegments {
+                                                    label: "Volume from other devices";
+                                                    description: "Spotlight follows only your other Spotlight apps, as far as it can tell.";
+                                                    options: ["Any app", "Spotlight", "No one"];
+                                                    segment-width: 80px;
+                                                    selected: root.volume_from == "Spotlight" ? 1 : (root.volume_from == "None" ? 2 : 0);
+                                                    chosen(index) => {
+                                                        root.volume_from = ["Any", "Spotlight", "None"][index];
+                                                        root.save_settings();
+                                                    }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "What plays";
+                                                SettingToggle { label: "Keep playing the list"; description: "After the song you pick, carry on with the rest of the list."; checked <=> root.autoplay_similar; toggled => { root.save_settings(); } }
+                                                SettingToggle { label: "Autoplay"; description: "When your music runs out, carry on with songs like it."; checked <=> root.similar_songs; toggled => { root.save_settings(); } }
+                                                SettingToggle { label: "Resume when Spotlight opens"; description: "Picks up where you left off, even if another device is playing."; checked <=> root.resume_on_startup; toggled => { root.save_settings(); } }
+                                            }
+                                        }
+
+                                        // ── Appearance ──
+                                        if settings-panel.page == 2 : VerticalLayout {
+                                            spacing: 20px;
+
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    SettingsLabel { text: "Theme"; }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        PickTile {
+                                                            caption: "System";
+                                                            chosen: root.theme_mode == "System";
+                                                            clicked => { root.theme_mode = "System"; root.save_settings(); }
+                                                            MiniWindow { bar: root.bar_shape; art: root.album_art; }
+                                                            // The right half, in the light theme. The picture is 8px narrower than its tile.
+                                                            Rectangle {
+                                                                x: (parent.width - 8px) / 2;
+                                                                width: (parent.width - 8px) / 2;
+                                                                clip: true;
+                                                                MiniWindow {
+                                                                    x: -parent.width;
+                                                                    width: parent.width * 2;
+                                                                    light: true;
+                                                                    bar: root.bar_shape;
+                                                                    art: root.album_art;
+                                                                }
+                                                            }
+                                                        }
+                                                        PickTile {
+                                                            caption: "Dark";
+                                                            chosen: root.theme_mode == "Dark";
+                                                            clicked => { root.theme_mode = "Dark"; root.save_settings(); }
+                                                            MiniWindow { bar: root.bar_shape; art: root.album_art; }
+                                                        }
+                                                        PickTile {
+                                                            caption: "Light";
+                                                            chosen: root.theme_mode == "Light";
+                                                            clicked => { root.theme_mode = "Light"; root.save_settings(); }
+                                                            MiniWindow { light: true; bar: root.bar_shape; art: root.album_art; }
+                                                        }
+                                                    }
+                                                }
+                                                SettingsGroup {
+                                                    SettingRow {
+                                                        label: "Accent color";
+                                                        description: "Used for what's playing and for main buttons.";
+                                                        control-width: 124px;
+                                                        HorizontalLayout {
+                                                            spacing: 4px;
+                                                            alignment: end;
+                                                            for swatch in [
+                                                                { name: "Green", tint: #1ed760 },
+                                                                { name: "Blue", tint: #4e9cff },
+                                                                { name: "Purple", tint: #ab84ff },
+                                                                { name: "White", tint: AppTheme.is-light ? #18181b : #e6e6e6 },
+                                                            ] : VerticalLayout {
+                                                                alignment: center;
+                                                                AccentSwatch {
+                                                                    tint: swatch.tint;
+                                                                    chosen: root.accent_color == swatch.name;
+                                                                    clicked => {
+                                                                        root.accent_color = swatch.name;
+                                                                        root.save_settings();
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    SettingToggle { label: "Album colors"; description: "Tint the window with the current album's color."; checked <=> root.album_colors; toggled => { root.save_settings(); } }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    SettingsLabel { text: "Player bar"; }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        PickTile {
+                                                            caption: "Docked";
+                                                            chosen: root.bar_shape == "Docked";
+                                                            clicked => { root.bar_shape = "Docked"; root.save_settings(); }
+                                                            MiniWindow { light: AppTheme.is-light; bar: "Docked"; art: root.album_art; }
+                                                        }
+                                                        PickTile {
+                                                            caption: "Floating";
+                                                            chosen: root.bar_shape == "Bar";
+                                                            clicked => { root.bar_shape = "Bar"; root.save_settings(); }
+                                                            MiniWindow { light: AppTheme.is-light; bar: "Bar"; art: root.album_art; }
+                                                        }
+                                                        PickTile {
+                                                            caption: "Islands";
+                                                            chosen: root.bar_shape == "Islands";
+                                                            clicked => { root.bar_shape = "Islands"; root.save_settings(); }
+                                                            MiniWindow { light: AppTheme.is-light; bar: "Islands"; art: root.album_art; }
+                                                        }
+                                                    }
+                                                }
+                                                SettingsGroup {
+                                                    SettingSegments {
+                                                        label: "Song";
+                                                        description: "At the start, with the progress along the bar's top edge, or in the middle, with the buttons at the start.";
+                                                        options: ["Start", "Middle"];
+                                                        segment-width: 72px;
+                                                        selected: root.bar_layout == "Centre" ? 1 : 0;
+                                                        chosen(index) => {
+                                                            root.bar_layout = ["Left", "Centre"][index];
+                                                            root.save_settings();
+                                                        }
+                                                    }
+                                                    SettingSegments {
+                                                        label: "Look";
+                                                        description: "Glass has no color of its own. Frosted takes its colors from the cover. Smoked shows the least through.";
+                                                        options: ["Glass", "Frosted", "Smoked"];
+                                                        segment-width: 72px;
+                                                        selected: root.bar_look == "Frosted" ? 1 : (root.bar_look == "Smoked" ? 2 : 0);
+                                                        chosen(index) => {
+                                                            root.bar_look = ["Glass", "Frosted", "Smoked"][index];
+                                                            root.save_settings();
+                                                        }
+                                                    }
+                                                    SettingToggle { label: "Blur behind the bar"; description: "The page shows through the bar and the menus, blurred, in any look. Off saves a little work on every frame."; checked <=> root.bar_blur; toggled => { root.save_settings(); } }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Motion";
+                                                SettingToggle { label: "Reduce motion"; description: "Fewer animations and no smooth scrolling."; checked <=> root.reduce_animations; toggled => { root.save_settings(); } }
+                                            }
+                                        }
+
+                                        // ── Shortcuts ──
+                                        if settings-panel.page == 3 : VerticalLayout {
+                                            spacing: 20px;
+
+                                            SettingsGroup {
+                                                SettingToggle { label: "Media keys"; description: root.is_mac ? "Show the song in the Mac's Now Playing, so play and skip keys reach Spotlight when it played last." : root.is_linux ? "Show the song in the desktop's media controls, so play and skip keys reach Spotlight." : "Show the song in Windows' media controls, so play and skip keys reach Spotlight when it played last."; checked <=> root.media_keys_enabled; toggled => { root.save_settings(); } }
+                                            }
+
+                                            if root.is-windows : SettingsGroup {
+                                                title: "Anywhere in Windows";
+                                                SettingToggle { label: "Shortcuts in the background"; description: "The keys below work even when Spotlight isn't in front."; checked <=> root.global_hotkeys; toggled => { root.save_settings(); } }
+                                                SettingRow {
+                                                    label: "Play or pause";
+                                                    control-width: 170px;
+                                                    ShortcutField {
+                                                        text: root.play_pause_hotkey;
+                                                        listening: root.recording_shortcut == "play-pause";
+                                                        keys: root.shortcut_keys;
+                                                        refused: root.shortcut_refused;
+                                                        pressed => { root.shortcut-field-pressed = true; }
+                                                        clicked => { root.record_shortcut("play-pause"); }
+                                                    }
+                                                }
+                                                SettingRow {
+                                                    label: "Next song";
+                                                    control-width: 170px;
+                                                    ShortcutField {
+                                                        text: root.next_hotkey;
+                                                        listening: root.recording_shortcut == "next";
+                                                        keys: root.shortcut_keys;
+                                                        refused: root.shortcut_refused;
+                                                        pressed => { root.shortcut-field-pressed = true; }
+                                                        clicked => { root.record_shortcut("next"); }
+                                                    }
+                                                }
+                                                SettingRow {
+                                                    label: "Previous song";
+                                                    control-width: 170px;
+                                                    ShortcutField {
+                                                        text: root.previous_hotkey;
+                                                        listening: root.recording_shortcut == "previous";
+                                                        keys: root.shortcut_keys;
+                                                        refused: root.shortcut_refused;
+                                                        pressed => { root.shortcut-field-pressed = true; }
+                                                        clicked => { root.record_shortcut("previous"); }
+                                                    }
+                                                }
+                                                SettingRow {
+                                                    label: "Shuffle";
+                                                    control-width: 170px;
+                                                    ShortcutField {
+                                                        text: root.shuffle_hotkey;
+                                                        listening: root.recording_shortcut == "shuffle";
+                                                        keys: root.shortcut_keys;
+                                                        refused: root.shortcut_refused;
+                                                        pressed => { root.shortcut-field-pressed = true; }
+                                                        clicked => { root.record_shortcut("shuffle"); }
+                                                    }
+                                                }
+                                                SettingRow {
+                                                    label: "Repeat";
+                                                    control-width: 170px;
+                                                    ShortcutField {
+                                                        text: root.repeat_hotkey;
+                                                        listening: root.recording_shortcut == "repeat";
+                                                        keys: root.shortcut_keys;
+                                                        refused: root.shortcut_refused;
+                                                        pressed => { root.shortcut-field-pressed = true; }
+                                                        clicked => { root.record_shortcut("repeat"); }
+                                                    }
+                                                }
+                                                if root.hotkey_warning != "" : HorizontalLayout {
+                                                    padding: 10px;
+                                                    padding-left: 12px;
+                                                    Text { text: root.hotkey_warning; color: AppTheme.warning; font-size: 12px; wrap: word-wrap; }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Inside Spotlight";
+                                                keys-grid := Rectangle {
+                                                    property <int> cols: self.width < 600px ? 1 : 2;
+                                                    property <length> key-col: floor(self.width / self.cols / 1phx) * 1phx;
+                                                    height: 10 / self.cols * 36px;
+                                                    for hint[i] in [
+                                                        { action: "Play or pause", keys: "Space" },
+                                                        { action: "Search", keys: root.command-key + "K" },
+                                                        { action: "Filter the list", keys: root.command-key + "F" },
+                                                        { action: "Move through songs", keys: "↑  ↓" },
+                                                        { action: "Play the selected song", keys: "Enter" },
+                                                        { action: "Play it next", keys: "Shift+Enter" },
+                                                        { action: "Next or previous song", keys: root.command-key + "→  " + root.command-key + "←" },
+                                                        { action: "Volume", keys: root.command-key + "↑  " + root.command-key + "↓" },
+                                                        { action: "Go back", keys: root.is_mac ? "Esc  ⌥←" : "Esc  Alt+←" },
+                                                        { action: "Open Settings", keys: root.command-key + "," },
+                                                    ] : Rectangle {
+                                                        x: mod(i, keys-grid.cols) * keys-grid.key-col;
+                                                        y: floor(i / keys-grid.cols) * 36px;
+                                                        width: keys-grid.key-col;
+                                                        height: 36px;
+                                                        Text {
+                                                            x: 12px;
+                                                            width: parent.width - key-chip.width - 36px;
+                                                            text: hint.action;
+                                                            color: AppTheme.secondary-text;
+                                                            font-size: 13px;
+                                                            horizontal-alignment: left;
+                                                            overflow: elide;
+                                                        }
+                                                        key-chip := Rectangle {
+                                                            x: parent.width - self.width - 12px;
+                                                            width: key-label.preferred-width + 16px;
+                                                            height: 24px;
+                                                            border-radius: 6px;
+                                                            background: AppTheme.text.with-alpha(0.08);
+                                                            key-label := Text {
+                                                                text: hint.keys;
+                                                                color: AppTheme.text;
+                                                                font-size: 12px;
+                                                                font-weight: 500;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Assistants such as Claude or Mia, over the home network.
+                                            SettingsGroup {
+                                                title: "Other apps";
+                                                SettingToggle {
+                                                    label: "Control from other apps";
+                                                    description: "Let assistants like Claude play, pause and choose music here, from this computer or another on your network.";
+                                                    checked <=> root.remote_control;
+                                                    toggled => { root.remote_control_changed(root.remote_control); }
+                                                }
+                                                if root.remote_control : SettingRow {
+                                                    property <bool> copied: false;
+                                                    label: "Link";
+                                                    description: root.remote_note != "" ? root.remote_note
+                                                        : self.copied ? "Copied. Paste it into the app; anyone with it can control Spotlight."
+                                                        : "Give this link to the app. New link stops the old one working.";
+                                                    control-width: 192px;
+                                                    TextButton {
+                                                        x: 0px;
+                                                        text: "Copy";
+                                                        primary: true;
+                                                        button-width: 88px;
+                                                        clicked => { parent.copied = root.copy_text(root.remote_link); }
+                                                    }
+                                                    TextButton {
+                                                        x: 96px;
+                                                        text: "New link";
+                                                        button-width: 96px;
+                                                        clicked => {
+                                                            parent.copied = false;
+                                                            root.new_remote_key();
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                        }
+
+                                        // ── Account ──
+                                        if settings-panel.page == 4 : VerticalLayout {
+                                            spacing: 20px;
+
+                                            SettingsGroup {
+                                                SettingRow {
+                                                    label: "Spotify";
+                                                    description: root.signed_in ? "Connected" : "Not connected";
+                                                    control-width: 200px;
+                                                    if root.signed_in : TextButton {
+                                                        x: 0px;
+                                                        text: "Reconnect";
+                                                        button-width: 96px;
+                                                        enabled: root.client_id != "";
+                                                        clicked => { root.connect_spotify(); }
+                                                    }
+                                                    if root.signed_in : TextButton {
+                                                        x: 104px;
+                                                        text: "Sign out";
+                                                        button-width: 96px;
+                                                        clicked => { root.sign_out(); }
+                                                    }
+                                                    if !root.signed_in : TextButton {
+                                                        x: 104px;
+                                                        text: "Connect";
+                                                        primary: true;
+                                                        button-width: 96px;
+                                                        enabled: root.client_id != "";
+                                                        clicked => { root.connect_spotify(); }
+                                                    }
+                                                }
+                                                // Connecting can't work without one, developer or not.
+                                                if root.client_id == "" || settings-panel.asks-client-id : SettingRow {
+                                                    label: "Client ID";
+                                                    description: "Spotlight needs this to connect. Get one free at developer.spotify.com.";
+                                                    control-width: 280px;
+                                                    GlassField {
+                                                        text <=> root.client_id;
+                                                        placeholder: "Paste your Client ID";
+                                                        committed => { root.save_settings(); }
+                                                    }
+                                                }
+                                                // Only while signed out: once connected there's nothing to set up.
+                                                if !root.signed_in : SettingRow {
+                                                    label: "Setup guide";
+                                                    description: "Go through making a Spotify app and connecting it.";
+                                                    control-width: 80px;
+                                                    TextButton {
+                                                        text: "Open";
+                                                        button-width: 80px;
+                                                        clicked => {
+                                                            root.show_settings = false;
+                                                            root.onboarding_step = 1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Spotify never counts what Spotlight plays, so these can.
+                                            SettingsGroup {
+                                                title: "Count your plays";
+                                                SettingRow {
+                                                    label: "Home hub";
+                                                    description: root.hub_host != "" ? root.hub_note
+                                                        : root.hub_checking ? "Looking for the hub…"
+                                                        : "Paste the link your Spotlight hub shows, and Your year counts every device.";
+                                                    control-width: root.hub_host != "" ? 104px : 300px;
+                                                    if root.hub_host != "" : TextButton {
+                                                        text: "Disconnect";
+                                                        button-width: 104px;
+                                                        clicked => { root.disconnect_hub(); }
+                                                    }
+                                                    if root.hub_host == "" : GlassField {
+                                                        x: 0px;
+                                                        width: 300px;
+                                                        text <=> root.hub_entry;
+                                                        placeholder: "Hub link";
+                                                        committed => { root.connect_hub(root.hub_entry); }
+                                                    }
+                                                }
+                                                // Last.fm hands out API keys only with Pro, so a build may have none.
+                                                if root.lastfm_offered : SettingRow {
+                                                    label: "Last.fm";
+                                                    description: root.lastfm_user != "" ? "Songs played on " + root.this-computer + " go to " + root.lastfm_user + "'s profile."
+                                                        : root.lastfm_waiting ? "Press Yes, allow access in your browser…"
+                                                        : "Scrobble the songs played on " + root.this-computer + ".";
+                                                    control-width: 104px;
+                                                    TextButton {
+                                                        text: root.lastfm_user != "" ? "Disconnect" : (root.lastfm_waiting ? "Cancel" : "Connect");
+                                                        primary: root.lastfm_user == "" && !root.lastfm_waiting;
+                                                        button-width: 104px;
+                                                        clicked => {
+                                                            if (root.lastfm_user != "") {
+                                                                root.disconnect_lastfm();
+                                                            } else {
+                                                                root.connect_lastfm();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                SettingRow {
+                                                    label: "ListenBrainz";
+                                                    description: root.listenbrainz_user != "" ? "Songs played on " + root.this-computer + " go to " + root.listenbrainz_user + "'s profile."
+                                                        : root.listenbrainz_checking ? "Checking the token…"
+                                                        : "Paste the user token from your ListenBrainz settings.";
+                                                    control-width: root.listenbrainz_user != "" ? 104px : 300px;
+                                                    if root.listenbrainz_user != "" : TextButton {
+                                                        text: "Disconnect";
+                                                        button-width: 104px;
+                                                        clicked => { root.disconnect_listenbrainz(); }
+                                                    }
+                                                    if root.listenbrainz_user == "" : GlassField {
+                                                        x: 0px;
+                                                        width: 196px;
+                                                        text <=> root.listenbrainz_entry;
+                                                        placeholder: "User token";
+                                                        committed => { root.connect_listenbrainz(root.listenbrainz_entry); }
+                                                    }
+                                                    if root.listenbrainz_user == "" : TextButton {
+                                                        x: 204px;
+                                                        text: "Get token";
+                                                        button-width: 96px;
+                                                        clicked => { root.open_link("https://listenbrainz.org/settings/"); }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // ── Developer ──
+                                        if settings-panel.page == 5 : VerticalLayout {
+                                            spacing: 20px;
+
+                                            SettingsGroup {
+                                                title: "Connection";
+                                                SettingRow {
+                                                    label: "Status";
+                                                    description: root.connection_status + " • " + root.player_status;
+                                                }
+                                                SettingRow {
+                                                    label: "Client ID";
+                                                    description: "From developer.spotify.com/dashboard.";
+                                                    control-width: 280px;
+                                                    GlassField { text <=> root.client_id; committed => { root.save_settings(); } }
+                                                }
+                                                SettingRow {
+                                                    label: "Redirect URI";
+                                                    control-width: 280px;
+                                                    GlassField { text <=> root.redirect_uri; committed => { root.save_settings(); } }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Log";
+                                                SettingSegments {
+                                                    label: "Log detail";
+                                                    description: "How much the log below keeps.";
+                                                    options: ["Error", "Warn", "Info", "Debug"];
+                                                    selected: root.log_level == "Error" ? 0 : (root.log_level == "Warn" ? 1 : (root.log_level == "Info" ? 2 : 3));
+                                                    segment-width: 62px;
+                                                    chosen(index) => {
+                                                        root.log_level = index == 0 ? "Error" : (index == 1 ? "Warn" : (index == 2 ? "Info" : "Debug"));
+                                                        root.save_settings();
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    padding: 12px;
+                                                    padding-top: 4px;
+                                                    Rectangle {
+                                                        height: 190px;
+                                                        border-radius: 8px;
+                                                        clip: true;
+                                                        background: AppTheme.text.with-alpha(0.04);
+                                                        log-scroll := ScrollView {
+                                                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                                            viewport-width: self.visible-width;
+                                                            viewport-height: log-text.preferred-height + 20px;
+                                                            log-text := TextInput {
+                                                                x: 12px;
+                                                                y: 10px;
+                                                                width: log-scroll.visible-width - 24px;
+                                                                height: self.preferred-height;
+                                                                text: root.status_log;
+                                                                read-only: true;
+                                                                single-line: false;
+                                                                wrap: word-wrap;
+                                                                color: AppTheme.subtle-text;
+                                                                font-size: 12px;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "Start over";
+                                                SettingRow {
+                                                    label: "Reset app data";
+                                                    description: "Erases your settings and sign-in on " + root.this-computer + ".";
+                                                    control-width: 170px;
+                                                    TextButton {
+                                                        x: 170px - self.width;
+                                                        text: root.reset-armed ? "Click again to erase" : "Reset";
+                                                        button-width: root.reset-armed ? 170px : 80px;
+                                                        clicked => {
+                                                            if (root.reset-armed) {
+                                                                root.reset-armed = false;
+                                                                root.reset_app_data();
+                                                            } else {
+                                                                root.reset-armed = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // What scrolls up fades into the page's own color rather than being cut.
+                            Rectangle {
+                                x: settings-panel.frame-x + settings-panel.nav-width - 12px;
+                                y: settings-panel.body-y;
+                                width: settings-panel.frame-width - settings-panel.nav-width + 24px;
+                                height: 24px;
+                                property <color> page: AppTheme.page-at((56px + self.y) / AppTheme.page-height);
+                                background: @linear-gradient(180deg, self.page 0%, self.page.with-alpha(0) 100%);
+                                opacity: min(1, max(0, -settings-scroll.viewport-y / 24px));
+                            }
+                            OverlayScrollBar {
+                                x: parent.width - self.width;
+                                y: settings-panel.body-y;
+                                height: parent.height - self.y;
+                                viewport-y: settings-scroll.viewport-y;
+                                viewport-height: settings-scroll.viewport-height;
+                                visible-height: settings-scroll.visible-height;
+                                scroll-to(y) => { settings-scroll.viewport-y = y; }
+                            }
                         }
                     }
                 }
@@ -6935,7 +7927,7 @@ export component AppWindow inherits Window {
                         // In a short window the cover gives way, so that two rows of the queue show
                         // under it. The player bar covers the last 96px.
                         property <length> art-open: max(96px, min(root.panel-now - 40px, self.height - 240px - self.under-open));
-                        property <float> stage-gone: root.stage_open ? 1 : 0;
+                        property <float> stage-gone: root.stage-shown ? 1 : 0;
                         animate stage-gone { duration: AppTheme.motion-slow; easing: ease-in-out; }
                         // Folded: the thumbnail, and the two lines beside it. With the stage open
                         // the cover is over there, and the lines have the row to themselves.
@@ -7164,8 +8156,8 @@ export component AppWindow inherits Window {
                                 y: 16px;
                                 width: np.art-w;
                                 height: np.art-size * (1 - np.stage-gone);
-                                clip: root.stage_open;
-                                opacity: root.stage_open ? 0 : 1;
+                                clip: root.stage-shown;
+                                opacity: root.stage-shown ? 0 : 1;
                                 animate opacity { duration: AppTheme.motion-spring; easing: ease-out; }
                                 CrossfadeArt {
                                     source: root.album_art;
@@ -7177,7 +8169,7 @@ export component AppWindow inherits Window {
                                 }
                                 np-art := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.stage_open = true; }
+                                    clicked => { root.toggle-stage(); }
                                 }
                             }
 
@@ -7578,10 +8570,8 @@ export component AppWindow inherits Window {
                     art-touch := TouchArea {
                         mouse-cursor: root.has-track ? pointer : default;
                         clicked => {
-                            if (root.stage_open) {
-                                root.close-stage();
-                            } else if (root.has-track) {
-                                root.stage_open = true;
+                            if (root.stage_open || root.has-track) {
+                                root.toggle-stage();
                             }
                         }
                     }
@@ -7704,10 +8694,8 @@ export component AppWindow inherits Window {
                     TouchArea {
                         mouse-cursor: root.has-track ? pointer : default;
                         clicked => {
-                            if (root.stage_open) {
-                                root.close-stage();
-                            } else if (root.has-track) {
-                                root.stage_open = true;
+                            if (root.stage_open || root.has-track) {
+                                root.toggle-stage();
                             }
                         }
                     }
@@ -8209,980 +9197,6 @@ export component AppWindow inherits Window {
                                 button-width: 96px;
                                 enabled: root.new_playlist_name != "";
                                 clicked => { root.make-new-playlist(); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ── Settings ──────────────────────────────────────────────
-        // Floats over the dimmed window: a list of pages down the left and the chosen page
-        // beside it. The top bar stays live so the window can still be dragged, minimized
-        // and closed. Exists only while open.
-        settings-overlay := Rectangle {
-            property <float> open: root.show_settings ? 1 : 0;
-            animate open { duration: AppTheme.motion-spring; easing: ease-out; }
-            visible: self.open > 0.01;
-            opacity: self.open > 0.01 ? self.open : 1;
-            background: #00000066;
-
-            if root.show_settings || settings-overlay.open > 0.01 : Rectangle {
-                TouchArea {
-                    y: 56px;
-                    height: parent.height - 56px;
-                    clicked => { root.show_settings = false; }
-                    scroll-event(event) => { return accept; }
-                }
-
-                settings-panel := Rectangle {
-                    // The page that shows. Developer's page goes away with its switch.
-                    property <int> page: root.settings-page == 5 && !root.developer_mode ? 0 : root.settings-page;
-                    // Stays true once typing starts, or the field would vanish at the first letter.
-                    property <bool> asks-client-id: false;
-                    function open-afresh() {
-                        self.asks-client-id = root.client_id == "";
-                        // Signed out, the account is what needs doing first.
-                        root.settings-page = root.signed_in ? 0 : 4;
-                        settings-scroll.viewport-y = 0px;
-                    }
-                    init => { self.open-afresh(); }
-                    // Opened again before it had faded away, this is still the same panel.
-                    property <bool> showing: root.show_settings;
-                    changed showing => {
-                        if (self.showing) {
-                            self.open-afresh();
-                        }
-                    }
-                    // Each page opens at its top, and a half-given reset is dropped.
-                    changed page => {
-                        settings-scroll.viewport-y = 0px;
-                        root.reset-armed = false;
-                    }
-                    property <color> ink: AppTheme.is-light ? #000000 : #ffffff;
-                    // Each page's name and its icon. Developer comes after these, when it's on.
-                    property <[{name: string, icon: image}]> pages: [
-                        { name: "General", icon: Glyphs.page-general },
-                        { name: "Playback", icon: Glyphs.page-playback },
-                        { name: "Appearance", icon: Glyphs.page-appearance },
-                        { name: "Shortcuts", icon: Glyphs.page-shortcuts },
-                        { name: "Account", icon: Glyphs.page-account },
-                    ];
-                    function show-page(page: int) {
-                        root.settings-page = page;
-                        settings-scroll.viewport-y = 0px;
-                        root.reset-armed = false;
-                        keys.focus();
-                    }
-
-                    width: min(900px, parent.width - 96px);
-                    height: min(640px, parent.height - 84px);
-                    x: round((parent.width - self.width) / 2 / 1phx) * 1phx;
-                    y: round((max(60px, (parent.height - self.height) / 2) + (1 - settings-overlay.open) * 14px) / 1phx) * 1phx;
-                    border-radius: 16px;
-                    drop-shadow-blur: 50px;
-                    drop-shadow-offset-y: 14px;
-                    drop-shadow-color: #00000070;
-
-                    // Solid, not glass: with nothing to blur it, the page behind showed
-                    // through and muddled the words.
-                    Rectangle {
-                        border-radius: 16px;
-                        clip: true;
-                        background: AppTheme.is-light ? AppTheme.window-bg : AppTheme.window-bg.mix(#ffffff, 0.97);
-                        border-width: 1px;
-                        border-color: settings-panel.ink.with-alpha(0.1);
-
-                        TouchArea {
-                            clicked => { keys.focus(); }
-                            scroll-event(event) => { return accept; }
-                        }
-
-                        // The list of pages.
-                        Rectangle {
-                            x: 0px;
-                            width: 200px;
-                            background: #000000.with-alpha(AppTheme.is-light ? 0.035 : 0.18);
-
-                            // The two columns share a 62px head, and what is under it starts level.
-                            Text {
-                                x: 20px;
-                                y: 0px;
-                                height: 62px;
-                                text: "Settings";
-                                color: AppTheme.text;
-                                font-size: 15px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                            VerticalLayout {
-                                x: 10px;
-                                y: 64px;
-                                width: parent.width - 20px;
-                                height: parent.height - 106px;
-                                alignment: start;
-                                spacing: 2px;
-                                for item[index] in settings-panel.pages : SettingsNavItem {
-                                    name: item.name;
-                                    icon: item.icon;
-                                    chosen: settings-panel.page == index;
-                                    clicked => { settings-panel.show-page(index); }
-                                }
-                                if root.developer_mode : SettingsNavItem {
-                                    name: "Developer";
-                                    icon: Glyphs.page-developer;
-                                    chosen: settings-panel.page == 5;
-                                    clicked => { settings-panel.show-page(5); }
-                                }
-                            }
-                            Text {
-                                x: 20px;
-                                y: parent.height - 36px;
-                                text: "Spotlight " + root.app_version;
-                                color: AppTheme.muted-text;
-                                font-size: 11px;
-                            }
-                            Rectangle {
-                                x: parent.width - 1px;
-                                width: 1px;
-                                background: settings-panel.ink.with-alpha(0.06);
-                            }
-                        }
-
-                        // The chosen page.
-                        Rectangle {
-                            x: 200px;
-                            width: parent.width - 200px;
-
-                            VerticalLayout {
-                                Rectangle {
-                                    height: 62px;
-                                    Text {
-                                        x: 28px;
-                                        text: settings-panel.page == 5 ? "Developer" : settings-panel.pages[settings-panel.page].name;
-                                        color: AppTheme.text;
-                                        font-size: 20px;
-                                        font-weight: 700;
-                                        letter-spacing: -0.2px;
-                                        vertical-alignment: center;
-                                    }
-                                    QueueGlyph {
-                                        x: parent.width - self.width - 16px;
-                                        clicked => { root.show_settings = false; }
-                                    }
-                                    // Only once something has scrolled up behind it.
-                                    Rectangle {
-                                        y: parent.height - 1px;
-                                        height: 1px;
-                                        background: settings-panel.ink.with-alpha(0.07);
-                                        opacity: settings-scroll.viewport-y < 0px ? 1 : 0;
-                                        animate opacity { duration: AppTheme.motion-spring; easing: ease-out; }
-                                    }
-                                }
-
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                    settings-scroll := ScrollView {
-                                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        viewport-width: self.visible-width;
-                                        // Whole pixels, so the hairlines stay sharp.
-                                        changed viewport-y => { self.viewport-y = round(self.viewport-y / 1phx) * 1phx; }
-
-                                        VerticalLayout {
-                                            x: 0px;
-                                            width: settings-scroll.visible-width;
-                                            padding-left: 28px;
-                                            padding-right: 28px;
-                                            padding-top: 2px;
-                                            padding-bottom: 28px;
-                                            alignment: start;
-
-                                            // ── General ──
-                                            if settings-panel.page == 0 : VerticalLayout {
-                                                spacing: 22px;
-
-                                                // Only while a newer version is out.
-                                                if root.update_version != "" : SettingsGroup {
-                                                    title: "New version";
-                                                    SettingRow {
-                                                        label: "Spotlight " + root.update_version + " is out";
-                                                        description: root.update_busy == "downloading" ? "Downloading… " + round(root.update_progress * 100) + "%"
-                                                            : root.update_busy == "installing" ? "Installing…"
-                                                            : root.update_confirming ? "GitHub lists no checksum for this file, so Spotlight can't check it's the real one."
-                                                            : root.update_error != "" ? root.update_error
-                                                            : root.update_installs_here ? "Updating restarts Spotlight, so the music stops for a moment."
-                                                            : "This copy can't update itself. Download the new version from GitHub.";
-                                                        control-width: root.update_confirming && root.update_busy == "" ? 252px : 222px;
-                                                        TextButton {
-                                                            x: 0px;
-                                                            text: "What's new";
-                                                            button-width: 106px;
-                                                            clicked => { root.open_update_notes(); }
-                                                        }
-                                                        TextButton {
-                                                            x: 116px;
-                                                            text: !root.update_installs_here ? "Download"
-                                                                : root.update_busy == "downloading" ? round(root.update_progress * 100) + "%"
-                                                                : root.update_confirming ? "Update anyway"
-                                                                : "Update";
-                                                            primary: true;
-                                                            enabled: root.update_busy == "";
-                                                            button-width: root.update_confirming && root.update_busy == "" ? 136px : 106px;
-                                                            clicked => { root.install_update(); }
-                                                        }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Updates";
-                                                    SettingRow {
-                                                        label: "Spotlight " + root.app_version;
-                                                        description: root.update_busy == "checking" ? "Checking for updates…"
-                                                            : root.update_version != "" ? "Version " + root.update_version + " is out."
-                                                            : root.update_note != "" ? root.update_note
-                                                            : "New versions come from Spotlight's page on GitHub.";
-                                                        control-width: 112px;
-                                                        if root.is-windows : TextButton {
-                                                            text: root.update_busy == "checking" ? "Checking…" : "Check now";
-                                                            enabled: root.update_busy == "";
-                                                            button-width: 112px;
-                                                            clicked => { root.check_for_update(); }
-                                                        }
-                                                    }
-                                                    if root.is-windows : SettingToggle { label: "Check for updates"; description: "Look for a new version when Spotlight opens, and once a day."; checked <=> root.check_for_updates; toggled => { root.save_settings(); } }
-                                                }
-
-                                                if root.is-windows : SettingsGroup {
-                                                    title: "Window";
-                                                    SettingToggle { label: "Minimize to tray"; description: "Keep running in the tray when minimized."; checked <=> root.minimize_to_tray; toggled => { root.save_settings(); } }
-                                                    SettingToggle { label: "Close to tray"; description: "The close button hides the window instead of quitting."; checked <=> root.close_to_tray; toggled => { root.save_settings(); } }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Startup";
-                                                    if root.is_linux : SettingToggle { label: "Open at sign-in"; description: "Start Spotlight, minimized, when you sign in to this computer."; checked <=> root.open_at_sign_in; toggled => { root.open_at_sign_in_changed(root.open_at_sign_in); } }
-                                                    SettingToggle { label: "Start minimized"; description: "Open quietly in the background."; checked <=> root.start_minimized; toggled => { root.save_settings(); } }
-                                                    if root.is-windows : SettingToggle { label: "Start in the tray at sign-in"; description: "When Spotlight starts with Windows, it waits in the tray."; checked <=> root.tray_at_sign_in; toggled => { root.save_settings(); } }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Resources";
-                                                    SettingToggle { label: "Save resources in the background"; description: "Check Spotify less often when Spotlight isn't in front."; checked <=> root.low_resource_mode; toggled => { root.save_settings(); } }
-                                                    SettingRow {
-                                                        label: "Saved covers";
-                                                        description: root.cover_cache_note != "" ? root.cover_cache_note : "Album covers kept on " + root.this-computer + ", so they show at once.";
-                                                        control-width: 80px;
-                                                        TextButton {
-                                                            text: "Clear";
-                                                            button-width: 80px;
-                                                            enabled: root.cover_cache_clearable;
-                                                            clicked => { root.clear_cover_cache(); }
-                                                        }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Advanced";
-                                                    SettingToggle { label: "Developer options"; description: "Show connection details, logs and advanced settings."; checked <=> root.developer_mode; toggled => { root.save_settings(); } }
-                                                }
-                                            }
-
-                                            // ── Playback ──
-                                            if settings-panel.page == 1 : VerticalLayout {
-                                                spacing: 22px;
-
-                                                SettingsGroup {
-                                                    title: "Sound";
-                                                    SettingRow {
-                                                        label: "Output device";
-                                                        description: root.output_device_missing ? (root.is_mac ? "Not connected right now, so Spotlight is using the Mac's own choice." : root.is_linux ? "Not connected right now, so Spotlight is using the system default." : "Not connected right now, so Spotlight is using the Windows default.") : (root.is_mac ? "Where Spotlight plays, whatever the Mac is set to." : root.is_linux ? "Where Spotlight plays, whatever the system is set to." : "Where Spotlight plays, whatever Windows is set to.");
-                                                        control-width: 260px;
-                                                        clickable: true;
-                                                        clicked => {
-                                                            root.refresh_output_devices();
-                                                            device-menu.show();
-                                                        }
-                                                        device-box := Rectangle {
-                                                            x: 260px - self.width;
-                                                            width: min(260px, device-label.preferred-width + 40px);
-                                                            height: 32px;
-                                                            border-radius: 8px;
-                                                            background: AppTheme.text.with-alpha(0.07);
-                                                            border-width: 1px;
-                                                            border-color: AppTheme.text.with-alpha(0.06);
-                                                            device-label := Text {
-                                                                x: 12px;
-                                                                width: parent.width - 40px;
-                                                                text: root.output_device == "" ? root.default-device-label : root.output_device;
-                                                                color: AppTheme.text;
-                                                                font-size: 13px;
-                                                                font-weight: 600;
-                                                                horizontal-alignment: left;
-                                                                overflow: elide;
-                                                            }
-                                                            Path {
-                                                                x: parent.width - 22px;
-                                                                width: 10px;
-                                                                height: 10px;
-                                                                commands: "M2 4 L6 8 L10 4";
-                                                                viewbox-width: 12;
-                                                                viewbox-height: 12;
-                                                                fill: transparent;
-                                                                stroke: AppTheme.subtle-text;
-                                                                stroke-width: 1.4px;
-                                                            }
-                                                        }
-                                                        device-menu := PopupWindow {
-                                                            close-policy: close-on-click-outside;
-                                                            width: 320px;
-                                                            height: min(368px, 41px + root.output_devices.length * 34px);
-                                                            // `parent` is the whole row here, not the box its control sits in.
-                                                            x: parent.width - self.width - 16px;
-                                                            y: (parent.height + 32px) / 2 + 4px;
-
-                                                            MenuSurface {
-                                                                blur: root.bar_blur;
-                                                                page-y: device-box.absolute-position.y + device-box.height + 4px;
-                                                                device-list := ScrollView {
-                                                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                                                    viewport-width: self.visible-width;
-                                                                    VerticalLayout {
-                                                                        x: 0px;
-                                                                        width: device-list.visible-width;
-                                                                        padding-left: 4px;
-                                                                        padding-right: 4px;
-                                                                        padding-top: 3px;
-                                                                        padding-bottom: 3px;
-                                                                        spacing: 2px;
-                                                                        alignment: start;
-                                                                        MenuItem {
-                                                                            text: root.default-device-label;
-                                                                            ticked: root.output_device == "";
-                                                                            clicked => {
-                                                                                // Last: closing destroys this row and its name.
-                                                                                root.output_device = "";
-                                                                                root.output_device_missing = false;
-                                                                                root.save_settings();
-                                                                                device-menu.close();
-                                                                            }
-                                                                        }
-                                                                        Divider { height: 1px; background: AppTheme.text.transparentize(0.9); }
-                                                                        for name in root.output_devices : MenuItem {
-                                                                            text: name;
-                                                                            ticked: root.output_device == name;
-                                                                            clicked => {
-                                                                                // Last: closing destroys this row and its name.
-                                                                                root.output_device = name;
-                                                                                root.output_device_missing = false;
-                                                                                root.save_settings();
-                                                                                device-menu.close();
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    SettingSegments {
-                                                        label: "Audio quality";
-                                                        description: "Higher quality uses more data.";
-                                                        options: ["Low", "Normal", "High"];
-                                                        selected: root.audio_quality == "Low" ? 0 : (root.audio_quality == "Normal" ? 1 : 2);
-                                                        chosen(index) => {
-                                                            root.audio_quality = index == 0 ? "Low" : (index == 1 ? "Normal" : "High");
-                                                            root.save_settings();
-                                                        }
-                                                    }
-                                                    SettingToggle { label: "Even out volume"; description: "Keep songs at a similar loudness."; checked <=> root.normalize_volume; toggled => { root.save_settings(); } }
-                                                    SettingSegments {
-                                                        label: "Crossfade";
-                                                        description: "Fade each song into the next. Albums played in order run on.";
-                                                        options: ["Off", "3 s", "5 s", "8 s", "12 s"];
-                                                        segment-width: 52px;
-                                                        selected: root.crossfade_seconds <= 0 ? 0 : (root.crossfade_seconds <= 3 ? 1 : (root.crossfade_seconds <= 5 ? 2 : (root.crossfade_seconds <= 8 ? 3 : 4)));
-                                                        chosen(index) => {
-                                                            root.crossfade_seconds = [0, 3, 5, 8, 12][index];
-                                                            root.save_settings();
-                                                        }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Saved songs";
-                                                    SettingSegments {
-                                                        label: "Keep played songs";
-                                                        description: "Songs you've played before start at once and use no data. They play only in Spotlight.";
-                                                        options: ["Off", "2 GB", "5 GB", "10 GB", "20 GB"];
-                                                        segment-width: 58px;
-                                                        selected: root.song_cache_gb <= 0 ? 0 : (root.song_cache_gb <= 2 ? 1 : (root.song_cache_gb <= 5 ? 2 : (root.song_cache_gb <= 10 ? 3 : 4)));
-                                                        chosen(index) => {
-                                                            root.song_cache_gb = [0, 2, 5, 10, 20][index];
-                                                            root.save_settings();
-                                                        }
-                                                    }
-                                                    SettingRow {
-                                                        label: "Saved songs";
-                                                        description: root.song_cache_note != "" ? root.song_cache_note : "Songs kept on " + root.this-computer + ".";
-                                                        control-width: 80px;
-                                                        TextButton {
-                                                            text: "Clear";
-                                                            button-width: 80px;
-                                                            enabled: root.song_cache_clearable;
-                                                            clicked => { root.clear_song_cache(); }
-                                                        }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Volume";
-                                                    SettingToggle { label: "Remember volume"; description: "Start at the volume you last used."; checked <=> root.remember_volume; toggled => { root.save_settings(); } }
-                                                    SettingSegments {
-                                                        label: "Volume from other devices";
-                                                        description: "Spotlight: takes only what your other Spotlight apps ask for, as far as it can tell.";
-                                                        options: ["Any app", "Spotlight", "No one"];
-                                                        segment-width: 80px;
-                                                        selected: root.volume_from == "Spotlight" ? 1 : (root.volume_from == "None" ? 2 : 0);
-                                                        chosen(index) => {
-                                                            root.volume_from = ["Any", "Spotlight", "None"][index];
-                                                            root.save_settings();
-                                                        }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "What plays";
-                                                    SettingToggle { label: "Keep playing the list"; description: "After the song you pick, carry on with the rest of the list."; checked <=> root.autoplay_similar; toggled => { root.save_settings(); } }
-                                                    SettingToggle { label: "Autoplay"; description: "When your music runs out, carry on with songs like it."; checked <=> root.similar_songs; toggled => { root.save_settings(); } }
-                                                    SettingToggle { label: "Resume when Spotlight opens"; description: "Picks up where you left off, even if another device is playing."; checked <=> root.resume_on_startup; toggled => { root.save_settings(); } }
-                                                }
-                                            }
-
-                                            // ── Appearance ──
-                                            if settings-panel.page == 2 : VerticalLayout {
-                                                spacing: 22px;
-
-                                                VerticalLayout {
-                                                    spacing: 12px;
-                                                    VerticalLayout {
-                                                        spacing: 8px;
-                                                        SettingsLabel { text: "Theme"; }
-                                                        HorizontalLayout {
-                                                            spacing: 12px;
-                                                            PickTile {
-                                                                caption: "System";
-                                                                chosen: root.theme_mode == "System";
-                                                                clicked => { root.theme_mode = "System"; root.save_settings(); }
-                                                                MiniWindow { }
-                                                                // The right half, in the light theme.
-                                                                Rectangle {
-                                                                    x: parent.width / 2;
-                                                                    width: parent.width / 2;
-                                                                    clip: true;
-                                                                    MiniWindow {
-                                                                        x: -parent.width;
-                                                                        width: parent.width * 2;
-                                                                        light: true;
-                                                                    }
-                                                                }
-                                                            }
-                                                            PickTile {
-                                                                caption: "Dark";
-                                                                chosen: root.theme_mode == "Dark";
-                                                                clicked => { root.theme_mode = "Dark"; root.save_settings(); }
-                                                                MiniWindow { }
-                                                            }
-                                                            PickTile {
-                                                                caption: "Light";
-                                                                chosen: root.theme_mode == "Light";
-                                                                clicked => { root.theme_mode = "Light"; root.save_settings(); }
-                                                                MiniWindow { light: true; }
-                                                            }
-                                                        }
-                                                    }
-                                                    SettingsGroup {
-                                                        SettingRow {
-                                                            label: "Accent color";
-                                                            description: "Used for what's playing and for main buttons.";
-                                                            control-width: 124px;
-                                                            HorizontalLayout {
-                                                                spacing: 4px;
-                                                                alignment: end;
-                                                                for swatch in [
-                                                                    { name: "Green", tint: #1ed760 },
-                                                                    { name: "Blue", tint: #4e9cff },
-                                                                    { name: "Purple", tint: #ab84ff },
-                                                                    { name: "White", tint: AppTheme.is-light ? #18181b : #e6e6e6 },
-                                                                ] : VerticalLayout {
-                                                                    alignment: center;
-                                                                    AccentSwatch {
-                                                                        tint: swatch.tint;
-                                                                        chosen: root.accent_color == swatch.name;
-                                                                        clicked => {
-                                                                            root.accent_color = swatch.name;
-                                                                            root.save_settings();
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        SettingToggle { label: "Album colors"; description: "Tint the window with the current album's color."; checked <=> root.album_colors; toggled => { root.save_settings(); } }
-                                                    }
-                                                }
-
-                                                VerticalLayout {
-                                                    spacing: 12px;
-                                                    VerticalLayout {
-                                                        spacing: 8px;
-                                                        SettingsLabel { text: "Player bar"; }
-                                                        HorizontalLayout {
-                                                            spacing: 12px;
-                                                            PickTile {
-                                                                caption: "Docked";
-                                                                chosen: root.bar_shape == "Docked";
-                                                                clicked => { root.bar_shape = "Docked"; root.save_settings(); }
-                                                                MiniWindow { light: AppTheme.is-light; bar: "Docked"; }
-                                                            }
-                                                            PickTile {
-                                                                caption: "Floating";
-                                                                chosen: root.bar_shape == "Bar";
-                                                                clicked => { root.bar_shape = "Bar"; root.save_settings(); }
-                                                                MiniWindow { light: AppTheme.is-light; bar: "Bar"; }
-                                                            }
-                                                            PickTile {
-                                                                caption: "Islands";
-                                                                chosen: root.bar_shape == "Islands";
-                                                                clicked => { root.bar_shape = "Islands"; root.save_settings(); }
-                                                                MiniWindow { light: AppTheme.is-light; bar: "Islands"; }
-                                                            }
-                                                        }
-                                                    }
-                                                    SettingsGroup {
-                                                        SettingSegments {
-                                                            label: "Song";
-                                                            description: "At the start, with the progress along the bar's top edge, or in the middle, with the buttons at the start.";
-                                                            options: ["Start", "Middle"];
-                                                            segment-width: 72px;
-                                                            selected: root.bar_layout == "Centre" ? 1 : 0;
-                                                            chosen(index) => {
-                                                                root.bar_layout = ["Left", "Centre"][index];
-                                                                root.save_settings();
-                                                            }
-                                                        }
-                                                        SettingSegments {
-                                                            label: "Look";
-                                                            description: "Glass has no color of its own. Frosted takes its colors from the cover. Smoked shows the least through.";
-                                                            options: ["Glass", "Frosted", "Smoked"];
-                                                            segment-width: 72px;
-                                                            selected: root.bar_look == "Frosted" ? 1 : (root.bar_look == "Smoked" ? 2 : 0);
-                                                            chosen(index) => {
-                                                                root.bar_look = ["Glass", "Frosted", "Smoked"][index];
-                                                                root.save_settings();
-                                                            }
-                                                        }
-                                                        SettingToggle { label: "Blur behind the bar"; description: "The page shows through the bar and the menus, blurred, in any look. Off saves a little work on every frame."; checked <=> root.bar_blur; toggled => { root.save_settings(); } }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Motion";
-                                                    SettingToggle { label: "Reduce motion"; description: "Fewer animations and no smooth scrolling."; checked <=> root.reduce_animations; toggled => { root.save_settings(); } }
-                                                }
-                                            }
-
-                                            // ── Shortcuts ──
-                                            if settings-panel.page == 3 : VerticalLayout {
-                                                spacing: 22px;
-
-                                                SettingsGroup {
-                                                    SettingToggle { label: "Media keys"; description: root.is_mac ? "Show the song in the Mac's Now Playing, so play and skip keys reach Spotlight when it played last." : root.is_linux ? "Show the song in the desktop's media controls, so play and skip keys reach Spotlight." : "Show the song in Windows' media controls, so play and skip keys reach Spotlight when it played last."; checked <=> root.media_keys_enabled; toggled => { root.save_settings(); } }
-                                                }
-
-                                                if root.is-windows : SettingsGroup {
-                                                    title: "Anywhere in Windows";
-                                                    SettingToggle { label: "Shortcuts in the background"; description: "The keys below work even when Spotlight isn't in front."; checked <=> root.global_hotkeys; toggled => { root.save_settings(); } }
-                                                    SettingRow {
-                                                        label: "Play or pause";
-                                                        control-width: 170px;
-                                                        ShortcutField {
-                                                            text: root.play_pause_hotkey;
-                                                            listening: root.recording_shortcut == "play-pause";
-                                                            keys: root.shortcut_keys;
-                                                            refused: root.shortcut_refused;
-                                                            pressed => { root.shortcut-field-pressed = true; }
-                                                            clicked => { root.record_shortcut("play-pause"); }
-                                                        }
-                                                    }
-                                                    SettingRow {
-                                                        label: "Next song";
-                                                        control-width: 170px;
-                                                        ShortcutField {
-                                                            text: root.next_hotkey;
-                                                            listening: root.recording_shortcut == "next";
-                                                            keys: root.shortcut_keys;
-                                                            refused: root.shortcut_refused;
-                                                            pressed => { root.shortcut-field-pressed = true; }
-                                                            clicked => { root.record_shortcut("next"); }
-                                                        }
-                                                    }
-                                                    SettingRow {
-                                                        label: "Previous song";
-                                                        control-width: 170px;
-                                                        ShortcutField {
-                                                            text: root.previous_hotkey;
-                                                            listening: root.recording_shortcut == "previous";
-                                                            keys: root.shortcut_keys;
-                                                            refused: root.shortcut_refused;
-                                                            pressed => { root.shortcut-field-pressed = true; }
-                                                            clicked => { root.record_shortcut("previous"); }
-                                                        }
-                                                    }
-                                                    SettingRow {
-                                                        label: "Shuffle";
-                                                        control-width: 170px;
-                                                        ShortcutField {
-                                                            text: root.shuffle_hotkey;
-                                                            listening: root.recording_shortcut == "shuffle";
-                                                            keys: root.shortcut_keys;
-                                                            refused: root.shortcut_refused;
-                                                            pressed => { root.shortcut-field-pressed = true; }
-                                                            clicked => { root.record_shortcut("shuffle"); }
-                                                        }
-                                                    }
-                                                    SettingRow {
-                                                        label: "Repeat";
-                                                        control-width: 170px;
-                                                        ShortcutField {
-                                                            text: root.repeat_hotkey;
-                                                            listening: root.recording_shortcut == "repeat";
-                                                            keys: root.shortcut_keys;
-                                                            refused: root.shortcut_refused;
-                                                            pressed => { root.shortcut-field-pressed = true; }
-                                                            clicked => { root.record_shortcut("repeat"); }
-                                                        }
-                                                    }
-                                                    if root.hotkey_warning != "" : HorizontalLayout {
-                                                        padding: 10px;
-                                                        padding-left: 16px;
-                                                        Text { text: root.hotkey_warning; color: AppTheme.warning; font-size: 12px; wrap: word-wrap; }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Inside Spotlight";
-                                                    keys-grid := Rectangle {
-                                                        height: 5 * 36px + 8px;
-                                                        for hint[i] in [
-                                                            { action: "Play or pause", keys: "Space" },
-                                                            { action: "Search", keys: root.command-key + "K" },
-                                                            { action: "Filter the list", keys: root.command-key + "F" },
-                                                            { action: "Move through songs", keys: "↑  ↓" },
-                                                            { action: "Play the selected song", keys: "Enter" },
-                                                            { action: "Play it next", keys: "Shift+Enter" },
-                                                            { action: "Next or previous song", keys: root.command-key + "→  " + root.command-key + "←" },
-                                                            { action: "Volume", keys: root.command-key + "↑  " + root.command-key + "↓" },
-                                                            { action: "Go back", keys: root.is_mac ? "Esc  ⌥←" : "Esc  Alt+←" },
-                                                            { action: "Open Settings", keys: root.command-key + "," },
-                                                        ] : Rectangle {
-                                                            x: mod(i, 2) * floor(keys-grid.width / 2 / 1phx) * 1phx;
-                                                            y: 4px + floor(i / 2) * 36px;
-                                                            width: floor(keys-grid.width / 2 / 1phx) * 1phx;
-                                                            height: 36px;
-                                                            Text {
-                                                                x: 16px;
-                                                                width: parent.width - 150px;
-                                                                text: hint.action;
-                                                                color: AppTheme.secondary-text;
-                                                                font-size: 13px;
-                                                                horizontal-alignment: left;
-                                                                overflow: elide;
-                                                            }
-                                                            Rectangle {
-                                                                x: parent.width - self.width - 16px;
-                                                                width: key-label.preferred-width + 16px;
-                                                                height: 24px;
-                                                                border-radius: 6px;
-                                                                background: AppTheme.text.with-alpha(0.06);
-                                                                border-width: 1px;
-                                                                border-color: AppTheme.text.with-alpha(0.06);
-                                                                key-label := Text {
-                                                                    text: hint.keys;
-                                                                    color: AppTheme.text;
-                                                                    font-size: 11px;
-                                                                    font-weight: 600;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                // Assistants such as Claude or Mia, over the home network.
-                                                SettingsGroup {
-                                                    title: "Other apps";
-                                                    SettingToggle {
-                                                        label: "Control from other apps";
-                                                        description: "Let assistants like Claude play, pause and choose music here, from this computer or another on your network.";
-                                                        checked <=> root.remote_control;
-                                                        toggled => { root.remote_control_changed(root.remote_control); }
-                                                    }
-                                                    if root.remote_control : SettingRow {
-                                                        property <bool> copied: false;
-                                                        label: "Link";
-                                                        description: root.remote_note != "" ? root.remote_note
-                                                            : self.copied ? "Copied. Paste it into the app; anyone with it can control Spotlight."
-                                                            : "Give this link to the app. New link stops the old one working.";
-                                                        control-width: 192px;
-                                                        TextButton {
-                                                            x: 0px;
-                                                            text: "Copy";
-                                                            primary: true;
-                                                            button-width: 88px;
-                                                            clicked => { parent.copied = root.copy_text(root.remote_link); }
-                                                        }
-                                                        TextButton {
-                                                            x: 96px;
-                                                            text: "New link";
-                                                            button-width: 96px;
-                                                            clicked => {
-                                                                parent.copied = false;
-                                                                root.new_remote_key();
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                            }
-
-                                            // ── Account ──
-                                            if settings-panel.page == 4 : VerticalLayout {
-                                                spacing: 22px;
-
-                                                SettingsGroup {
-                                                    SettingRow {
-                                                        label: "Spotify";
-                                                        description: root.signed_in ? "Connected" : "Not connected";
-                                                        control-width: 200px;
-                                                        if root.signed_in : TextButton {
-                                                            x: 0px;
-                                                            text: "Reconnect";
-                                                            button-width: 96px;
-                                                            enabled: root.client_id != "";
-                                                            clicked => { root.connect_spotify(); }
-                                                        }
-                                                        if root.signed_in : TextButton {
-                                                            x: 104px;
-                                                            text: "Sign out";
-                                                            button-width: 96px;
-                                                            clicked => { root.sign_out(); }
-                                                        }
-                                                        if !root.signed_in : TextButton {
-                                                            x: 104px;
-                                                            text: "Connect";
-                                                            primary: true;
-                                                            button-width: 96px;
-                                                            enabled: root.client_id != "";
-                                                            clicked => { root.connect_spotify(); }
-                                                        }
-                                                    }
-                                                    // Connecting can't work without one, developer or not.
-                                                    if root.client_id == "" || settings-panel.asks-client-id : SettingRow {
-                                                        label: "Client ID";
-                                                        description: "Spotlight needs this to connect. Get one free at developer.spotify.com.";
-                                                        control-width: 280px;
-                                                        GlassField {
-                                                            text <=> root.client_id;
-                                                            placeholder: "Paste your Client ID";
-                                                            committed => { root.save_settings(); }
-                                                        }
-                                                    }
-                                                    // Only while signed out: once connected there's nothing to set up.
-                                                    if !root.signed_in : SettingRow {
-                                                        label: "Setup guide";
-                                                        description: "Go through making a Spotify app and connecting it.";
-                                                        control-width: 80px;
-                                                        TextButton {
-                                                            text: "Open";
-                                                            button-width: 80px;
-                                                            clicked => {
-                                                                root.show_settings = false;
-                                                                root.onboarding_step = 1;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                // Spotify never counts what Spotlight plays, so these can.
-                                                SettingsGroup {
-                                                    title: "Count your plays";
-                                                    SettingRow {
-                                                        label: "Home hub";
-                                                        description: root.hub_host != "" ? root.hub_note
-                                                            : root.hub_checking ? "Looking for the hub…"
-                                                            : "Paste the link your Spotlight hub shows, and Your year counts every device.";
-                                                        control-width: root.hub_host != "" ? 104px : 300px;
-                                                        if root.hub_host != "" : TextButton {
-                                                            text: "Disconnect";
-                                                            button-width: 104px;
-                                                            clicked => { root.disconnect_hub(); }
-                                                        }
-                                                        if root.hub_host == "" : GlassField {
-                                                            x: 0px;
-                                                            width: 300px;
-                                                            text <=> root.hub_entry;
-                                                            placeholder: "Hub link";
-                                                            committed => { root.connect_hub(root.hub_entry); }
-                                                        }
-                                                    }
-                                                    // Last.fm hands out API keys only with Pro, so a build may have none.
-                                                    if root.lastfm_offered : SettingRow {
-                                                        label: "Last.fm";
-                                                        description: root.lastfm_user != "" ? "Songs played on " + root.this-computer + " go to " + root.lastfm_user + "'s profile."
-                                                            : root.lastfm_waiting ? "Press Yes, allow access in your browser…"
-                                                            : "Scrobble the songs played on " + root.this-computer + ".";
-                                                        control-width: 104px;
-                                                        TextButton {
-                                                            text: root.lastfm_user != "" ? "Disconnect" : (root.lastfm_waiting ? "Cancel" : "Connect");
-                                                            primary: root.lastfm_user == "" && !root.lastfm_waiting;
-                                                            button-width: 104px;
-                                                            clicked => {
-                                                                if (root.lastfm_user != "") {
-                                                                    root.disconnect_lastfm();
-                                                                } else {
-                                                                    root.connect_lastfm();
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    SettingRow {
-                                                        label: "ListenBrainz";
-                                                        description: root.listenbrainz_user != "" ? "Songs played on " + root.this-computer + " go to " + root.listenbrainz_user + "'s profile."
-                                                            : root.listenbrainz_checking ? "Checking the token…"
-                                                            : "Paste the user token from your ListenBrainz settings.";
-                                                        control-width: root.listenbrainz_user != "" ? 104px : 300px;
-                                                        if root.listenbrainz_user != "" : TextButton {
-                                                            text: "Disconnect";
-                                                            button-width: 104px;
-                                                            clicked => { root.disconnect_listenbrainz(); }
-                                                        }
-                                                        if root.listenbrainz_user == "" : GlassField {
-                                                            x: 0px;
-                                                            width: 196px;
-                                                            text <=> root.listenbrainz_entry;
-                                                            placeholder: "User token";
-                                                            committed => { root.connect_listenbrainz(root.listenbrainz_entry); }
-                                                        }
-                                                        if root.listenbrainz_user == "" : TextButton {
-                                                            x: 204px;
-                                                            text: "Get token";
-                                                            button-width: 96px;
-                                                            clicked => { root.open_link("https://listenbrainz.org/settings/"); }
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            // ── Developer ──
-                                            if settings-panel.page == 5 : VerticalLayout {
-                                                spacing: 22px;
-
-                                                SettingsGroup {
-                                                    title: "Connection";
-                                                    SettingRow {
-                                                        label: "Status";
-                                                        description: root.connection_status + " • " + root.player_status;
-                                                    }
-                                                    SettingRow {
-                                                        label: "Client ID";
-                                                        description: "From developer.spotify.com/dashboard.";
-                                                        control-width: 280px;
-                                                        GlassField { text <=> root.client_id; committed => { root.save_settings(); } }
-                                                    }
-                                                    SettingRow {
-                                                        label: "Redirect URI";
-                                                        control-width: 280px;
-                                                        GlassField { text <=> root.redirect_uri; committed => { root.save_settings(); } }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Log";
-                                                    SettingSegments {
-                                                        label: "Log detail";
-                                                        description: "How much the log below keeps.";
-                                                        options: ["Error", "Warn", "Info", "Debug"];
-                                                        selected: root.log_level == "Error" ? 0 : (root.log_level == "Warn" ? 1 : (root.log_level == "Info" ? 2 : 3));
-                                                        segment-width: 62px;
-                                                        chosen(index) => {
-                                                            root.log_level = index == 0 ? "Error" : (index == 1 ? "Warn" : (index == 2 ? "Info" : "Debug"));
-                                                            root.save_settings();
-                                                        }
-                                                    }
-                                                    HorizontalLayout {
-                                                        padding: 10px;
-                                                        padding-top: 4px;
-                                                        Rectangle {
-                                                            height: 190px;
-                                                            border-radius: 8px;
-                                                            clip: true;
-                                                            background: AppTheme.text.with-alpha(0.04);
-                                                            log-scroll := ScrollView {
-                                                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                                                viewport-width: self.visible-width;
-                                                                viewport-height: log-text.preferred-height + 20px;
-                                                                log-text := TextInput {
-                                                                    x: 12px;
-                                                                    y: 10px;
-                                                                    width: log-scroll.visible-width - 24px;
-                                                                    height: self.preferred-height;
-                                                                    text: root.status_log;
-                                                                    read-only: true;
-                                                                    single-line: false;
-                                                                    wrap: word-wrap;
-                                                                    color: AppTheme.subtle-text;
-                                                                    font-size: 12px;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                SettingsGroup {
-                                                    title: "Start over";
-                                                    SettingRow {
-                                                        label: "Reset app data";
-                                                        description: "Erases your settings and sign-in on " + root.this-computer + ".";
-                                                        control-width: 170px;
-                                                        TextButton {
-                                                            x: 170px - self.width;
-                                                            text: root.reset-armed ? "Click again to erase" : "Reset";
-                                                            button-width: root.reset-armed ? 170px : 80px;
-                                                            clicked => {
-                                                                if (root.reset-armed) {
-                                                                    root.reset-armed = false;
-                                                                    root.reset_app_data();
-                                                                } else {
-                                                                    root.reset-armed = true;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    OverlayScrollBar {
-                                        x: parent.width - self.width;
-                                        y: 0px;
-                                        height: parent.height;
-                                        bottom-inset: 12px;
-                                        viewport-y: settings-scroll.viewport-y;
-                                        viewport-height: settings-scroll.viewport-height;
-                                        visible-height: settings-scroll.visible-height;
-                                        scroll-to(y) => { settings-scroll.viewport-y = y; }
-                                    }
-                                }
                             }
                         }
                     }
