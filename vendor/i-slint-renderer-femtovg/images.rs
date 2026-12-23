@@ -252,6 +252,65 @@ impl<R: femtovg::Renderer + TextureImporter> Texture<R> {
 
         Some(Self::adopt(canvas, image_id))
     }
+
+    /// Spotlight: an image in one plain color, made on the CPU. Each pixel keeps its own
+    /// opacity and takes the color, which is what `colorize` asks for. Only for images whose
+    /// pixels are at hand: an SVG, or one made in code.
+    pub fn new_tinted(
+        image: &ImageInner,
+        canvas: &CanvasRc<R>,
+        target_size_for_scalable_source: Option<euclid::Size2D<u32, PhysicalPx>>,
+        tint: i_slint_core::Color,
+        scaling: ImageRendering,
+        tiling: (ImageTiling, ImageTiling),
+    ) -> Option<Rc<Self>> {
+        if !image.is_svg() && !matches!(image, ImageInner::EmbeddedImage { .. }) {
+            return None;
+        }
+        use i_slint_core::graphics::Rgba8Pixel;
+        let buffer = image.render_to_buffer(target_size_for_scalable_source)?;
+        let (width, height, alphas): (u32, u32, Vec<u8>) = match &buffer {
+            SharedImageBuffer::RGB8(buffer) => {
+                (buffer.width(), buffer.height(), vec![255; buffer.as_slice().len()])
+            }
+            SharedImageBuffer::RGBA8(buffer) => (
+                buffer.width(),
+                buffer.height(),
+                buffer.as_slice().iter().map(|pixel| pixel.a).collect(),
+            ),
+            SharedImageBuffer::RGBA8Premultiplied(buffer) => (
+                buffer.width(),
+                buffer.height(),
+                buffer.as_slice().iter().map(|pixel| pixel.a).collect(),
+            ),
+        };
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let tint_alpha = tint.alpha() as u32;
+        let scaled = |part: u8, alpha: u32| ((part as u32 * alpha + 127) / 255) as u8;
+        let pixels: Vec<Rgba8Pixel> = alphas
+            .into_iter()
+            .map(|alpha| {
+                let alpha = (alpha as u32 * tint_alpha + 127) / 255;
+                Rgba8Pixel {
+                    r: scaled(tint.red(), alpha),
+                    g: scaled(tint.green(), alpha),
+                    b: scaled(tint.blue(), alpha),
+                    a: alpha as u8,
+                }
+            })
+            .collect();
+        let source = imgref::ImgRef::new(pixels.as_slice(), width as usize, height as usize);
+        let image_id = canvas
+            .borrow_mut()
+            .create_image(
+                femtovg::ImageSource::from(source),
+                base_image_flags(scaling, tiling) | femtovg::ImageFlags::PREMULTIPLIED,
+            )
+            .ok()?;
+        Some(Self::adopt(canvas, image_id))
+    }
 }
 
 impl<R: femtovg::Renderer + TextureImporter> Drop for Texture<R> {

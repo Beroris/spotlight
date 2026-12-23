@@ -38,13 +38,14 @@ const LOOKUPS_AT_ONCE: usize = 8;
 // change with the language and the owner's name.
 const SHORTCUTS: &str = "0JQ5DAIiKWzVFULQfUm85Y";
 const FAVORITE_ARTISTS: &str = "0JQ5DAnM3wGh0gz1MXnu3z";
-/// After the shortcuts and artists, in page order.
+/// After the shortcuts and artists, in page order. The stations are only a stand-in for a
+/// Home with no mixes: they are the same radio every song's menu opens, and their covers shout.
 const OTHER_ROWS: [&str; 3] = [
     "0JQ5DAnM3wGh0gz1MXnu89", // Your top mixes
     "0JQ5DAUnp4wcj0bCb3wh3S", // Made For you: Daily Mixes, Discover Weekly, Release Radar
     "0JQ5DAnM3wGh0gz1MXnu3R", // Recommended Stations
 ];
-const ARTISTS_ROW: &str = "Your artists";
+pub const ARTISTS_ROW: &str = "Your artists";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CardKind {
@@ -69,6 +70,7 @@ impl HomeCard {
         match self.kind {
             CardKind::Artist => "Artist",
             CardKind::Album => "Album",
+            _ if self.uri.starts_with(crate::saved_mixes::SAVED_MIX_PREFIX) => "Mix",
             _ if self.title.ends_with("Radio") => "Radio",
             _ if self.title.contains("Mix") => "Mix",
             _ => "Playlist",
@@ -165,7 +167,11 @@ fn choose_rows(mut found: Vec<(String, HomeSection)>) -> Vec<HomeSection> {
     let mut take = |id: &str| found.iter().position(|(section, _)| section.ends_with(id)).map(|at| found.remove(at).1);
     let shortcuts = take(SHORTCUTS);
     let favorites = take(FAVORITE_ARTISTS);
-    let others: Vec<HomeSection> = OTHER_ROWS.iter().filter_map(|id| take(id)).collect();
+    let stations = take(OTHER_ROWS[2]);
+    let mut others: Vec<HomeSection> = OTHER_ROWS.iter().filter_map(|id| take(id)).collect();
+    if others.is_empty() {
+        others.extend(stations);
+    }
 
     if shortcuts.is_none() && favorites.is_none() && others.is_empty() {
         // Spotify has changed its ids. Its first few rows are better than an empty page.
@@ -616,7 +622,7 @@ mod tests {
 
         let mut sections = parse_home(&page(body)).unwrap();
         let titles = |sections: &[HomeSection]| sections.iter().map(|section| section.title.clone()).collect::<Vec<_>>();
-        assert_eq!(titles(&sections), ["Shortcuts", "Your artists", "Your top mixes", "Recommended Stations"]);
+        assert_eq!(titles(&sections), ["Shortcuts", "Your artists", "Your top mixes"], "with mixes to show, the stations are left out");
         assert!(sections[0].tiles && !sections[1].tiles);
         let names = |section: &HomeSection| section.cards.iter().map(|card| card.title.clone()).collect::<Vec<_>>();
         assert_eq!(names(&sections[1]), ["Jessie Reyez", "Rihanna"], "in the shortcuts first, and no one twice");
@@ -624,7 +630,7 @@ mod tests {
         let followed = |name: &str, id: &str| HomeCard { title: name.into(), subtitle: String::new(), uri: format!("spotify:artist:{id}"), image_url: None, kind: CardKind::Artist };
         add_followed_artists(&mut sections, vec![followed("Rihanna", "rihanna"), followed("Masego", "masego")]);
         assert_eq!(names(&sections[1]), ["Jessie Reyez", "Rihanna", "Masego"]);
-        assert_eq!(sections.len(), 4);
+        assert_eq!(sections.len(), 3);
     }
 
     #[test]

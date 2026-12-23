@@ -1,7 +1,7 @@
 # Why this crate is here
 
-This is i-slint-renderer-femtovg 1.16.1 from crates.io with one addition: a backdrop blur, for
-the glass player bar. Slint has no way to blur what is behind an element.
+This is i-slint-renderer-femtovg 1.16.1 from crates.io with two additions: a backdrop blur, for
+the glass player bar, and icon tinting done on the CPU. Slint has no way to blur what is behind an element.
 
 How it is asked for: a `Rectangle` whose `drop-shadow-color` is exactly `#5b10b501`. Instead of
 a shadow, the renderer copies the part of the window behind that rectangle as drawn so far, blurs
@@ -17,6 +17,10 @@ The changes, which need carrying over when moving to a newer Slint:
   nothing is drawn.
 - `opengl.rs`: keeps an OpenGL handle of its own (`BACKDROP_GL`) for that copy, made where the
   renderer is given its context.
+
+- `images.rs` and `itemrenderer.rs` (2026-12-13): `colorize` with a plain color is done on the
+  CPU (`Texture::new_tinted`, used first in `draw_image_impl`). The texture the GPU route makes
+  had missing and stray pixels on two machines. A gradient `colorize` still goes the GPU way.
 
 It does nothing inside a layer (an element with `cache-rendering-hint`, an opacity, or a rounded
 clip), or on anything turned or scaled, so the rectangle has to be drawn straight to the window.

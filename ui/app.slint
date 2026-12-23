@@ -1533,8 +1533,6 @@ component HomeCardPlay inherits Rectangle {
 component HomeCardView inherits Rectangle {
     in property <HomeCard> card;
     in property <length> words-width: root.art-size;
-    // Off for a card that only opens its page.
-    in property <bool> playable: true;
     callback open();
     callback context(length, length);
     callback play();
@@ -1626,7 +1624,7 @@ component HomeCardView inherits Rectangle {
             y: root.art-y + root.art-size - self.height - 8px;
             width: 40px;
             height: 40px;
-            shown: touch.has-hover && root.playable;
+            shown: touch.has-hover;
             play => { root.play(); }
         }
     }
@@ -2048,6 +2046,7 @@ component QueueRow inherits Rectangle {
     callback carry(length);
     callback put-down();
     callback wheel(length);
+    callback context(length, length);
 
     height: 54px;
     border-radius: 12px;
@@ -2063,6 +2062,11 @@ component QueueRow inherits Rectangle {
     queue-touch := TouchArea {
     mouse-cursor: pointer;
     clicked => { root.clicked(); }
+    pointer-event(event) => {
+        if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+            root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+        }
+    }
     HorizontalLayout {
         // The cover is 6px from the fill's left edge, as from its top and bottom.
         padding-left: 6px;
@@ -2176,6 +2180,7 @@ component QueueList inherits Rectangle {
     in property <bool> sliding;
     callback scroll-to(length);
     callback play(int);
+    callback context(int, length, length);
     callback remove(int);
     callback reorder(int, int);
     callback advanced();
@@ -2366,6 +2371,11 @@ component QueueList inherits Rectangle {
         clicked => {
             if (!root.busy && !root.sliding) {
                 root.play(index);
+            }
+        }
+        context(x, y) => {
+            if (!root.busy && !root.sliding) {
+                root.context(index, x, y);
             }
         }
         remove => { root.leave(index); }
@@ -2845,6 +2855,7 @@ component MenuItem inherits Rectangle {
 // and keep it a third of the way down. Turning the wheel lets them be read ahead, and they go
 // back to the song a few seconds after. Clicking a line plays from it.
 component LyricsView inherits Rectangle {
+    callback retry();
     in property <[LyricLine]> lines;
     in property <int> current: -1;
     in property <string> state;
@@ -2881,11 +2892,20 @@ component LyricsView inherits Rectangle {
             wrap: word-wrap;
         }
         if root.has-track && root.state == "error" : Text {
-            text: "Spotify didn't answer. They'll be tried again with the next song.";
+            text: "Spotify didn't answer.";
             color: AppTheme.subtle-text;
             font-size: 14px;
             horizontal-alignment: center;
             wrap: word-wrap;
+        }
+        if root.has-track && root.state == "error" : HorizontalLayout {
+            alignment: center;
+            padding-top: 6px;
+            TextButton {
+                text: "Try again";
+                button-width: 110px;
+                clicked => { root.retry(); }
+            }
         }
     }
 
@@ -3674,6 +3694,12 @@ export component AppWindow inherits Window {
     in-out property <string> track_view_title: "Liked Songs";
     in-out property <string> track_view_meta: "";
     in-out property <bool> track_view_loading: false;
+    // Why the open list couldn't load, or "" while nothing is wrong.
+    in-out property <string> track_view_trouble: "";
+    callback retry_detail();
+    // An album's own artists, named under its title.
+    in-out property <[string]> track_view_artists: [];
+    callback open_view_artist(string);
     // Only part of a long library list is loaded, and the rest can be, at the list's end.
     in-out property <bool> track_view_more: false;
     in-out property <bool> track_view_more_busy: false;
@@ -3833,8 +3859,12 @@ export component AppWindow inherits Window {
     property <int> device-spins: 0;
     property <angle> device-spin-angle: root.device-spins * 360deg;
     animate device-spin-angle { duration: AppTheme.reduce-motion ? 0ms : 800ms; easing: ease-in-out; }
-    in-out property <int> previous_playlist_index: 0;
+    // Whether there is a page to go back to.
+    in-out property <bool> can_go_back: false;
+    callback back_wanted();
     in-out property <int> search_highlight: -1;
+    // Which list the song is in: the page's (0), Next up (1) or Recently played (2).
+    in-out property <int> track_context_list: 0;
     in-out property <int> track_context_index: -1;
     in-out property <length> track_context_popup_x: 360px;
     in-out property <length> track_context_popup_y: 180px;
@@ -3859,6 +3889,9 @@ export component AppWindow inherits Window {
     in-out property <string> toast_text: "";
     in-out property <bool> toast_error: false;
     in-out property <bool> toast_visible: false;
+    // One thing the toast offers to do, such as "Undo". Empty for none.
+    in-out property <string> toast_action: "";
+    callback toast_acted();
     in-out property <bool> window_maximized: false;
     // Running on a Mac, which draws the window's own three buttons at the left of the top bar,
     // moves the window by the bar's empty parts, and has its own names for things.
@@ -3892,10 +3925,13 @@ export component AppWindow inherits Window {
     callback connect_spotify();
     callback sign_out();
     callback refresh_library();
-    callback search_tracks(string);
+    // False if there was nothing to look for.
+    callback search_tracks(string) -> bool;
     callback search_changed(string);
     callback filter_tracks(string);
     callback refresh_devices();
+    // What an empty device list means: "looking", "none" or "failed".
+    in-out property <string> devices_state: "looking";
     callback play_pause();
     callback previous_track();
     callback next_track();
@@ -3907,6 +3943,10 @@ export component AppWindow inherits Window {
     callback activate_playlist(int);
     callback activate_liked_song(int);
     callback track_context_action(string, int);
+    // Whether the row the song menu opened on still holds that song.
+    callback menu_song_there(int) -> bool;
+    // Plays all the songs of an artist's, album's or mix's page.
+    callback play_page();
     callback activate_device(int);
     callback select_playlist(int);
     callback move_queue_item(int, int);
@@ -3924,6 +3964,22 @@ export component AppWindow inherits Window {
     in-out property <bool> artist_all: false;
     in-out property <[HomeCard]> artist_albums;
     in-out property <[HomeCard]> artist_similar;
+    // The heading over that last row: a search shows the playlists it found there.
+    in-out property <string> artist_similar_title: "Similar artists";
+    // The artists a search found, shown first under its songs.
+    in-out property <[HomeCard]> found_artists;
+    callback open_found_artist(int);
+    // The list the music is from, and its place in the library column (-1 when it has none).
+    in-out property <string> playing_from: "";
+    in-out property <int> playing_from_index: -1;
+    // Looking through the library column: where each playlist sits among those that match
+    // (-1 for one that doesn't). Empty while nothing is being looked for.
+    in-out property <string> library_filter: "";
+    in-out property <[int]> library_slots;
+    in-out property <bool> library_none: false;
+    property <bool> library-filter-open: false;
+    property <bool> library-filter-shown: root.library-filter-open && !root.compact_sidebars;
+    callback filter_library(string);
     in-out property <bool> artist_albums_open: false;
     callback artist_songs_all(bool);
     callback open_artist_album(int);
@@ -3953,6 +4009,12 @@ export component AppWindow inherits Window {
     callback mix_home_card(int, int);
     callback mix_page();
     callback remove_mix_source(int);
+    // Keeps the mix as it is now, to play again from Home.
+    callback save_mix();
+    // Asked as a Home card's menu opens: whether it is a mix saved here, which can be deleted.
+    callback home_card_saved(int, int) -> bool;
+    callback delete_saved_mix(int, int);
+    property <bool> source-menu-saved: false;
     // Moves a list in the mix from one place to another, which changes how much each plays.
     callback move_mix_source(int, int);
     // The menu for a playlist or card: what it's for (0 library, 1 Home) and where it opened.
@@ -3962,6 +4024,12 @@ export component AppWindow inherits Window {
     property <bool> source-menu-in-mix: false;
     property <length> source-menu-x: 0px;
     property <length> source-menu-y: 0px;
+    // The library's order changed under it, so its row may be another playlist now.
+    public function close-library-menu() {
+        if (root.source-menu-kind == 0) {
+            source-menu.close();
+        }
+    }
     // Rust calls this just before Home's list is replaced: a card's menu holds the card's place
     // in the list, and another card may take that place.
     public function close-home-card-menu() {
@@ -3972,11 +4040,41 @@ export component AppWindow inherits Window {
     property <bool> page-in-mix: root.in-search ? root.detail_in_mix : root.library_page_in_mix;
     property <bool> page-mixable: root.in-search ? root.detail_mixable : root.selected_playlist_index >= 0;
 
+    // A song's menu in the right column. Rust fills in which song it is.
+    function open-side-menu(list: int, index: int, x: length, y: length) {
+        root.track_context_list = list;
+        root.track_context_index = index;
+        root.track_context_popup_x = x;
+        root.track_context_popup_y = y;
+        root.track_menu_opened(index);
+        // The rows can have moved on under the pointer.
+        if (root.track_context_uri != "") {
+            track-menu.show();
+        }
+    }
+    // The right column's songs moved on, so the menu's row may be another song now.
+    public function close-side-menu(list: int) {
+        if (root.track_context_list == list) {
+            track-menu.close();
+        }
+    }
+    // An artist, album or radio from the right column can open over any page.
+    function open-from-menu(action: string) {
+        if (root.track_context_list != 0) {
+            if (!root.menu_song_there(root.track_context_index)) {
+                return;
+            }
+            root.leave-for-detail();
+            root.clear-search();
+        }
+        root.track_menu_action(action, root.track_context_index);
+    }
     function open-source-menu(kind: int, a: int, b: int, x: length, y: length) {
         root.source-menu-kind = kind;
         root.source-menu-a = a;
         root.source-menu-b = b;
         root.source-menu-in-mix = kind == 0 ? root.playlist_in_mix(a) : root.home_card_in_mix(a, b);
+        root.source-menu-saved = kind != 0 && root.home_card_saved(a, b);
         root.source-menu-x = x;
         root.source-menu-y = y;
         source-menu.show();
@@ -4013,7 +4111,7 @@ export component AppWindow inherits Window {
     property <length> caption-search-left: home-button.absolute-position.x;
     // The settings button sits straight after the search box.
     property <length> caption-search-right: search-box.absolute-position.x + search-box.width + 48px;
-    property <bool> caption-back: (root.in-search || (root.show_home && root.year_open && !root.show_settings)) && !root.onboarding-shown;
+    property <bool> caption-back: (root.in-search || ((root.can_go_back || (root.show_home && root.year_open)) && !root.show_settings)) && !root.onboarding-shown;
     public function report-caption-layout() {
         root.caption_layout(root.caption-search-left, root.caption-search-right, root.caption-back, root.top-connect-shown);
     }
@@ -4104,12 +4202,24 @@ export component AppWindow inherits Window {
     // The two sides' widths as last dragged. Rust sets them from the saved settings.
     in-out property <length> library_width: 272px;
     in-out property <length> panel_width: 348px;
+    // The widths shown: as saved while they fit, less in a window too small for them. The mini
+    // player's window shows neither, and mustn't have them slide back after it.
+    // The window's width is noted here rather than read: Slint works out the window's smallest
+    // width from these, which would go round in a loop.
+    property <length> window-room: 1600px;
+    changed width => { root.window-room = self.width; }
+    property <length> panel-now: root.mini_mode ? root.panel_width
+        : max(300px, min(root.panel_width, root.window-room - (root.compact_sidebars ? root.library-small : 240px) - 480px));
+    property <length> library-now: root.mini_mode ? root.library_width
+        : max(240px, min(root.library_width, root.window-room - root.panel-target - 480px));
+    // The songs' Album column gives its room to the titles when the middle is narrow.
+    property <bool> album-column: root.tracks_have_album && root.window-room - root.library-target - root.panel-target >= 600px;
     // While a side is being dragged it follows the pointer straight away, and nothing that
     // usually eases along with a side does.
     property <bool> sides-dragging: false;
     // Drags stop where the middle would get narrower than it is in the smallest window.
     pure function library-limit() -> length {
-        return max(240px, min(420px, root.width - (root.show-inspector ? root.panel_width : 0px) - 480px));
+        return max(240px, min(420px, root.width - root.panel-target - 480px));
     }
     pure function panel-limit() -> length {
         return max(300px, min(520px, root.width - root.library-target - 480px));
@@ -4126,11 +4236,11 @@ export component AppWindow inherits Window {
     // Where the panel is heading. Home lays out for the width it will end up with, straight
     // away, then moves there in step with the panel. Following the panel's width instead
     // changes the number of columns on the way, and every card jumps in size each time.
-    property <length> panel-target: root.show-inspector ? root.panel_width : 0px;
+    property <length> panel-target: root.show-inspector ? root.panel-now : 0px;
     // The library, small or full, in step with the panel.
     // A 40px cover with 6px of its row's fill on either side, and the column's own 8px.
     property <length> library-small: 68px;
-    property <length> library-target: root.compact_sidebars ? root.library-small : root.library_width;
+    property <length> library-target: root.compact_sidebars ? root.library-small : root.library-now;
     property <length> library-settled: 272px;
     // Set from the first change until the side has settled, so a second click while it
     // slides still counts as moving, even when it heads back to where it started.
@@ -4227,16 +4337,18 @@ export component AppWindow inherits Window {
     property <bool> search-page: root.in-search && root.track_view_kicker == "Search results";
     // Under an artist's songs, unless every song is being shown or looked through.
     property <bool> artist-extras: root.in-search && root.artist_overview && !root.artist_all && root.track_filter == "";
-    property <bool> artist-plain: root.in-search && root.track_view_kicker == "Artist" && !root.artist_all;
+    // Pages whose few songs have other things under them, which the columns' names would sit over
+    // as the page scrolls: an artist's, and search results. A page that couldn't load has none.
+    property <bool> columns-hidden: root.track_view_trouble != ""
+        || (root.in-search && (root.track_view_kicker == "Artist" || root.search-page) && !root.artist_all);
     property <length> artist-songs-foot: root.artist_songs_folded ? 40px : 8px;
     property <int> artist-albums-shown: root.artist_albums_open ? root.artist_albums.length : min(root.artist_albums.length, root.home-card-cols);
     property <length> artist-albums-height: root.artist_albums.length == 0 ? 0px
         : 46px + ceil(root.artist-albums-shown / root.home-card-cols) * (root.home-card-cell + 66px);
     property <length> artist-row-width: root.home-card-cols * (root.home-card-cell + 10px) - 10px;
-    property <length> artist-extras-height: root.artist-songs-foot + root.artist-albums-height
+    property <length> found-artists-height: root.found_artists.length == 0 ? 0px : root.home-card-cell + 112px;
+    property <length> artist-extras-height: root.artist-songs-foot + root.found-artists-height + root.artist-albums-height
         + (root.artist_similar.length == 0 ? 0px : root.home-card-cell + 112px) + 104px;
-    // A list page opened from Home goes back there.
-    property <bool> back-to-home: false;
     property <length> row-height: 48px;
     property <bool> reset-armed: false;
     // The Settings page that shows. Kept out here so the arrow keys can turn the pages.
@@ -4356,8 +4468,8 @@ export component AppWindow inherits Window {
         root.selected_playlist_index = -1;
         root.selected_liked_song_index = -1;
         root.track_filter = "";
-        root.back-to-home = false;
         root.year_open = false;
+        root.clear-search();
         root.show_home = true;
         root.home_opened();
     }
@@ -4365,7 +4477,7 @@ export component AppWindow inherits Window {
     public function open-playlist(index: int) {
         root.page-enter();
         root.show_home = false;
-        root.back-to-home = false;
+        root.clear-search();
         root.show_settings = false;
         root.stage_open = false;
         root.lyrics_open = false;
@@ -4415,32 +4527,60 @@ export component AppWindow inherits Window {
             // From all of an artist's songs back to their page.
             root.page-enter();
             root.artist_songs_all(false);
-        } else if (root.in-search) {
-            if (root.back-to-home) {
-                root.open-home();
-            } else {
-                root.open-playlist(max(0, root.previous_playlist_index));
-            }
+        } else if (root.can_go_back || root.in-search) {
+            root.back_wanted();
         }
     }
 
-    function run-search() {
-        if (root.search_query == "") {
+    // The mouse's Back button and Alt+Left: out of what covers the page first, then back a page.
+    public function step-back() {
+        if (root.mini_mode || root.picker_open || root.new_playlist_open) {
+            return;
+        }
+        // Their rows are the page's own, which is about to change.
+        track-menu.close();
+        source-menu.close();
+        if (root.stage_open && !root.show_settings) {
+            root.close-stage();
+        } else if (root.lyrics_open && !root.show_settings) {
+            root.lyrics_open = false;
+        } else if (root.caption-back || root.show_settings) {
+            root.go-back();
+        }
+    }
+
+    pure function library-slot(index: int) -> int {
+        root.library_slots.length > index ? root.library_slots[index] : index
+    }
+
+    function close-library-filter() {
+        root.library-filter-open = false;
+        if (root.library_filter != "") {
+            root.library_filter = "";
+            root.filter_library("");
+        }
+        library-scroll.viewport-y = 0px;
+    }
+
+    // The search box empties when the page moves on from the search.
+    public function clear-search() {
+        if (root.search_query != "") {
+            root.search_query = "";
+            root.search_highlight = -1;
+            root.search_changed("");
+        }
+    }
+
+    public function run-search() {
+        if (!root.search_tracks(root.search_query)) {
             return;
         }
         root.page-enter();
-        if (root.show_home) {
-            root.back-to-home = true;
-            root.show_home = false;
-        }
-        if (!root.in-search) {
-            root.previous_playlist_index = root.selected_playlist_index;
-        }
+        root.show_home = false;
         root.show_settings = false;
         root.stage_open = false;
         root.lyrics_open = false;
         root.selected_liked_song_index = -1;
-        root.search_tracks(root.search_query);
         root.search_highlight = -1;
         keys.focus();
     }
@@ -4457,19 +4597,29 @@ export component AppWindow inherits Window {
         }
     }
 
-    function leave-for-detail() {
+    public function leave-for-detail() {
         root.page-enter();
-        if (root.show_home) {
-            root.back-to-home = true;
-            root.show_home = false;
-        }
-        if (!root.in-search) {
-            root.previous_playlist_index = root.selected_playlist_index;
-        }
+        root.show_home = false;
         root.show_settings = false;
         root.stage_open = false;
         root.lyrics_open = false;
         root.selected_liked_song_index = -1;
+    }
+
+    function show-view-artist(name: string) {
+        root.leave-for-detail();
+        root.open_view_artist(name);
+    }
+
+    // Asks again for the page that couldn't load.
+    function retry-view() {
+        if (root.search-page) {
+            root.search_tracks(root.track_view_title);
+        } else if (root.in-search) {
+            root.retry_detail();
+        } else {
+            root.open-playlist(root.selected_playlist_index);
+        }
     }
 
     function show-artist(name: string) {
@@ -4524,7 +4674,7 @@ export component AppWindow inherits Window {
     }
 
     function play-selected() {
-        if (root.selected_liked_song_index >= 0 && root.selected_liked_song_index < root.track_rows.length - 1) {
+        if (root.list-shown && root.selected_liked_song_index >= 0 && root.selected_liked_song_index < root.track_rows.length - 1) {
             root.activate_liked_song(root.track_rows[root.selected_liked_song_index].source-index);
         }
     }
@@ -4539,7 +4689,9 @@ export component AppWindow inherits Window {
         if (root.show_home) {
             return;
         }
-        if (root.in-search || root.track_filter != "") {
+        if (root.in-search && !root.search-page) {
+            root.play_page();
+        } else if (root.in-search || root.track_filter != "") {
             if (root.track_rows.length > 0) {
                 root.activate_liked_song(root.track_rows[0].source-index);
             }
@@ -4548,8 +4700,11 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Whether the page's songs are what the window shows. Keys leave them alone when not.
+    property <bool> list-shown: !root.show_home && !root.stage_open && !root.lyrics_open && !root.show_settings
+        && !root.track_view_loading;
     function move-selection(delta: int) {
-        if (root.track_rows.length == 0 || root.show_home) {
+        if (root.track_rows.length == 0 || !root.list-shown) {
             return;
         }
         root.selected_liked_song_index = max(0, min(root.track_rows.length - 2, root.selected_liked_song_index + delta));
@@ -4727,7 +4882,7 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (event.modifiers.alt && event.text == Key.LeftArrow) {
-                root.go-back();
+                root.step-back();
                 return accept;
             }
             if (event.text == " ") {
@@ -4763,7 +4918,9 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Return) {
-                if (event.modifiers.shift && root.selected_liked_song_index >= 0 && root.selected_liked_song_index < root.track_rows.length - 1) {
+                if (event.modifiers.shift && root.list-shown && root.selected_liked_song_index >= 0 && root.selected_liked_song_index < root.track_rows.length - 1) {
+                    root.track_context_list = 0;
+                    root.track_context_uri = root.track_rows[root.selected_liked_song_index].uri;
                     root.track_context_action("play-next", root.track_rows[root.selected_liked_song_index].source-index);
                 } else {
                     root.play-selected();
@@ -4777,7 +4934,7 @@ export component AppWindow inherits Window {
                     root.lyrics_open = false;
                 } else if (root.track_filter != "" && !root.show_settings) {
                     root.clear-filter();
-                } else {
+                } else if (root.show_settings || root.in-search || (root.show_home && root.year_open)) {
                     root.go-back();
                 }
                 return accept;
@@ -4847,7 +5004,8 @@ export component AppWindow inherits Window {
                             }
                             back-touch := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.go-back(); }
+                                // As the keyboard's and the mouse's Back: out of what covers the page first.
+                                clicked => { root.step-back(); }
                             }
                         }
                     }
@@ -5128,6 +5286,24 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             if root.library-words > 0.01 : IconButton {
+                                x: parent.width - 142px;
+                                y: 0px;
+                                width: 30px;
+                                height: 30px;
+                                opacity: root.library-words;
+                                icon: root.search_icon;
+                                icon-size: 14px;
+                                clicked => {
+                                    if (root.library-filter-open) {
+                                        root.close-library-filter();
+                                        keys.focus();
+                                    } else {
+                                        root.library-filter-open = true;
+                                        library-filter-input.focus();
+                                    }
+                                }
+                            }
+                            if root.library-words > 0.01 : IconButton {
                                 x: parent.width - 108px;
                                 y: 0px;
                                 width: 30px;
@@ -5153,6 +5329,7 @@ export component AppWindow inherits Window {
                                 animate inset { duration: AppTheme.motion-slow; easing: ease-in-out; }
                                 x: parent.width - self.inset - self.width;
                                 clicked => {
+                                    root.close-library-filter();
                                     root.compact_sidebars = !root.compact_sidebars;
                                     root.save_library_size();
                                 }
@@ -5162,7 +5339,76 @@ export component AppWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1;
 
+                            // Looks through the playlists by name. Only there once asked for.
+                            Rectangle {
+                                y: 0px;
+                                height: 34px;
+                                visible: root.library-filter-shown;
+                                library-filter-box := Rectangle {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    property <color> ink: AppTheme.is-light ? #000000 : #ffffff;
+                                    border-radius: 9px;
+                                    background: self.ink.with-alpha(0.06);
+                                    border-width: 1px;
+                                    border-color: self.ink.with-alpha(library-filter-input.has-focus ? 0.1 : 0);
+                                    animate border-color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                    TouchArea {
+                                        mouse-cursor: text;
+                                        clicked => { library-filter-input.focus(); }
+                                    }
+                                    Image {
+                                        x: 12px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: root.search_icon;
+                                        colorize: AppTheme.muted-text;
+                                        width: 13px;
+                                        height: 13px;
+                                        image-fit: contain;
+                                    }
+                                    FocusScope {
+                                        x: 34px;
+                                        width: parent.width - 44px;
+                                        capture-key-pressed(event) => {
+                                            if (event.text == Key.Escape) {
+                                                root.close-library-filter();
+                                                keys.focus();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                        if root.library_filter == "" : Text {
+                                            x: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            vertical-alignment: center;
+                                            text: "Find a playlist";
+                                            color: AppTheme.subtle-text;
+                                            font-size: 13px;
+                                            horizontal-alignment: left;
+                                        }
+                                        library-filter-input := TextInput {
+                                            x: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            color: AppTheme.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            text <=> root.library_filter;
+                                            edited => {
+                                                root.filter_library(self.text);
+                                                library-scroll.viewport-y = 0px;
+                                            }
+                                            accepted => { keys.focus(); }
+                                        }
+                                    }
+                                }
+                            }
+
                             library-scroll := ScrollView {
+                                y: root.library-filter-shown ? 40px : 0px;
+                                height: parent.height - self.y;
                                 // Whole pixels by any route: wheel, touchpad, scrollbar. Cached rows blur between pixels.
                                 changed viewport-y => { self.viewport-y = round(self.viewport-y / 1phx) * 1phx; }
                                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -5177,11 +5423,24 @@ export component AppWindow inherits Window {
                                     padding-right: 8px;
                                     padding-bottom: 100px;
 
-                                    for title[index] in root.playlist_titles : Rectangle {
+                                    if root.library_none : Rectangle {
                                         height: 54px;
+                                        Text {
+                                            x: 6px;
+                                            width: parent.width - 12px;
+                                            text: "No playlist with that name";
+                                            color: AppTheme.muted-text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    for title[index] in root.playlist_titles : library-cell := Rectangle {
+                                        property <int> slot: root.library-slot(index);
+                                        height: self.slot < 0 ? 0px : 54px;
                                         // Slint draws cached items even out of view, and a hidden row would still cost a clip,
                                         // so a row out of view holds nothing.
-                                        if (index + 1) * 54px + library-scroll.viewport-y > 0px && index * 54px + library-scroll.viewport-y < library-scroll.visible-height : library-row := Rectangle {
+                                        if library-cell.slot >= 0 && (library-cell.slot + 1) * 54px + library-scroll.viewport-y > 0px && library-cell.slot * 54px + library-scroll.viewport-y < library-scroll.visible-height : library-row := Rectangle {
                                             x: 0px;
                                             y: 0px;
                                             width: parent.width;
@@ -5210,7 +5469,7 @@ export component AppWindow inherits Window {
 
                                                 Rectangle {
                                                     x: 0px;
-                                                    width: root.library_width - 16px;
+                                                    width: root.library-now - 16px;
                                                     cache-rendering-hint: AppTheme.can-cache;
                                                     PlaylistRowContent {
                                                         art: root.playlist_images[index];
@@ -5241,9 +5500,9 @@ export component AppWindow inherits Window {
 
                                 x: parent.width - self.width;
 
-                                y: 0px;
+                                y: library-scroll.y;
 
-                                height: parent.height;
+                                height: library-scroll.height;
                                 viewport-y: library-scroll.viewport-y;
                                 viewport-height: library-scroll.viewport-height;
                                 visible-height: library-scroll.visible-height;
@@ -5259,7 +5518,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         dragged(dx) => {
                             root.sides-dragging = true;
-                            root.library_width = round(max(240px, min(root.library-limit(), root.library_width + dx)) / 1px) * 1px;
+                            root.library_width = round(max(240px, min(root.library-limit(), root.library-now + dx)) / 1px) * 1px;
                         }
                         dropped => { root.sides-dropped(); }
                         reset => {
@@ -5932,8 +6191,15 @@ export component AppWindow inherits Window {
                                         letter-spacing: -0.6px;
                                         overflow: elide;
                                     }
+                                    if root.in-search && root.track_view_kicker == "Album" && root.track_view_artists.length > 0 : ArtistLinks {
+                                        names: root.track_view_artists;
+                                        size: 14px;
+                                        tint: AppTheme.secondary-text;
+                                        fades: false;
+                                        clicked(name) => { root.show-view-artist(name); }
+                                    }
                                     Text {
-                                        text: root.track_view_loading ? "Loading…" : root.track_view_meta;
+                                        text: root.track_view_loading ? "Loading…" : (root.track_view_trouble != "" ? "" : root.track_view_meta);
                                         color: AppTheme.secondary-text;
                                         font-size: 13px;
                                     }
@@ -5945,7 +6211,21 @@ export component AppWindow inherits Window {
 
                         // Toolbar. On search results, only a little room under the top bar.
                         Rectangle {
-                            height: root.search-page ? 14px : 56px;
+                            height: root.search-page ? 50px : 56px;
+                            if root.search-page : Text {
+                                x: 26px;
+                                y: 10px + root.rise(root.page-in);
+                                width: parent.width - 52px;
+                                height: 28px;
+                                opacity: root.page-in;
+                                text: (root.artist_all ? "Songs for “" : "Results for “") + root.track_view_title + "”";
+                                color: AppTheme.text;
+                                font-size: 20px;
+                                font-weight: 700;
+                                letter-spacing: -0.2px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
                             Rectangle {
                             visible: !root.search-page;
                             y: root.rise(root.page-in);
@@ -5956,6 +6236,9 @@ export component AppWindow inherits Window {
                                 spacing: 12px;
 
                                 Rectangle {
+                                    // An artist, an album or Liked Songs that couldn't load has nothing to
+                                    // play. A playlist's Play goes by its link, so it stays.
+                                    visible: root.selected_playlist_index > 0 || root.track_view_trouble == "";
                                     width: play-pill-label.preferred-width + 52px;
                                     property <length> pill-grow: play-pill.pressed ? -3px : 0px;
                                     animate pill-grow { duration: AppTheme.motion-spring; easing: ease-out; }
@@ -5990,12 +6273,22 @@ export component AppWindow inherits Window {
                                 }
 
                                 // Shuffles this list in with what's playing.
+                                // A lesser thing than Play, so quiet words rather than a button.
                                 if root.page-mixable && !root.show_home : Rectangle {
-                                    width: root.page-in-mix ? 144px : 112px;
-                                    TextButton {
-                                        text: root.page-in-mix ? "Remove from mix" : "Add to mix";
-                                        button-width: parent.width;
+                                    width: ceil(mix-link.preferred-width / 1phx) * 1phx + 12px;
+                                    mix-link := Text {
+                                        x: 6px;
                                         height: 38px;
+                                        text: root.page-in-mix ? "Remove from mix" : "Add to mix";
+                                        color: mix-link-touch.has-hover ? AppTheme.text : AppTheme.secondary-text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                    }
+                                    mix-link-touch := TouchArea {
+                                        height: 38px;
+                                        mouse-cursor: pointer;
                                         clicked => { root.mix_page(); }
                                     }
                                 }
@@ -6004,6 +6297,7 @@ export component AppWindow inherits Window {
 
                                 Rectangle {
                                     width: 240px;
+                                    visible: root.track_view_trouble == "";
                                     filter-box := Rectangle {
                                         height: 34px;
                                         // As quiet as the search box.
@@ -6103,12 +6397,10 @@ export component AppWindow inherits Window {
 
                         // Column header
                         Rectangle {
-                            // An artist's page has other things under its few songs, which the
-                            // columns' names would sit over as the page scrolls.
-                            height: root.artist-plain ? 6px : 32px;
+                            height: root.columns-hidden ? 6px : 32px;
                             Rectangle {
-                            visible: !root.artist-plain;
-                            opacity: root.artist-plain ? 1 : root.page-in;
+                            visible: !root.columns-hidden;
+                            opacity: root.columns-hidden ? 1 : root.page-in;
                             Rectangle {
                             cache-rendering-hint: AppTheme.can-cache;
                             CacheAnchor { }
@@ -6126,7 +6418,7 @@ export component AppWindow inherits Window {
                                     min-width: 0px;
                                     Text { x: 0px; width: parent.width; text: "Title"; color: AppTheme.muted-text; font-size: 12px; horizontal-alignment: left; }
                                 }
-                                if root.tracks_have_album : Rectangle {
+                                if root.album-column : Rectangle {
                                     horizontal-stretch: 3;
                                     preferred-width: 0px;
                                     min-width: 0px;
@@ -6193,9 +6485,44 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if root.artist_albums.length > 0 : Rectangle {
+                                    if root.found_artists.length > 0 : Rectangle {
                                         x: 0px;
                                         y: root.artist-songs-foot;
+                                        height: root.found-artists-height;
+                                        Text {
+                                            x: 8px;
+                                            y: 12px;
+                                            width: parent.width - 16px;
+                                            height: 28px;
+                                            text: "Artists";
+                                            color: AppTheme.text;
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            letter-spacing: -0.2px;
+                                            overflow: elide;
+                                        }
+                                        for card[ci] in root.found_artists : Rectangle {
+                                            x: ci * (root.home-card-cell + 10px);
+                                            y: 46px;
+                                            width: root.home-card-cell;
+                                            height: root.home-card-cell + 56px;
+                                            if ci < root.home-card-cols : HomeCardView {
+                                                card: card;
+                                                // Rows below 0 are the cards of a search's or an artist's page.
+                                                play => { root.play_home_card(-1, ci); }
+                                                context(x, y) => { root.open-source-menu(1, -1, ci, x, y); }
+                                                open => {
+                                                    root.page-enter();
+                                                    root.clear-search();
+                                                    root.selected_liked_song_index = -1;
+                                                    root.open_found_artist(ci);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.artist_albums.length > 0 : Rectangle {
+                                        x: 0px;
+                                        y: root.artist-songs-foot + root.found-artists-height;
                                         height: root.artist-albums-height;
                                         Text {
                                             x: 8px;
@@ -6235,9 +6562,11 @@ export component AppWindow inherits Window {
                                             height: root.home-card-cell + 56px;
                                             if ci < root.artist-albums-shown : HomeCardView {
                                                 card: card;
-                                                playable: false;
+                                                play => { root.play_home_card(-2, ci); }
+                                                context(x, y) => { root.open-source-menu(1, -2, ci, x, y); }
                                                 open => {
                                                     root.page-enter();
+                                                    root.clear-search();
                                                     root.selected_liked_song_index = -1;
                                                     root.open_artist_album(ci);
                                                 }
@@ -6246,14 +6575,14 @@ export component AppWindow inherits Window {
                                     }
                                     if root.artist_similar.length > 0 : Rectangle {
                                         x: 0px;
-                                        y: root.artist-songs-foot + root.artist-albums-height;
+                                        y: root.artist-songs-foot + root.found-artists-height + root.artist-albums-height;
                                         height: root.home-card-cell + 112px;
                                         Text {
                                             x: 8px;
                                             y: 12px;
                                             width: parent.width - 16px;
                                             height: 28px;
-                                            text: "Similar artists";
+                                            text: root.artist_similar_title;
                                             color: AppTheme.text;
                                             font-size: 20px;
                                             font-weight: 700;
@@ -6267,9 +6596,11 @@ export component AppWindow inherits Window {
                                             height: root.home-card-cell + 56px;
                                             if ci < root.home-card-cols : HomeCardView {
                                                 card: card;
-                                                playable: false;
+                                                play => { root.play_home_card(-3, ci); }
+                                                context(x, y) => { root.open-source-menu(1, -3, ci, x, y); }
                                                 open => {
                                                     root.page-enter();
+                                                    root.clear-search();
                                                     root.selected_liked_song_index = -1;
                                                     root.open_similar_artist(ci);
                                                 }
@@ -6295,7 +6626,7 @@ export component AppWindow inherits Window {
                                     paused: !root.is_playing;
                                     unseen: root.window_hidden || root.mini_mode || root.show_home || root.stage_open || root.lyrics_open;
                                     selected: root.selected_liked_song_index == index;
-                                    show-album: root.tracks_have_album;
+                                    show-album: root.album-column;
                                     playing-icon: root.volume_icon;
                                     placeholder-icon: root.playlist_icon;
                                     select => {
@@ -6308,6 +6639,7 @@ export component AppWindow inherits Window {
                                         keys.focus();
                                     }
                                     context(x, y) => {
+                                        root.track_context_list = 0;
                                         root.track_context_index = row.source-index;
                                         root.track_context_uri = row.uri;
                                         root.track_context_title = row.title;
@@ -6347,26 +6679,45 @@ export component AppWindow inherits Window {
                                     Bone { x: 52px; width: 38px; height: 38px; }
                                     Bone { x: 102px; y: 13px; width: (parent.width - 240px) * (0.2 + parent.vary); height: 11px; }
                                     Bone { x: 102px; y: 29px; width: (parent.width - 240px) * (0.12 + parent.vary); height: 9px; }
-                                    if root.tracks_have_album : Bone { x: 102px + (parent.width - 240px) * 0.62; width: (parent.width - 240px) * (0.14 + parent.vary); height: 10px; }
+                                    if root.album-column : Bone { x: 102px + (parent.width - 240px) * 0.62; width: (parent.width - 240px) * (0.14 + parent.vary); height: 10px; }
                                     Bone { x: parent.width - 86px; width: 30px; height: 10px; }
                                 }
                             }
 
-                            if root.track_rows.length == 0 && !root.track_view_loading : VerticalLayout {
+                            if root.track_rows.length == 0 && !root.track_view_loading : empty-list := VerticalLayout {
+                                property <string> note: root.track_view_trouble != "" ? root.track_view_trouble
+                                    : (root.track_filter != "" ? "Press Esc to clear the filter."
+                                    : (root.track_view_more ? "The rest of the list isn't loaded yet."
+                                    : (root.search-page ? "Try a different search."
+                                    : (root.in-search ? "" : "Songs you add show up here."))));
                                 alignment: center;
                                 spacing: 6px;
                                 Text {
-                                    text: root.track_filter != "" ? "No matches for “" + root.track_filter + "”" : (root.in-search ? "No results" : "Nothing here yet");
+                                    text: root.track_view_trouble != "" ? (root.search-page ? "Search didn't go through"
+                                            : (!root.in-search ? "Couldn't load this playlist"
+                                            : (root.track_view_kicker == "Artist" ? "Couldn't load this artist"
+                                            : (root.track_view_kicker == "Album" ? "Couldn't load this album" : "Couldn't load this page"))))
+                                        : (root.track_filter != "" ? "No matches for “" + root.track_filter + "”"
+                                        : (root.search-page ? "No results" : "Nothing here yet"));
                                     color: AppTheme.text;
                                     font-size: 16px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                 }
-                                Text {
-                                    text: root.track_filter != "" ? "Press Esc to clear the filter." : (root.track_view_more ? "The rest of the list isn't loaded yet." : (root.in-search ? "Try a different search." : "Refresh your library from the sidebar."));
+                                if self.note != "" : Text {
+                                    text: empty-list.note;
                                     color: AppTheme.muted-text;
                                     font-size: 13px;
                                     horizontal-alignment: center;
+                                }
+                                if root.track_view_trouble != "" : HorizontalLayout {
+                                    alignment: center;
+                                    padding-top: 8px;
+                                    TextButton {
+                                        text: "Try again";
+                                        button-width: 110px;
+                                        clicked => { root.retry-view(); }
+                                    }
                                 }
                                 // Only part of the list is loaded, and none of it is shown.
                                 if root.track_view_more : HorizontalLayout {
@@ -6514,6 +6865,7 @@ export component AppWindow inherits Window {
                                 root.seek_to(ms);
                             }
                             close => { root.lyrics_open = false; }
+                            retry => { root.lyrics_wanted(); }
                         }
                     }
                 }
@@ -6530,7 +6882,7 @@ export component AppWindow inherits Window {
                       height: parent.height;
                       dragged(dx) => {
                           root.sides-dragging = true;
-                          root.panel_width = round(max(300px, min(root.panel-limit(), root.panel_width - dx)) / 1px) * 1px;
+                          root.panel_width = round(max(300px, min(root.panel-limit(), root.panel-now - dx)) / 1px) * 1px;
                       }
                       dropped => { root.sides-dropped(); }
                       reset => {
@@ -6544,7 +6896,7 @@ export component AppWindow inherits Window {
                   Rectangle {
                     x: 8px;
                     y: root.inspector-face == 1 ? 0px : -24px;
-                    width: root.panel_width - 8px;
+                    width: root.panel-now - 8px;
                     height: parent.height;
                     property <float> fade: root.inspector-face == 1 ? 1 : 0;
                     animate fade { duration: AppTheme.motion-spring; easing: ease-out; }
@@ -6573,14 +6925,16 @@ export component AppWindow inherits Window {
                         // ones beside it fade in at its edge once it has made room: words moved
                         // across would pass over the cover.
                         property <length> inner: self.width - 32px;
-                        property <length> title-h: np-title.preferred-height;
+                        // A long name takes a second line before it is cut short.
+                        property <length> title-h: min(np-title.preferred-height, 2 * np-title-line.preferred-height);
                         property <length> names-h: np-names.height;
-                        property <length> lines: self.title-h + 2px + self.names-h + (root.track_album != "" ? 2px + np-album.height : 0px);
+                        property <length> from-h: root.playing_from != "" ? 8px + np-from.height : 0px;
+                        property <length> lines: self.title-h + 2px + self.names-h + (root.track_album != "" ? 2px + np-album.height : 0px) + self.from-h;
                         // From the song's name down to the queue's first row, unfolded.
                         property <length> under-open: self.lines + 20px + 32px;
                         // In a short window the cover gives way, so that two rows of the queue show
                         // under it. The player bar covers the last 96px.
-                        property <length> art-open: max(96px, min(root.panel_width - 40px, self.height - 240px - self.under-open));
+                        property <length> art-open: max(96px, min(root.panel-now - 40px, self.height - 240px - self.under-open));
                         property <float> stage-gone: root.stage_open ? 1 : 0;
                         animate stage-gone { duration: AppTheme.motion-slow; easing: ease-in-out; }
                         // Folded: the thumbnail, and the two lines beside it. With the stage open
@@ -6590,7 +6944,7 @@ export component AppWindow inherits Window {
                         property <length> shut-body: self.small-h + (self.thumb - self.small-h) * (1 - self.stage-gone);
                         property <length> queue-h: root.recent_shown
                             ? (root.recent_titles.length > 0 ? root.recent_titles.length * 54px + (root.recent_has_more ? 40px : 0px) : 40px)
-                            : (root.queue_titles.length > 0 ? root.queue_titles.length * 54px : 40px) + (root.mix_titles.length > 0 ? root.mix_titles.length * 32px + 10px : 0px);
+                            : (root.queue_titles.length > 0 ? root.queue_titles.length * 54px : 40px) + (root.mix_titles.length > 0 ? root.mix_titles.length * 32px + 36px : 0px);
                         // The other list starts at its top.
                         property <bool> recent: root.recent_shown;
                         changed recent => { np-scroll.viewport-y = 0; }
@@ -6698,6 +7052,26 @@ export component AppWindow inherits Window {
                                         remove(index) => { root.remove_mix_source(index); }
                                         reorder(from, to) => { root.move_mix_source(from, to); }
                                     }
+                                    // Keeps this mix for another day. Quiet words, like Clear.
+                                    Rectangle {
+                                        height: 26px;
+                                        save-mix-label := Text {
+                                            x: 12px;
+                                            width: self.preferred-width;
+                                            text: "Save mix";
+                                            color: save-mix-touch.has-hover ? AppTheme.text : AppTheme.subtle-text;
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                            animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                        }
+                                        save-mix-touch := TouchArea {
+                                            x: 0px;
+                                            width: save-mix-label.preferred-width + 24px;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.save_mix(); }
+                                        }
+                                    }
                                 }
                                 if !root.recent_shown && root.queue_titles.length == 0 : Text {
                                     height: 40px;
@@ -6722,6 +7096,7 @@ export component AppWindow inherits Window {
                                     advanced => { root.queue_advanced(); }
                                     scroll-to(y) => { np-scroll.viewport-y = y; }
                                     play(index) => { root.play_queue_item(index); }
+                                    context(index, x, y) => { root.open-side-menu(1, index, x, y); }
                                     remove(index) => { root.remove_queue_item(index); }
                                     reorder(from, to) => { root.move_queue_item(from, to); }
                                 }
@@ -6746,6 +7121,7 @@ export component AppWindow inherits Window {
                                     sliding: false;
                                     scroll-to(y) => { np-scroll.viewport-y = y; }
                                     play(index) => { root.play_recent_item(index); }
+                                    context(index, x, y) => { root.open-side-menu(2, index, x, y); }
                                 }
                                 // Twenty more songs. Quiet words, like Clear.
                                 if root.recent_shown && root.recent_has_more : Rectangle {
@@ -6805,11 +7181,18 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            np-title-line := Text {
+                                visible: false;
+                                text: "Ag";
+                                font-size: 22px;
+                                font-weight: 700;
+                            }
                             np-title := Text {
                                 x: 16px;
                                 y: np.top;
                                 width: np.inner;
-                                height: self.preferred-height;
+                                height: np.title-h;
+                                wrap: word-wrap;
                                 text: root.track_title;
                                 color: AppTheme.text;
                                 font-size: 22px;
@@ -6839,6 +7222,32 @@ export component AppWindow inherits Window {
                                 opacity: np.open-shown > 0.01 ? np.open-shown : 1;
                                 visible: np.open-shown > 0.01 && root.track_album != "";
                                 clicked => { root.show-album(); }
+                            }
+                            // Which list the music is from. It opens the list when the library has it.
+                            np-from := Rectangle {
+                                x: 16px;
+                                y: round((np.top + np.lines - self.height) / 1px) * 1px;
+                                width: min(np-from-label.preferred-width, np.inner);
+                                height: np-from-label.preferred-height;
+                                opacity: np.open-shown > 0.01 ? np.open-shown : 1;
+                                visible: np.open-shown > 0.01 && root.playing_from != "";
+                                np-from-label := Text {
+                                    x: 0px;
+                                    width: parent.width;
+                                    text: "Playing from " + root.playing_from;
+                                    color: np-from-touch.has-hover && root.playing_from_index >= 0 ? AppTheme.text : AppTheme.muted-text;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+                                }
+                                np-from-touch := TouchArea {
+                                    mouse-cursor: root.playing_from_index >= 0 ? pointer : default;
+                                    clicked => {
+                                        if (root.playing_from_index >= 0) {
+                                            root.open-playlist(root.playing_from_index);
+                                        }
+                                    }
+                                }
                             }
 
                             // Folded: the name over the artists, beside the thumbnail. On the way
@@ -6943,7 +7352,7 @@ export component AppWindow inherits Window {
                   Rectangle {
                     x: 8px;
                     y: root.devices-up ? 0px : 48px;
-                    width: root.panel_width - 8px;
+                    width: root.panel-now - 8px;
                     height: parent.height;
                     property <float> fade: root.inspector-face == 2 ? 1 : 0;
                     animate fade { duration: AppTheme.motion-spring; easing: ease-out; }
@@ -6994,7 +7403,30 @@ export component AppWindow inherits Window {
 
                         Rectangle { height: 4px; }
 
-                        if root.device_titles.length == 0 : Text { height: 40px; text: "  Looking for devices…"; color: AppTheme.muted-text; font-size: 13px; vertical-alignment: center; }
+                        if root.device_titles.length == 0 : VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 10px;
+                            spacing: 12px;
+                            Text {
+                                text: root.devices_state == "failed" ? "Couldn't get your devices."
+                                    : (root.devices_state == "none" ? "No devices found. Open Spotify on one and it shows up here." : "Looking for devices…");
+                                color: AppTheme.muted-text;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            if root.devices_state == "failed" : HorizontalLayout {
+                                alignment: start;
+                                TextButton {
+                                    text: "Try again";
+                                    button-width: 100px;
+                                    clicked => {
+                                        root.refresh_devices();
+                                        root.device-spins += 1;
+                                    }
+                                }
+                            }
+                        }
                         for title[index] in root.device_titles : DeviceRow {
                             title: title;
                             subtitle: root.device_subtitles[index];
@@ -9189,6 +9621,14 @@ export component AppWindow inherits Window {
         height: root.height;
         init => { self.focus(); }
         key-pressed(event) => {
+            if (event.modifiers.control && event.text == Key.UpArrow) {
+                root.nudge-volume(5);
+                return accept;
+            }
+            if (event.modifiers.control && event.text == Key.DownArrow) {
+                root.nudge-volume(-5);
+                return accept;
+            }
             if (event.text == " ") {
                 root.play_pause();
                 return accept;
@@ -9486,14 +9926,34 @@ export component AppWindow inherits Window {
             ? (root.height - self.height) / 2 + (root.toast_visible ? 0px : 6px)
             : root.height - 88px - self.height - (root.toast_visible ? 12px : 0px);
         animate y { duration: AppTheme.motion-spring; easing: ease-out; }
-        width: min(toast-label.preferred-width + 36px, root.width - 80px);
+        property <length> action-width: root.toast_action == "" ? 0px : ceil(toast-action-label.preferred-width / 1phx) * 1phx + 26px;
+        width: min(toast-label.preferred-width + 36px + self.action-width, root.width - 80px);
         height: 36px;
         border-radius: 18px;
-        background: root.toast_error ? AppTheme.danger : AppTheme.text;
+        // A deeper red than the theme's, so the small white words read on it.
+        background: root.toast_error ? #c93338 : AppTheme.text;
         drop-shadow-blur: 16px;
         drop-shadow-color: #00000080;
+        toast-action-touch := TouchArea {
+            x: parent.width - parent.action-width - 4px;
+            width: parent.action-width;
+            visible: root.toast_action != "" && root.toast_visible;
+            mouse-cursor: pointer;
+            clicked => { root.toast_acted(); }
+            toast-action-label := Text {
+                text: root.toast_action;
+                color: AppTheme.window-bg;
+                opacity: toast-action-touch.has-hover ? 1 : 0.72;
+                font-size: 13px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate opacity { duration: AppTheme.motion-duration; easing: ease-out; }
+            }
+        }
         toast-label := Text {
-            width: parent.width - 36px;
+            x: 18px;
+            width: parent.width - 36px - parent.action-width;
             text: root.toast_text;
             color: root.toast_error ? #ffffff : AppTheme.window-bg;
             font-size: 13px;
@@ -9508,7 +9968,9 @@ export component AppWindow inherits Window {
         close-policy: close-on-click-outside;
         width: 228px;
         // Nine rows, or eight for a song with no album page, three dividers, the gaps and the padding.
-        height: (root.track_context_has_album ? 9 : 8) * 32px + 3 * 1px + (root.track_context_has_album ? 12 : 11) * 2px + 6px;
+        // A song in Next up is queued already, so its menu leaves those two rows out.
+        property <int> rows: (root.track_context_has_album ? 9 : 8) - (root.track_context_list == 1 ? 2 : 0);
+        height: self.rows * 32px + 3 * 1px + (self.rows + 3) * 2px + 6px;
         x: max(8px, min(root.track_context_popup_x, root.width - self.width - 8px));
         y: max(8px, min(root.track_context_popup_y, root.height - self.height - 8px));
 
@@ -9524,25 +9986,36 @@ export component AppWindow inherits Window {
 
                 MenuItem {
                     text: "Play";
-                    hint: "Enter";
+                    hint: root.track_context_list == 0 ? "Enter" : "";
                     clicked => {
                         track-menu.close();
-                        root.activate_liked_song(root.track_context_index);
+                        if (!root.menu_song_there(root.track_context_index)) {
+                            return;
+                        }
+                        if (root.track_context_list == 1) {
+                            root.play_queue_item(root.track_context_index);
+                        } else if (root.track_context_list == 2) {
+                            root.play_recent_item(root.track_context_index);
+                        } else {
+                            root.activate_liked_song(root.track_context_index);
+                        }
                     }
                 }
-                MenuItem {
+                // Rows with an `if` act before the menu closes: closing takes the row away, and the
+                // rest of its click with it.
+                if root.track_context_list != 1 : MenuItem {
                     text: "Play next";
-                    hint: "Shift+Enter";
+                    hint: root.track_context_list == 0 ? "Shift+Enter" : "";
                     clicked => {
-                        track-menu.close();
                         root.track_context_action("play-next", root.track_context_index);
+                        track-menu.close();
                     }
                 }
-                MenuItem {
+                if root.track_context_list != 1 : MenuItem {
                     text: "Add to queue";
                     clicked => {
-                        track-menu.close();
                         root.track_context_action("queue", root.track_context_index);
+                        track-menu.close();
                     }
                 }
                 Divider { height: 1px; background: AppTheme.text.transparentize(0.9); }
@@ -9565,21 +10038,21 @@ export component AppWindow inherits Window {
                     text: "Go to artist";
                     clicked => {
                         track-menu.close();
-                        root.track_menu_action("artist", root.track_context_index);
+                        root.open-from-menu("artist");
                     }
                 }
                 if root.track_context_has_album : MenuItem {
                     text: "Go to album";
                     clicked => {
+                        root.open-from-menu("album");
                         track-menu.close();
-                        root.track_menu_action("album", root.track_context_index);
                     }
                 }
                 MenuItem {
                     text: "Go to song radio";
                     clicked => {
                         track-menu.close();
-                        root.track_menu_action("radio", root.track_context_index);
+                        root.open-from-menu("radio");
                     }
                 }
                 Divider { height: 1px; background: AppTheme.text.transparentize(0.9); }
@@ -9599,8 +10072,8 @@ export component AppWindow inherits Window {
     source-menu := PopupWindow {
         close-policy: close-on-click-outside;
         width: 200px;
-        // Two rows, a divider, the gaps and the padding.
-        height: 2 * 32px + 1px + 2 * 2px + 6px;
+        // Two rows, a divider, the gaps and the padding. A saved mix has a third row to delete it.
+        height: (root.source-menu-saved ? 3 * 32px + 2 * 1px + 4 * 2px : 2 * 32px + 1px + 2 * 2px) + 6px;
         x: max(8px, min(root.source-menu-x, root.width - self.width - 8px));
         y: max(8px, min(root.source-menu-y, root.height - self.height - 8px));
 
@@ -9635,6 +10108,14 @@ export component AppWindow inherits Window {
                         } else {
                             root.mix_home_card(root.source-menu-a, root.source-menu-b);
                         }
+                    }
+                }
+                if root.source-menu-saved : Divider { height: 1px; background: AppTheme.text.transparentize(0.9); }
+                if root.source-menu-saved : MenuItem {
+                    text: "Delete saved mix";
+                    clicked => {
+                        root.delete_saved_mix(root.source-menu-a, root.source-menu-b);
+                        source-menu.close();
                     }
                 }
                 Rectangle { vertical-stretch: 1; }

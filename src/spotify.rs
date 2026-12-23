@@ -71,6 +71,10 @@ pub struct FoundItem {
     pub name: String,
     pub uri: String,
     pub by: String,
+    /// Its picture, the largest Spotify has.
+    pub image_url: Option<String>,
+    /// When an album came out.
+    pub release_date: Option<String>,
 }
 
 /// A page of a list as Spotify sends it.
@@ -347,6 +351,26 @@ impl SpotifyApi {
         Ok(())
     }
 
+    /// When the liked song at `offset` was liked, if the song there is still `uri`.
+    pub async fn liked_added_at(&self, token: &TokenStore, offset: usize, uri: &str) -> Option<String> {
+        let url = format!("https://api.spotify.com/v1/me/tracks?limit=1&offset={offset}");
+        let page: Value = self.request(token, Method::GET, &url, None).await.ok()?.json().await.ok()?;
+        let item = page.get("items")?.get(0)?;
+        if item.get("track")?.get("uri")?.as_str()? != uri {
+            return None;
+        }
+        item.get("added_at")?.as_str().map(str::to_string)
+    }
+
+    /// Likes a song as of an earlier moment, which puts it back where it was in Liked Songs
+    /// rather than at the top.
+    pub async fn like_as_of(&self, token: &TokenStore, uri: &str, added_at: &str) -> Result<()> {
+        let id = uri.rsplit(':').next().unwrap_or_default();
+        let body = json!({ "timestamped_ids": [{ "id": id, "added_at": added_at }] });
+        self.request(token, Method::PUT, "https://api.spotify.com/v1/me/tracks", Some(body)).await?;
+        Ok(())
+    }
+
     pub async fn add_tracks_to_playlist(&self, token: &TokenStore, playlist_id: &str, track_uris: &[String]) -> Result<()> {
         self.request(
             token,
@@ -478,6 +502,11 @@ impl SpotifyApi {
             artists: Vec<crate::models::Artist>,
             #[serde(default)]
             owner: Option<Owner>,
+            // A playlist with no picture has `null` here.
+            #[serde(default)]
+            images: Option<Vec<crate::models::AlbumImage>>,
+            #[serde(default)]
+            release_date: Option<String>,
         }
         #[derive(serde::Deserialize)]
         struct Owner {
@@ -513,6 +542,8 @@ impl SpotifyApi {
                     } else {
                         item.artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")
                     },
+                    image_url: item.images.as_ref().and_then(|images| images.first()).map(|image| image.url.clone()),
+                    release_date: item.release_date.clone(),
                     name: item.name,
                     uri: item.uri,
                 })

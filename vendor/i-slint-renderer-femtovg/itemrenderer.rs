@@ -1331,6 +1331,27 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GLItemRenderer<'a, R> {
 
                 let image_rendering = item.rendering();
 
+                // Spotlight: a plain color is put on with the CPU. The texture made by drawing
+                // the image into another one on the GPU came out with missing and stray pixels
+                // on two machines (an AMD card on Windows, Intel graphics on Linux).
+                if let Brush::SolidColor(tint) = item.colorize() {
+                    if tint.alpha() > 0 {
+                        if let Some(tinted) = Texture::new_tinted(
+                            image_inner,
+                            &self.canvas,
+                            target_size_for_scalable_source,
+                            tint,
+                            image_rendering,
+                            tiling,
+                        ) {
+                            return Some(ItemGraphicsCacheEntry::ColorizedImage {
+                                _original_image: tinted.clone(),
+                                colorized_image: tinted,
+                            });
+                        }
+                    }
+                }
+
                 TextureCacheKey::new(
                     image_inner,
                     target_size_for_scalable_source,
