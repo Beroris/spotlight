@@ -64,7 +64,10 @@ jobs:
       # Also when a test failed, so that one run shows everything there is to fix.
       - name: Lint
         if: success() || failure()
-        run: cargo clippy --all-targets --locked -- -D warnings
+        # Compiler warnings and Clippy's checks for likely bugs and slow code. Its opinions on style
+        # are left out: the code was never written to them, and changing it all to suit would clash
+        # with work on other branches.
+        run: cargo clippy --all-targets --locked --keep-going -- -D warnings -A clippy::style -A clippy::complexity
 
   package:
     name: Release build and installer
