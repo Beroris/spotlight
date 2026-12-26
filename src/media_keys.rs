@@ -81,6 +81,8 @@ impl MediaKeyGuard {
     pub fn install(tx: mpsc::UnboundedSender<MediaCommand>, bindings: &[String; 5]) -> Result<Self> {
         // Set before anything can be pressed: the library takes the first handler it sees.
         HANDLER.call_once(|| GlobalHotKeyEvent::set_event_handler(Some(route)));
+        // Shared on the window's thread only.
+        #[allow(clippy::arc_with_non_send_sync)]
         let manager = Arc::new(GlobalHotKeyManager::new()?);
         let mut candidates = Vec::new();
         let mut warnings = Vec::new();
