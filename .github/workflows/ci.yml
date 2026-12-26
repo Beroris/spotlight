@@ -1,0 +1,114 @@
+name: CI
+
+# Tests, lints and packages Spotlight on a clean Windows machine: on every push to main, on every
+# pull request, and on branches pushed overnight (night/...). Nothing is published from here. A
+# release is still made by hand, from a build that was tried out first.
+#
+# Speed isn't measured here, because these machines are shared.
+
+on:
+  push:
+    branches: [main, "night/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # A named version, so that a new Rust bringing new lints can't turn a build red that was green
+  # the day before. Raise it by hand now and then.
+  RUST_VERSION: "1.96.0"
+
+defaults:
+  run:
+    shell: pwsh
+
+# Two jobs, so that they run at the same time.
+jobs:
+  test:
+    name: Test and lint
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy --no-self-update
+          rustup default $env:RUST_VERSION
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-${{ runner.os }}-rust${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-rust${{ env.RUST_VERSION }}-
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Test the home hub
+        run: cargo test --locked --manifest-path hub/Cargo.toml
+
+      # Also when a test failed, so that one run shows everything there is to fix.
+      - name: Lint
+        if: success() || failure()
+        # Compiler warnings and Clippy's checks for likely bugs and slow code. Its opinions on style
+        # are left out: the code was never written to them, and changing it all to suit would clash
+        # with work on other branches. So are two small hints about speed, for the same reason.
+        run: cargo clippy --all-targets --locked --keep-going -- -D warnings -A clippy::style -A clippy::complexity -A clippy::manual_contains -A clippy::missing_const_for_thread_local
+
+  package:
+    name: Release build and installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
+          rustup default $env:RUST_VERSION
+
+      # Only what's downloaded. A release build is made from scratch.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: package-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: package-${{ runner.os }}-
+
+      - name: Install Inno Setup
+        run: |
+          # GitHub's Windows machines come with version 6. If one doesn't, 6 is fetched by number:
+          # the newest is 7, which installs somewhere else.
+          $found = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe" | Where-Object { Test-Path $_ }
+          if (-not $found) {
+            choco install innosetup --version=6.7.1 --allow-downgrade --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Package
+        run: |
+          pwsh -NoProfile -File scripts/package-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Spotlight-unsigned-build
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 14

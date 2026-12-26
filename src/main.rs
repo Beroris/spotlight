@@ -794,6 +794,8 @@ fn main() -> Result<()> {
             None
         }
     };
+    // Shared on the window's thread only.
+    #[allow(clippy::arc_with_non_send_sync)]
     let hotkeys_guard = Arc::new(Mutex::new(hotkeys));
     if state.lock().unwrap().config.close_to_tray || state.lock().unwrap().config.minimize_to_tray {
         tray::ensure_started();
@@ -3262,7 +3264,7 @@ fn bind_callbacks(
                     let playlist = spotify_api.create_playlist(&token, &name).await?;
                     // Made already, so a song that won't go in still leaves the playlist.
                     let added = match track_id_from_uri(&playlist.uri).filter(|_| !song_uri.is_empty()) {
-                        Some(id) => Some(spotify_api.add_tracks_to_playlist(&token, &id, &[song_uri.clone()]).await.is_ok()),
+                        Some(id) => Some(spotify_api.add_tracks_to_playlist(&token, &id, std::slice::from_ref(&song_uri)).await.is_ok()),
                         None => None,
                     };
                     Ok::<_, anyhow::Error>((playlist, added))
@@ -10931,7 +10933,7 @@ fn album_art_extension(url: &str) -> String {
         .and_then(|parsed| {
             parsed
                 .path_segments()
-                .and_then(|segments| segments.last().map(|s| s.to_string()))
+                .and_then(|mut segments| segments.next_back().map(|s| s.to_string()))
         })
         .and_then(|name| name.rsplit('.').next().map(|ext| ext.to_ascii_lowercase()))
         .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
