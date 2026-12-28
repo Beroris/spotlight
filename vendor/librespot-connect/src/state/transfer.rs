@@ -3,7 +3,8 @@ use crate::{
     protocol::{player::ProvidedTrack, transfer_state::TransferState},
     state::{
         context::ContextType,
-        metadata::Metadata,
+        handed_over::plain,
+        metadata::{CUSTOM_INITIAL_TRACK, CUSTOM_SHUFFLE_SEED, Metadata},
         options::ShuffleState,
         provider::{IsProvider, Provider},
         {ConnectState, StateError},
@@ -85,7 +86,11 @@ impl ConnectState {
             if let Some(mut ctx) = session.context.take() {
                 player.restrictions = ctx.restrictions.take().map(Into::into).into();
                 for (key, value) in ctx.metadata {
-                    player.context_metadata.insert(key, value);
+                    // Spotlight: how the list was dealt is said by `deal_as`, which also knows
+                    // it when the handover doesn't.
+                    if key != CUSTOM_SHUFFLE_SEED && key != CUSTOM_INITIAL_TRACK {
+                        player.context_metadata.insert(key, value);
+                    }
                 }
             }
         }
@@ -114,7 +119,35 @@ impl ConnectState {
 
         self.clear_prev_track();
         self.clear_next_tracks();
+        self.leave_out_the_queue_of(transfer);
         self.update_queue_revision()
+    }
+
+    /// Spotlight: music handed to the device that has it brings along the queue that's here
+    /// already, and every song in it came up twice. One that isn't in the handover stays.
+    fn leave_out_the_queue_of(&mut self, transfer: &TransferState) {
+        // The first is the song playing, when a queued song plays.
+        let skip = usize::from(transfer.queue.is_playing_queue.unwrap_or_default());
+        let queue = transfer.queue.tracks.iter().skip(skip);
+        let mut brought: Vec<String> = queue.filter_map(plain).filter_map(|track| track.uri).collect();
+        self.player_mut().next_tracks.retain(|track| {
+            let same = brought.iter().position(|uri| *uri == track.uri);
+            same.map(|at| brought.swap_remove(at)).is_none()
+        });
+    }
+
+    /// Spotlight: how the list was dealt on the device it comes from, unless the handover said.
+    /// Gives what it's dealt by here. That is said with the song playing from now on, though
+    /// the list's songs are still to come: a device the music moves on to before they have can
+    /// then deal them the same way. It dealt them anew.
+    pub fn deal_as(&mut self, dealt: Option<ShuffleState>) -> Option<ShuffleState> {
+        self.transfer_shuffle = self.transfer_shuffle.take().or(dealt);
+        if let Some(dealt) = self.transfer_shuffle.clone().filter(|_| self.shuffling_context()) {
+            let said = &mut self.player_mut().context_metadata;
+            said.insert(CUSTOM_SHUFFLE_SEED.to_string(), dealt.seed.to_string());
+            said.insert(CUSTOM_INITIAL_TRACK.to_string(), dealt.initial_track);
+        }
+        self.transfer_shuffle.clone()
     }
 
     /// completes the transfer, loading the queue and updating metadata
@@ -181,7 +214,11 @@ impl ConnectState {
         }
 
         if self.shuffling_context() {
-            self.set_current_track(current_index.unwrap_or_default())?;
+            // Spotlight: a queued song playing, or one that isn't in the list any more, was put
+            // down as another song of the list.
+            if let Some(index) = current_index.filter(|_| !self.current_track(|t| t.is_queue())) {
+                self.set_current_track(index)?;
+            }
             self.set_shuffle(true);
 
             match self.transfer_shuffle.take() {

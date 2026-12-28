@@ -1,7 +1,7 @@
 use std::{mem, path::PathBuf, str::FromStr, time::Duration};
 
 pub use crate::dither::{DithererBuilder, TriangularDitherer, mk_ditherer};
-use crate::{convert::i24, player::duration_to_coefficient};
+use crate::{convert::i24, core::SpotifyUri, player::duration_to_coefficient};
 
 #[derive(Clone, Copy, Debug, Hash, PartialOrd, Ord, PartialEq, Eq, Default)]
 pub enum Bitrate {
@@ -124,6 +124,10 @@ pub struct PlayerConfig {
     /// Setting this will enable periodically sending events during playback informing about the playback position
     /// To consume the PlayerEvent::PositionChanged event, listen to events via `Player::get_player_event_channel()``
     pub position_update_interval: Option<Duration>,
+
+    /// Spotlight: whether a song has to be asked of Spotify. One the app has whole, key and all,
+    /// plays also while Spotify hands nothing over.
+    pub needs_spotify: fn(&SpotifyUri) -> bool,
 }
 
 impl Default for PlayerConfig {
@@ -143,6 +147,7 @@ impl Default for PlayerConfig {
             ditherer: Some(mk_ditherer::<TriangularDitherer>),
             position_update_interval: None,
             local_file_directories: Vec::new(),
+            needs_spotify: crate::refused::needs_spotify,
         }
     }
 }

@@ -13,8 +13,8 @@ const HIDDEN: &str = "hidden";
 const ITERATION: &str = "iteration";
 
 const CUSTOM_CONTEXT_INDEX: &str = "context_index";
-const CUSTOM_SHUFFLE_SEED: &str = "shuffle_seed";
-const CUSTOM_INITIAL_TRACK: &str = "initial_track";
+pub(super) const CUSTOM_SHUFFLE_SEED: &str = "shuffle_seed";
+pub(super) const CUSTOM_INITIAL_TRACK: &str = "initial_track";
 
 macro_rules! metadata_entry {
     ( $get:ident, $set:ident, $clear:ident ($key:ident: $entry:ident)) => {

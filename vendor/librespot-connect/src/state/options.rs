@@ -5,12 +5,13 @@ use crate::{
         ConnectState, StateError,
         context::{ContextType, ResetContext},
         metadata::Metadata,
+        provider::IsProvider,
     },
 };
 use protobuf::MessageField;
 use rand::Rng;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShuffleState {
     pub seed: u64,
     pub initial_track: String,
@@ -82,7 +83,16 @@ impl ConnectState {
     }
 
     fn shuffle(&mut self, seed: u64, initial_track: &str) -> Result<(), Error> {
+        // Spotlight: while a queued song plays, the last song of the list says where the list
+        // goes on when shuffle is turned off again.
+        let last_of_the_list = self
+            .current_track(|track| track.is_queue())
+            .then(|| self.last_of_the_list().cloned())
+            .flatten();
         self.clear_prev_track();
+        if let Some(last_of_the_list) = last_of_the_list {
+            self.set_prev_tracks(vec![last_of_the_list]);
+        }
         self.clear_next_tracks();
 
         self.reset_context(ResetContext::DefaultIndex);
@@ -93,6 +103,10 @@ impl ConnectState {
 
         ctx.set_initial_track(initial_track);
         ctx.set_shuffle_seed(seed);
+        // Spotlight: said with what plays, so a device the music moves to can deal the list
+        // the same way. It was only kept here, and the next device dealt anew.
+        let dealt = ctx.metadata.clone();
+        self.player_mut().context_metadata.extend(dealt);
 
         self.fill_up_next_tracks()?;
 

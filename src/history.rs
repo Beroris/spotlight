@@ -63,18 +63,26 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
 }
 
-/// A missing or damaged file is an empty list.
-fn read(path: &Path) -> Vec<Play> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<File>(&bytes).ok())
-        .map(|file| file.plays)
-        .unwrap_or_default()
+/// A missing file is an empty list, and so is a damaged one, which is set aside. One that can't
+/// be opened just now is an error, so it isn't written over with next to nothing.
+fn read(path: &Path) -> Result<Vec<Play>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    match serde_json::from_slice::<File>(&bytes) {
+        Ok(file) => Ok(file.plays),
+        Err(_) => {
+            fs::rename(path, path.with_extension("json.damaged"))?;
+            Ok(Vec::new())
+        }
+    }
 }
 
 fn write(path: &Path, plays: Vec<Play>) -> Result<()> {
     let partial = path.with_extension("json.partial");
-    fs::write(&partial, serde_json::to_vec(&File { plays })?)?;
+    config::write_durably(&partial, &serde_json::to_vec(&File { plays })?)?;
     fs::rename(&partial, path)?;
     Ok(())
 }
@@ -94,7 +102,7 @@ fn claim(account: &str) -> Result<()> {
         return Ok(());
     }
     let own = path(Some(account))?;
-    write(&own, combined(read(&own), read(&unclaimed)))?;
+    write(&own, combined(read(&own)?, read(&unclaimed)?))?;
     fs::remove_file(unclaimed)?;
     Ok(())
 }
@@ -111,7 +119,7 @@ pub fn load(account: Option<&str>) -> Vec<Play> {
     if let Some(account) = account {
         let _ = claim(account);
     }
-    path(account).map(|path| read(&path)).unwrap_or_default()
+    path(account).and_then(|path| read(&path)).unwrap_or_default()
 }
 
 /// Adds a song to the front of the list of the account `whose` names.
@@ -124,7 +132,7 @@ pub fn record(whose: impl FnOnce() -> Option<Option<String>>, play: Play) -> Res
         let _ = claim(account);
     }
     let path = path(account.as_deref())?;
-    write(&path, combined(vec![play], read(&path)))
+    write(&path, combined(vec![play], read(&path)?))
 }
 
 /// A song that counted, and how long it has played so far. The listening log is told again
@@ -166,7 +174,7 @@ pub struct Watch {
     generation: u64,
 }
 
-/// How far into a song it is scrobbled, by Last.fm's rule, which ListenBrainz follows too:
+/// How long a song has played when it is scrobbled, by Last.fm's rule, which ListenBrainz follows too:
 /// half of it, or four minutes of a long one. Songs of 30 seconds or less never are.
 pub fn scrobbles_at_ms(duration_ms: i32) -> Option<u32> {
     let duration = duration_ms.max(0) as u32;
@@ -258,11 +266,12 @@ impl Watch {
     }
 
     /// Asked just after `playing`, with the generation it gave: how long until the song is
-    /// scrobbled, unless it has been already or never will be.
-    pub fn scrobble_wait(&self, uri: &str, position_ms: u32) -> Option<Duration> {
+    /// scrobbled, unless it has been already or never will be. It goes by how long the song has
+    /// played, so one moved forward or picked up near its end isn't scrobbled for that.
+    pub fn scrobble_wait(&self, uri: &str) -> Option<Duration> {
         let song = self.song.as_ref().filter(|song| song.uri == uri && !self.scrobbled)?;
         let needed = scrobbles_at_ms(song.duration_ms)?;
-        Some(Duration::from_millis(needed.saturating_sub(position_ms) as u64))
+        Some(Duration::from_millis(u64::from(needed)).saturating_sub(self.listened))
     }
 
     /// The song, if it is still playing as it was when the wait began. Sent only once.
@@ -388,6 +397,22 @@ pub fn parse_time_ms(text: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::models::Album;
+
+    #[test]
+    fn a_damaged_list_is_set_aside_rather_than_written_over() {
+        let folder = std::env::temp_dir().join(format!("spotlight-history-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("history-me.json");
+        assert!(read(&path).unwrap().is_empty());
+        write(&path, vec![Play { at_ms: 5, track: song("a", 200_000) }]).unwrap();
+        assert_eq!(read(&path).unwrap().len(), 1);
+        fs::write(&path, b"{\"plays\": [{").unwrap();
+        assert!(read(&path).unwrap().is_empty());
+        assert!(!path.exists());
+        assert_eq!(fs::read(folder.join("history-me.json.damaged")).unwrap(), b"{\"plays\": [{");
+        let _ = fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn the_listening_log_hears_how_long_a_counted_song_played() {
@@ -612,21 +637,23 @@ mod tests {
 
         let mut watch = Watch::default();
         watch.song_changed(song("a", 200_000));
+        // Picked up part way in: what was skipped doesn't count.
         let _ = watch.playing("a", 40_000);
         let generation = watch.generation();
-        assert_eq!(watch.scrobble_wait("a", 40_000), Some(Duration::from_secs(60)));
+        assert_eq!(watch.scrobble_wait("a"), Some(Duration::from_secs(100)));
         assert!(watch.announce("a").is_some());
         assert!(watch.announce("a").is_none());
         assert!(watch.scrobbles(generation).is_some());
         assert!(watch.scrobbles(generation).is_none());
-        assert_eq!(watch.scrobble_wait("a", 150_000), None);
+        assert_eq!(watch.scrobble_wait("a"), None);
 
         // A pause cancels it, and playing on waits only for what's left.
         watch.song_changed(song("b", 200_000));
         let (_, generation) = watch.playing("b", 0).unwrap();
         watch.stopped();
         assert!(watch.scrobbles(generation).is_none());
+        watch.listened = Duration::from_secs(90);
         let _ = watch.playing("b", 90_000);
-        assert_eq!(watch.scrobble_wait("b", 90_000), Some(Duration::from_secs(10)));
+        assert_eq!(watch.scrobble_wait("b").map(|wait| wait.as_secs()), Some(10));
     }
 }

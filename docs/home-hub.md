@@ -107,6 +107,9 @@ For anyone writing another client. Every request carries `Authorization: Bearer 
   hub joins it into that device's file and answers with every device's log for that account,
   joined and gzipped. Names may hold ASCII letters, digits, `-`, `_` and `.`.
 
+Send a `Content-Length` with a body; one sent in chunks is answered with 411. The hub closes the
+connection after each answer. A device has a minute to send its request, and is let go after that.
+
 ```json
 {
   "version": 1,

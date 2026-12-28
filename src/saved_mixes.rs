@@ -72,15 +72,37 @@ fn path() -> Result<PathBuf> {
     Ok(config::config_dir()?.join("saved-mixes.json"))
 }
 
-/// A missing or damaged file is no saved mixes.
+/// The file is there but couldn't be opened, so what is in it isn't known and mustn't be written
+/// over.
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A missing file is no saved mixes, and so is a damaged one, which is set aside.
 pub fn load() -> Vec<SavedMix> {
-    path().ok().and_then(|path| fs::read(path).ok()).and_then(|bytes| serde_json::from_slice::<File>(&bytes).ok()).map(|file| file.mixes).unwrap_or_default()
+    let Ok(path) = path() else { return Vec::new() };
+    let (mixes, unread) = read(&path);
+    UNREAD.store(unread, std::sync::atomic::Ordering::Relaxed);
+    mixes
+}
+
+/// The mixes in a file, and whether it is there but couldn't be opened.
+fn read(path: &std::path::Path) -> (Vec<SavedMix>, bool) {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return (Vec::new(), error.kind() != std::io::ErrorKind::NotFound),
+    };
+    match serde_json::from_slice::<File>(&bytes) {
+        Ok(file) => (file.mixes, false),
+        Err(_) => (Vec::new(), fs::rename(path, path.with_extension("json.damaged")).is_err()),
+    }
 }
 
 pub fn save(mixes: &[SavedMix]) -> Result<()> {
+    if UNREAD.load(std::sync::atomic::Ordering::Relaxed) {
+        anyhow::bail!("the saved mixes couldn't be read when Spotlight opened, so they are left as they are");
+    }
     let path = path()?;
     let partial = path.with_extension("json.partial");
-    fs::write(&partial, serde_json::to_vec(&File { mixes: mixes.to_vec() })?)?;
+    config::write_durably(&partial, &serde_json::to_vec(&File { mixes: mixes.to_vec() })?)?;
     fs::rename(&partial, path)?;
     Ok(())
 }

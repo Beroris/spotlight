@@ -7,11 +7,11 @@
 //! each day, and with `--mirror` every log is also sent on to a second hub.
 
 mod log;
+mod web;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -68,8 +68,8 @@ fn main() {
         println!("{link}");
         return;
     }
-    let server = match tiny_http::Server::http(("0.0.0.0", port)) {
-        Ok(server) => server,
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(listener) => listener,
         Err(error) => {
             eprintln!("Can't listen on port {port}: {error}");
             std::process::exit(1);
@@ -92,12 +92,14 @@ fn main() {
             std::thread::sleep(Duration::from_secs(300));
         });
     }
-    for mut request in server.incoming_requests() {
-        let (status, body) = answer(&hub, &mut request);
-        let kind = if status == 200 && body.starts_with(&[0x1f, 0x8b]) { "application/gzip" } else { "application/json" };
-        let header = tiny_http::Header::from_bytes("Content-Type", kind).expect("a plain header");
-        let _ = request.respond(tiny_http::Response::from_data(body).with_status_code(status).with_header(header));
-    }
+    let hangs = || {
+        eprintln!("Stopping, as a request has hung for minutes. Does the disk answer?");
+        std::process::exit(1);
+    };
+    let error = web::serve(move || listener.accept(), web::Limits::default(), move |request| answer(&hub, request), hangs);
+    // Both are failures, so systemd starts it again.
+    eprintln!("Stopping, as no connection can be taken: {error}");
+    std::process::exit(1);
 }
 
 fn default_data() -> PathBuf {
@@ -159,33 +161,28 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 
-fn said(status: u16, words: &str) -> (u16, Vec<u8>) {
+/// An answer in words.
+pub fn said(status: u16, words: &str) -> (u16, Vec<u8>) {
     (status, serde_json::json!({ "status": if status == 200 { "ok" } else { "error" }, "message": words }).to_string().into_bytes())
 }
 
-fn answer(hub: &Hub, request: &mut tiny_http::Request) -> (u16, Vec<u8>) {
-    let shown = request
-        .headers()
-        .iter()
-        .find(|header| header.field.equiv("Authorization"))
-        .and_then(|header| header.value.as_str().strip_prefix("Bearer "))
-        .unwrap_or_default()
-        .to_string();
-    if !same(&shown, &hub.key) {
+fn answer(hub: &Hub, request: &mut web::Request) -> (u16, Vec<u8>) {
+    let shown = request.header("Authorization").and_then(|value| value.strip_prefix("Bearer ")).unwrap_or_default();
+    if !same(shown, &hub.key) {
         return said(401, "That isn't this hub's key.");
     }
-    let path = request.url().split('?').next().unwrap_or_default().to_string();
+    let (method, path) = (request.method.clone(), request.path.clone());
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    match (request.method(), parts.as_slice()) {
-        (tiny_http::Method::Get, ["hello"]) => (200, serde_json::json!({ "status": "ok", "hub": "spotlight", "version": 1 }).to_string().into_bytes()),
-        (tiny_http::Method::Post, ["listening", account, device]) => {
+    match (method.as_str(), parts.as_slice()) {
+        ("GET", ["hello"]) => (200, serde_json::json!({ "status": "ok", "hub": "spotlight", "version": 1 }).to_string().into_bytes()),
+        ("POST", ["listening", account, device]) => {
             let (Some(account), Some(device)) = (safe(account), safe(device)) else {
                 return said(400, "The account or device name has letters a file name can't.");
             };
-            let mut body = Vec::new();
-            if request.as_reader().take(LARGEST as u64 + 1).read_to_end(&mut body).is_err() || body.len() > LARGEST {
-                return said(413, "That log is too large.");
-            }
+            let body = match request.body(LARGEST) {
+                Ok(body) => body,
+                Err((status, words)) => return said(status, words),
+            };
             let Some(sent) = Log::unpack(&body) else {
                 return said(400, "That isn't a listening log.");
             };
@@ -206,12 +203,20 @@ fn take(hub: &Hub, account: &str, device: &str, sent: Log) -> std::io::Result<Ve
     let path = folder.join(format!("{device}.json.gz"));
     let mut kept = match fs::read(&path) {
         Ok(bytes) => Log::unpack(&bytes).ok_or_else(|| std::io::Error::other(format!("{} can't be read; it was left alone", path.display())))?,
-        Err(_) => Log::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Log::default(),
+        // Taken as empty it would be written over with only what this device still has.
+        Err(error) => return Err(error),
     };
     if kept.take_in(&sent) {
         set_aside(&hub.data);
         let partial = folder.join(format!("{device}.json.gz.partial"));
-        fs::write(&partial, kept.pack()?)?;
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&partial)?;
+            file.write_all(&kept.pack()?)?;
+            // On the disk before it takes the old one's place, in case the power goes.
+            file.sync_all()?;
+        }
         fs::rename(&partial, &path)?;
         hub.unsent.store(true, Ordering::Relaxed);
         println!("{account}/{device}: {} plays", kept.plays());
@@ -332,6 +337,56 @@ mod tests {
         assert_eq!(safe("../etc"), None);
         assert_eq!(safe(".hidden"), None);
         assert_eq!(safe(""), None);
+    }
+
+    /// As the apps send it, over the network, with a phone gone quiet in the middle of its own.
+    #[test]
+    fn logs_are_taken_while_another_device_has_gone_quiet() {
+        use std::io::{Read, Write};
+        let data = std::env::temp_dir().join(format!("spotlight-hub-web-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(data.join("logs")).unwrap();
+        let hub = Hub { data: data.clone(), key: "k".into(), files: Mutex::new(()), unsent: AtomicBool::new(false) };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || web::serve(move || listener.accept(), web::Limits::default(), move |request| answer(&hub, request), || ()));
+
+        let phone = Log::of(&[("spotify:track:b", 900, 120)]).pack().unwrap();
+        let mut gone = std::net::TcpStream::connect(address).unwrap();
+        write!(gone, "POST /listening/me/phone HTTP/1.1\r\nAuthorization: Bearer k\r\nContent-Length: {}\r\n\r\n", phone.len()).unwrap();
+        gone.write_all(&phone[..10]).unwrap();
+
+        let post = |path: &str, key: &str, body: &[u8]| {
+            let sent = ureq::post(&format!("http://{address}{path}")).set("Authorization", &format!("Bearer {key}")).timeout(Duration::from_secs(20)).send_bytes(body);
+            match sent {
+                Ok(answer) => {
+                    let mut all = Vec::new();
+                    answer.into_reader().read_to_end(&mut all).unwrap();
+                    (200, all)
+                }
+                Err(ureq::Error::Status(status, _)) => (status, Vec::new()),
+                Err(error) => panic!("no answer: {error}"),
+            }
+        };
+        let pc = Log::of(&[("spotify:track:a", 100, 60), ("spotify:track:b", 300, 200)]).pack().unwrap();
+        for _ in 0..2 {
+            let (status, all) = post("/listening/me/pc", "k", &pc);
+            assert_eq!((status, Log::unpack(&all).unwrap().began()), (200, vec![100, 300]));
+        }
+        assert_eq!(post("/listening/me/pc", "wrong", &pc).0, 401);
+        assert_eq!(post("/listening/.hidden/pc", "k", &pc).0, 400);
+        assert_eq!(post("/elsewhere", "k", &pc).0, 404);
+        assert_eq!(post("/listening/me/pc", "k", b"not a log").0, 400);
+        let hello = ureq::get(&format!("http://{address}/hello")).set("Authorization", "Bearer k").call().unwrap().into_string().unwrap();
+        assert!(hello.contains("spotlight"));
+        // The same computer sending twice at once, as after a sleep.
+        let both = [400, 500].map(|began| Log::of(&[("spotify:track:a", began, 30)]).pack().unwrap());
+        std::thread::scope(|at_once| both.iter().for_each(|log| drop(at_once.spawn(|| assert_eq!(post("/listening/me/pc", "k", log).0, 200)))));
+        assert_eq!(Log::unpack(&post("/listening/me/pc", "k", &pc).1).unwrap().began(), vec![100, 300, 400, 500]);
+        // Half a log is none, and the whole one is taken when it does come.
+        assert!(!data.join("logs/me/phone.json.gz").exists());
+        assert_eq!(Log::unpack(&post("/listening/me/phone", "k", &phone).1).unwrap().began(), vec![100, 300, 400, 500, 900]);
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]

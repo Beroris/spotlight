@@ -102,6 +102,7 @@ pub fn new_config() -> AppConfig {
         theme_mode: "Dark".into(),
         accent_color: "Green".into(),
         audio_quality: "Normal".into(),
+        plays_here: true,
         normalize_volume: true,
         autoplay_similar: true,
         similar_songs: true,

@@ -42,7 +42,9 @@ pub fn set_volume_now(volume_percent: u16) {
 
 pub struct PlaybackEngine {
     session: Session,
-    _discovery: Discovery,
+    /// `None` while no music plays on this computer: it tells the network around that it does.
+    _discovery: Option<Discovery>,
+    takes_music: bool,
     _spirc: Spirc,
     _spirc_task: JoinHandle<()>,
     player_events: Option<PlayerEventChannel>,
@@ -60,17 +62,21 @@ impl PlaybackEngine {
         volume_from: &str,
         similar_songs: bool,
         song_cache: Option<(std::path::PathBuf, u64)>,
+        // Whether music plays on this computer. If not, the player only hears what the account's
+        // other devices play, and no list of devices has it.
+        takes_music: bool,
     ) -> Result<Self> {
         let credentials = Credentials::with_access_token(access_token);
         let mut session_config = SessionConfig::default();
         session_config.client_id = client_id;
-        let discovery = Discovery::builder(
-            session_config.device_id.clone(),
-            session_config.client_id.clone(),
-        )
-        .name(device_name.clone())
-        .device_type(DeviceType::Computer)
-        .launch()?;
+        let discovery = takes_music
+            .then(|| {
+                Discovery::builder(session_config.device_id.clone(), session_config.client_id.clone())
+                    .name(device_name.clone())
+                    .device_type(DeviceType::Computer)
+                    .launch()
+            })
+            .transpose()?;
         // Songs played before are kept on disk, still as Spotify's encrypted files, so a replay
         // starts at once and uses no data. Past the limit, the ones played longest ago go.
         let cache = song_cache.and_then(|(folder, limit_bytes)| {
@@ -115,6 +121,8 @@ impl PlaybackEngine {
             disable_volume,
             only_marked_volume,
             similar_songs,
+            takes_music,
+            is_laptop: crate::machine::is_laptop(),
             ..Default::default()
         };
 
@@ -141,6 +149,7 @@ impl PlaybackEngine {
         Ok(Self {
             session,
             _discovery: discovery,
+            takes_music,
             _spirc: spirc,
             _spirc_task: handle,
             player_events: Some(player_events),
@@ -174,9 +183,22 @@ impl PlaybackEngine {
         Ok(())
     }
 
+    /// Stops the music here and leaves it to another device, which can be asked to play once
+    /// what this gives is ready: Spotify has then been told all of what was on here. Told later,
+    /// it says that the music is here, and the other device stops what it just began.
+    pub fn let_go(&self) -> Result<tokio::sync::oneshot::Receiver<()>> {
+        Ok(self._spirc.let_go()?)
+    }
+
     pub fn is_finished(&self) -> bool {
         self._spirc_task.is_finished()
     }
+
+    /// Whether it plays music, rather than only hear what the other devices play.
+    pub fn takes_music(&self) -> bool {
+        self.takes_music
+    }
+
     /// `skip` is what `audio_output::begin_skip` gave for this press.
     pub fn next(&self, skip: u64) -> Result<()> {
         self._spirc.next_after_skip(skip)?;
@@ -214,6 +236,41 @@ impl PlaybackEngine {
         self._spirc.playing_a_similar_song()
     }
 
+    /// What this player has on, kept up to date: the song, what comes up, shuffle and repeat.
+    /// `None` while another device has the music.
+    pub fn on_here(&self) -> tokio::sync::watch::Receiver<Option<librespot_connect::OnHere>> {
+        self._spirc.on_here()
+    }
+
+    /// What Spotify tells this player of all the account's devices, kept up to date: which one
+    /// has the music, what it plays, and which devices there are. `None` until it has said so.
+    pub fn heard(&self) -> tokio::sync::watch::Receiver<Option<librespot_connect::Heard>> {
+        self._spirc.heard()
+    }
+
+    /// Plays a song that is coming up, passing over the ones before it. The list, its shuffle
+    /// and its repeat stay as they are. `nth` says which, when it's coming up more than once.
+    pub fn skip_to(&self, uri: String, nth: usize) -> Result<()> {
+        self._spirc.skip_to(uri, nth)?;
+        Ok(())
+    }
+
+    pub fn set_shuffle(&self, on: bool) -> Result<()> {
+        self._spirc.shuffle(on)?;
+        Ok(())
+    }
+
+    /// Repeats the list ("context"), the song ("track") or neither. Both are sent whatever the
+    /// player last said it has, which is a moment behind when the button is pressed quickly.
+    pub fn set_repeat(&self, mode: &str) -> Result<()> {
+        self._spirc.repeat_track(mode == "track")?;
+        // With the song on repeat the list may be too, for after Next ends that.
+        if mode != "track" {
+            self._spirc.repeat(mode == "context")?;
+        }
+        Ok(())
+    }
+
     /// Stops the Connect session so the device disappears from Spotify.
     pub fn shutdown(&self) {
         let _ = self._spirc.shutdown();
@@ -235,15 +292,25 @@ impl PlaybackEngine {
         self.session.device_id().to_string()
     }
 
+    /// The player takes commands without an answer, and refuses these itself: whoever asks would
+    /// wait for music that never comes.
+    fn may_play(&self) -> Result<()> {
+        anyhow::ensure!(self.takes_music, crate::NOT_PLAYED_HERE);
+        Ok(())
+    }
+
     /// Plays these songs here, from `position_ms` into the first, or loads them paused there.
     /// This PC becomes the device playing. Nothing goes through Spotify's servers first, so
     /// the song begins loading at once, and it works before Spotify lists this PC.
-    pub fn start_songs(&self, uris: Vec<String>, position_ms: u32, playing: bool) -> Result<()> {
+    ///
+    /// In shuffle the first song plays and the player deals the rest.
+    pub fn start_songs(&self, uris: Vec<String>, position_ms: u32, playing: bool, shuffle: bool, repeat: &str) -> Result<()> {
         use librespot_connect::{LoadRequest, LoadRequestOptions, PlayingTrack};
+        self.may_play()?;
         let options = LoadRequestOptions {
             start_playing: playing,
             seek_to: position_ms,
-            context_options: None,
+            context_options: Some(modes(shuffle, repeat)),
             playing_track: Some(PlayingTrack::Index(0)),
         };
         self._spirc.load(LoadRequest::from_tracks(uris, options))?;
@@ -252,12 +319,13 @@ impl PlaybackEngine {
 
     /// Plays a playlist or album Spotify has here: from its start, or shuffled, from a song
     /// the player picks.
-    pub fn start_list(&self, uri: String, shuffled: bool) -> Result<()> {
-        use librespot_connect::{LoadContextOptions, LoadRequest, LoadRequestOptions, Options};
+    pub fn start_list(&self, uri: String, shuffled: bool, repeat: &str) -> Result<()> {
+        use librespot_connect::{LoadRequest, LoadRequestOptions};
+        self.may_play()?;
         let options = LoadRequestOptions {
             start_playing: true,
             seek_to: 0,
-            context_options: shuffled.then(|| LoadContextOptions::Options(Options { shuffle: true, repeat: false, repeat_track: false })),
+            context_options: Some(modes(shuffled, repeat)),
             playing_track: None,
         };
         self._spirc.load(LoadRequest::from_context_uri(uri, options))?;
@@ -265,34 +333,43 @@ impl PlaybackEngine {
     }
 
     /// Plays a list here, from a point in its first song, as it was left: the songs after it
-    /// in the order given, also in shuffle, and repeat as it was. This PC becomes the device
-    /// playing, so it's only for when nothing else is.
-    pub fn resume_list(&self, uris: Vec<String>, position_ms: u32, shuffle: bool, repeat: &str, shown: Vec<String>) -> Result<()> {
-        use librespot_connect::{LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack};
+    /// in the order given, also in shuffle, and repeat as it was. Loaded paused unless
+    /// `playing`. This PC becomes the device playing, so it's only for when nothing else is.
+    /// `shown` are the songs Next up showed, or `None` if it was emptied by hand: the music then
+    /// ends after this song.
+    pub fn resume_list(&self, uris: Vec<String>, position_ms: u32, playing: bool, shuffle: bool, repeat: &str, shown: Option<Vec<String>>) -> Result<()> {
+        use librespot_connect::{LoadRequest, LoadRequestOptions, PlayingTrack};
+        self.may_play()?;
         self._spirc.activate()?;
         let options = LoadRequestOptions {
-            start_playing: true,
+            start_playing: playing,
             seek_to: position_ms,
-            context_options: Some(LoadContextOptions::Options(Options {
-                shuffle: false,
-                repeat: repeat == "context",
-                repeat_track: repeat == "track",
-            })),
+            context_options: Some(modes(false, repeat)),
             playing_track: Some(PlayingTrack::Index(0)),
         };
         self._spirc.load(LoadRequest::from_tracks(uris, options))?;
         if shuffle {
             // Shuffling deals a new order, so the songs Next up showed are put back in theirs.
             self._spirc.shuffle(true)?;
-            // With nothing shown there is no order to put back, and to the player an empty
-            // list of what comes up means the songs were all taken off by hand: the music
-            // would end after this song, with no similar songs to follow.
-            if !shown.is_empty() {
-                self._spirc.set_upcoming(shown.clone(), shown)?;
-            }
+        }
+        match shown {
+            Some(shown) if shuffle && !shown.is_empty() => self._spirc.set_upcoming(shown.clone(), shown)?,
+            // With nothing shown there is no order to put back, and similar songs may follow.
+            Some(_) => (),
+            // To the player, an empty list of what comes up says they were taken off by hand.
+            None => self._spirc.set_upcoming(Vec::new(), Vec::new())?,
         }
         Ok(())
     }
+}
+
+/// Shuffle and repeat as the player takes them with new music.
+fn modes(shuffle: bool, repeat: &str) -> librespot_connect::LoadContextOptions {
+    librespot_connect::LoadContextOptions::Options(librespot_connect::Options {
+        shuffle,
+        repeat: repeat == "context",
+        repeat_track: repeat == "track",
+    })
 }
 
 /// What the "Volume from other devices" setting means to the player: whether its volume is

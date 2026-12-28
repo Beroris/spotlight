@@ -40,6 +40,14 @@ pub struct AppConfig {
     /// The Windows output device to play through. Empty means the Windows default.
     #[serde(default)]
     pub output_device: String,
+    /// Whether music may play on this computer. Off, it's in no list of devices, neither
+    /// Spotlight's nor Spotify's, and Spotlight only shows and controls what plays elsewhere.
+    #[serde(default = "default_true")]
+    pub plays_here: bool,
+    /// The other devices music played on, by name, the last one first. A phone goes by another id
+    /// each time its app is opened.
+    #[serde(default)]
+    pub last_played_on: Vec<String>,
     #[serde(default = "default_true")]
     pub normalize_volume: bool,
     /// "Keep playing the list": after the song picked, the rest of its list plays. The name is
@@ -361,11 +369,6 @@ pub struct SearchTracksResponse {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct TracksResponse {
-    pub tracks: Vec<Option<FullTrack>>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 pub struct SearchTracksPage {
     pub items: Vec<FullTrack>,
 }
@@ -402,7 +405,7 @@ pub struct Artist {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct PlaybackState {
     pub is_playing: bool,
     pub progress_ms: Option<i32>,
@@ -482,6 +485,47 @@ pub struct CachedLikedSong {
     pub album: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// Spotify's ids for the album and for each artist, which their pages open by. Empty in a
+    /// library saved by an older Spotlight.
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub artist_ids: Vec<Option<String>>,
+}
+
+impl CachedLikedSong {
+    pub fn of(track: &FullTrack) -> Self {
+        Self {
+            name: track.name.clone(),
+            artists: track.artists.iter().map(|artist| artist.name.clone()).collect(),
+            uri: track.uri.clone(),
+            duration_ms: track.duration_ms,
+            album: track.album.name.clone(),
+            image_url: track.album.images.last().map(|image| image.url.clone()),
+            album_id: track.album.id.clone(),
+            artist_ids: track.artists.iter().map(|artist| artist.id.clone()).collect(),
+        }
+    }
+
+    pub fn as_track(&self) -> FullTrack {
+        FullTrack {
+            name: self.name.clone(),
+            uri: self.uri.clone(),
+            duration_ms: self.duration_ms,
+            album: Album {
+                id: self.album_id.clone(),
+                name: self.album.clone(),
+                release_date: None,
+                images: self.image_url.iter().map(|url| AlbumImage { url: url.clone() }).collect(),
+            },
+            artists: self
+                .artists
+                .iter()
+                .enumerate()
+                .map(|(at, name)| Artist { id: self.artist_ids.get(at).cloned().flatten(), name: name.clone() })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -494,6 +538,24 @@ pub struct StartupSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_liked_song_comes_back_with_its_artists_and_album() {
+        let track: FullTrack = serde_json::from_value(serde_json::json!({
+            "name": "Hello", "uri": "spotify:track:1", "duration_ms": 295_000,
+            "album": { "id": "25", "name": "25", "images": [{ "url": "big" }, { "url": "small" }] },
+            "artists": [{ "id": "adele", "name": "Adele" }, { "name": "Someone" }],
+        }))
+        .unwrap();
+        let back = CachedLikedSong::of(&track).as_track();
+        assert_eq!((back.name.as_str(), back.uri.as_str(), back.duration_ms), ("Hello", "spotify:track:1", 295_000));
+        assert_eq!(back.album.id.as_deref(), Some("25"));
+        assert_eq!(back.album.images.first().map(|image| image.url.as_str()), Some("small"));
+        assert_eq!(back.artists.iter().map(|artist| (artist.name.as_str(), artist.id.as_deref())).collect::<Vec<_>>(), [("Adele", Some("adele")), ("Someone", None)]);
+        // One saved before its ids were kept has its names all the same.
+        let older: CachedLikedSong = serde_json::from_value(serde_json::json!({ "name": "Hello", "artists": ["Adele"], "uri": "spotify:track:1", "duration_ms": 1, "album": "25" })).unwrap();
+        assert_eq!(older.as_track().artists[0].id, None);
+    }
 
     fn modes(shuffle: bool, repeat: &str) -> Modes {
         Modes { shuffle, repeat: repeat.into() }

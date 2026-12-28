@@ -26,6 +26,9 @@ pub struct LeftOff {
     /// Next up runs out.
     #[serde(default)]
     pub rest: Vec<String>,
+    /// Next up was emptied by hand, so nothing follows the song, similar songs included.
+    #[serde(default)]
+    pub emptied: bool,
     /// Where the list came from, such as a playlist.
     #[serde(default)]
     pub list_uri: String,
@@ -34,6 +37,9 @@ pub struct LeftOff {
     /// "off", "context" or "track", as Spotify names them.
     #[serde(default)]
     pub repeat: String,
+    /// It was this computer that had the music, and not another device.
+    #[serde(default)]
+    pub here: bool,
 }
 
 fn path() -> Result<PathBuf> {
@@ -183,9 +189,11 @@ mod tests {
             position_ms: 61_000,
             upcoming: songs(&["b"]),
             rest: vec!["c".into()],
+            emptied: true,
             list_uri: "spotify:playlist:x".into(),
             shuffle: true,
             repeat: "context".into(),
+            here: true,
         };
         let bytes = serde_json::to_vec(&left_off).unwrap();
         assert_eq!(serde_json::from_slice::<LeftOff>(&bytes).unwrap(), left_off);

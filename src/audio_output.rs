@@ -247,6 +247,9 @@ const BUFFER_MS: usize = 300;
 /// The longest the player is held for one packet dropped during a skip. It hears of the
 /// load or seek it is waited on for only after that, so this stays short.
 const DROPPED_PACKET_WAIT_MAX: Duration = Duration::from_millis(25);
+/// How long the app's pause may take to reach the player. What passes it on can be waiting for
+/// Spotify, on a slow connection for seconds.
+const PAUSE_COMES_WITHIN: Duration = Duration::from_secs(10);
 /// Fades that keep pause, mute and skips from clicking. Shorter ones can tick on loud bass,
 /// where they cut a low note off in under half a cycle.
 const FADE_MS: f32 = 6.0;
@@ -554,6 +557,12 @@ pub fn new_sink() -> Box<dyn Sink> {
     })
 }
 
+/// Whether the player is held back while the app has paused and the player hasn't heard so yet.
+/// Audio may pile up for the moment that takes. A command that waits is most likely the pause.
+fn paused_holds_the_player(queued: usize, limit: usize, a_command_waits: bool) -> bool {
+    queued > limit * 20 && !a_command_waits
+}
+
 impl HighQualitySink {
     /// A newer player has the queue and the controls now. This one only winds down.
     fn replaced(&self) -> bool {
@@ -689,6 +698,11 @@ impl HighQualitySink {
     }
 
     /// Holds the player back while enough audio is ready.
+    ///
+    /// Paused, it holds the player back too, which can only take the pause once this returns. So
+    /// it returns when a command waits for the player. It used to wait two seconds regardless and
+    /// then take the pause for one that never came: with the player's side busy, as when music
+    /// was asked for a moment before, six seconds of the song before were heard after a pause.
     fn wait_for_room(&self, limit: usize) {
         let started = Instant::now();
         loop {
@@ -699,12 +713,10 @@ impl HighQualitySink {
             }
             let queued = QUEUED_SAMPLES.load(Ordering::SeqCst);
             if PAUSED.load(Ordering::SeqCst) {
-                // The player can only take the pause command once this returns,
-                // so audio may pile up for the moment that takes.
-                if queued <= limit * 20 {
+                if !paused_holds_the_player(queued, limit, librespot_playback::player::a_command_waits()) {
                     return;
                 }
-                if started.elapsed() > Duration::from_secs(2) {
+                if started.elapsed() > PAUSE_COMES_WITHIN {
                     // The command never came, so the player isn't paused after all. Once a
                     // newer player has the pause, it isn't this one's to change.
                     drop(lock);
@@ -979,6 +991,14 @@ mod tests {
         let resumed = pull_frames(&mut feed, FADE_FRAMES + 10);
         let next_frame = (101 + FADE_FRAMES + 1 + FADE_FRAMES + 9) as f32;
         assert!((resumed.last().unwrap() - next_frame).abs() <= 3.0, "{:?}", resumed.last());
+    }
+
+    #[test]
+    fn a_paused_player_is_let_go_to_hear_a_command() {
+        let limit = 28_800;
+        assert!(!paused_holds_the_player(limit * 20, limit, false), "the pause is on its way");
+        assert!(paused_holds_the_player(limit * 20 + 1, limit, false), "no more piles up");
+        assert!(!paused_holds_the_player(limit * 30, limit, true), "it would wait for itself");
     }
 
     #[test]

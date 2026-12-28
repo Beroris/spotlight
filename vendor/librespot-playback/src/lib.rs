@@ -15,6 +15,8 @@ pub mod dither;
 mod local_file;
 pub mod mixer;
 pub mod player;
+// Spotlight: what to do when Spotify won't hand over a song. See SPOTLIGHT-CHANGES.md.
+mod refused;
 mod symphonia_util;
 
 pub const SAMPLE_RATE: u32 = 44100;

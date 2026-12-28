@@ -38,7 +38,7 @@ and other MCP apps take the same link as a remote (HTTP) MCP server.
 | Tool | What it does |
 |---|---|
 | `now_playing` | The song, where it plays, how far in, volume, shuffle, repeat and the next few songs. |
-| `play` | Finds and plays a song, an artist, an album or a playlist. Your own playlists and Liked Songs come first. `query` is what you said (or a Spotify link), `type` is `any`, `song`, `artist`, `album` or `playlist`. |
+| `play` | Finds and plays a song, an artist, an album or a playlist. Your own playlists and Liked Songs come first. `query` is what you said (or a Spotify link), `type` is `any`, `song`, `artist`, `album` or `playlist`. `device` (optional) plays it on a device by name, such as "iPhone"; with none named and nothing playing anywhere, nothing starts and the answer asks which device. |
 | `control` | `pause`, `resume`, `play_pause`, `next` (with `count`), `previous`, `shuffle_on`, `shuffle_off`, `repeat_off`, `repeat_list`, `repeat_song`, `like`, `unlike`. |
 | `set_volume` | `percent`, or `change` to turn it up or down. |
 | `seek` | Jump to `seconds` into the song. |
@@ -46,10 +46,24 @@ and other MCP apps take the same link as a remote (HTTP) MCP server.
 | `search` | Look things up without playing them. Each result has a `uri` to pass to `play`. |
 | `devices` | Where Spotify can play, and which device plays now. |
 | `switch_device` | Move the music to another device by name, or to "this computer". |
+| `playlists` | Liked Songs and your playlists, each with a `uri` to pass to `play`. |
 
 With `type` left as `any`, `play` picks an artist whose name is exactly what you asked for,
 then one of your playlists with that name, then the best matching song. "NF" plays NF; "Let You
 Down" plays the song.
+
+When Spotify asks Spotlight to wait, which it does after many requests, other devices can't be
+reached for a while. Playing, pausing or skipping their music then comes back with an `error` that
+says how long. Nothing moves to this computer unless you name it: `play` with `device` set to
+"this computer" still works for your own playlists.
+
+The same goes for a device that has gone, such as a phone whose app was closed: the `error` says
+"iPhone didn't answer, so nothing was started", and nothing plays on this computer in its place.
+After that, `resume`, `next` or a `play` that names no device doesn't play anything here either.
+Name one with `play`, or press play at the computer.
+Spotify can take a while to notice that a device has gone. An answer that has to come before that
+has `not_sure`, with why, and `/api/changes` then has the outcome under `refused`. It's there too
+when a wait began as something was being done.
 
 A playlist is always looked for among yours first. "My NF playlist" means one of your own and
 never a stranger's. If none is called NF, nothing plays: the answer lists
@@ -68,6 +82,31 @@ curl -X POST http://192.168.1.20:4128/api/tool/play \
   -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
   -d '{"query": "nf", "type": "artist"}'
 ```
+
+### Showing what's playing
+
+For an app with a player of its own, `now_playing` also has these here. They're left out over
+MCP, where an assistant would have to read them each time.
+
+- `cover`: the album picture's address, about 300 px, or `null`.
+- `position_ms` and `length_ms`. The position is right at the moment of the answer.
+- `up_to_date`: `false` while another device has the music and Spotlight hasn't been able to find
+  out for a while what it plays. The song and its position are then the last it knew of, and it may
+  be another one by now. An assistant gets this too, but only when it's `false`.
+- `next`: up to 10 songs coming up, each with `song`, `artists`, `cover`, `uri` and `length_ms`.
+- `rev`: a number that is different after every change.
+
+`GET /api/changes?since=<rev>&wait=<seconds>` gives the same answer, but only once something is
+different from `since`, or after `wait` seconds (25 at most). Ask again with the new `rev` each
+time. A change is another song, play or pause, a jump in the song, the volume, shuffle, repeat, a
+like, the device, the songs coming up, or the list of devices. Time passing isn't one. Only
+compare `rev` for being the same: after a restart it's never one from before.
+
+If Spotify turns down a press, the answer has `refused` for 30 seconds: the `text` Spotlight shows
+in its window, and `at_ms`, when that was.
+
+None of this asks Spotify for anything. What another device plays comes over the connection of this
+computer's own player, also while Spotify has Spotlight wait.
 
 ## Notes
 
