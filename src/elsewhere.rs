@@ -11,6 +11,17 @@
 use super::*;
 use librespot_connect::{Heard, PlayingThere};
 
+/// The time now, for what is told apart here by how long ago it was. The tests' clock runs a day
+/// ahead: on a computer switched on minutes ago there is no time from before that.
+pub fn now() -> Instant {
+    if cfg!(test) { Instant::now() + Duration::from_secs(24 * 3_600) } else { Instant::now() }
+}
+
+/// How long ago `at` was, by the same clock.
+fn age(at: Instant) -> Duration {
+    now().saturating_duration_since(at)
+}
+
 /// How often the web service is asked whether the player's word is right, while music plays on
 /// another device. Each time counts towards what Spotify allows in a day.
 const COMPARE_PLAYING: Duration = Duration::from_secs(15 * 60);
@@ -146,8 +157,8 @@ impl PausedThere {
     /// just before it.
     fn may_be_back(&self, heard: &Heard) -> bool {
         let Some(answer) = self.answer.as_ref().filter(|_| self.is_gone()) else { return false };
-        let came_too_soon = answer.asked_at < heard.at + SETTLED && heard.at.elapsed() >= MAY_LAG;
-        came_too_soon && (answer.asked_at < self.since + MAY_LAG || answer.asked_at.elapsed() >= THERE_AGAIN)
+        let came_too_soon = answer.asked_at < heard.at + SETTLED && age(heard.at) >= MAY_LAG;
+        came_too_soon && (answer.asked_at < self.since + MAY_LAG || age(answer.asked_at) >= THERE_AGAIN)
     }
 }
 
@@ -162,7 +173,7 @@ impl Quiet {
     /// service is asked again. Said only once, it can be wrong for a moment.
     fn answers_for(&self, heard: &Heard) -> bool {
         let quiet_for = self.answer.asked_at.saturating_duration_since(self.since);
-        self.is_about(heard) && !quiet_for.is_zero() && self.answer.asked_at.elapsed() < quiet_for.clamp(COMPARE_PAUSED, COMPARE_QUIET)
+        self.is_about(heard) && !quiet_for.is_zero() && age(self.answer.asked_at) < quiet_for.clamp(COMPARE_PAUSED, COMPARE_QUIET)
     }
 
     fn is_about(&self, heard: &Heard) -> bool {
@@ -225,7 +236,7 @@ impl Followed {
     }
 
     fn cant_name(&self, song: &str) -> bool {
-        self.unnamed.as_ref().is_some_and(|(unnamed, at)| unnamed == song && at.elapsed() < NAME_AGAIN)
+        self.unnamed.as_ref().is_some_and(|(unnamed, at)| unnamed == song && age(*at) < NAME_AGAIN)
     }
 
     /// The device that has the music by `heard`, or by the web service if that one has gone.
@@ -237,7 +248,7 @@ impl Followed {
     /// picked here a moment ago, which the player bar has at `shown_ms` by now.
     fn is_before_the_pick(&self, heard: &Heard, said_ms: i32, shown_ms: i32) -> bool {
         let is_from_before = |at: Instant| heard.at < at || (said_ms - shown_ms).abs() > NEAR_THE_PLACE_MS;
-        self.place_picked_at.is_some_and(|at| at.elapsed() < PLACE_TOLD_WITHIN && is_from_before(at))
+        self.place_picked_at.is_some_and(|at| age(at) < PLACE_TOLD_WITHIN && is_from_before(at))
     }
 }
 
@@ -271,7 +282,7 @@ pub fn has_word(guard: &AppState) -> bool {
 }
 
 fn word_if<T>(guard: &AppState, read: impl FnOnce(&Heard) -> T) -> Option<T> {
-    last_word(guard, |heard| may_be_gone_by(heard, guard.elsewhere.doubted, Instant::now()).then(|| read(heard))).flatten()
+    last_word(guard, |heard| may_be_gone_by(heard, guard.elsewhere.doubted, now()).then(|| read(heard))).flatten()
 }
 
 /// What the player last heard, whether it can be gone by or not.
@@ -342,7 +353,7 @@ async fn look_through(
     if let Some(limit) = limit {
         return Err(limit.into());
     }
-    let asked_at = Instant::now();
+    let asked_at = now();
     let said = ask().await;
     // Whatever the player heard while Spotify answered counts too.
     let heard = {
@@ -366,7 +377,7 @@ async fn look_through(
         }
         (_, _, Err(error)) => return Err(error),
     };
-    let goes_by_the_player = heard.at.elapsed() < FRESH_WORD;
+    let goes_by_the_player = age(heard.at) < FRESH_WORD;
     let agree = {
         let guard = state.lock().unwrap();
         if looked.is_here {
@@ -390,7 +401,7 @@ async fn look_through(
         format!(
             "Spotify's web service says {}. The player heard {} s ago: {}. Going by the {}.",
             in_words(&guard, said.as_ref()),
-            heard.at.elapsed().as_secs(),
+            age(heard.at).as_secs(),
             if looked.is_here { "the music is here".to_string() } else { in_words(&guard, looked.playback.as_ref()) },
             if goes_by_the_player { "player" } else { "web service" }
         )
@@ -406,7 +417,7 @@ pub async fn ask(state: &Arc<StateMutex<AppState>>, spotify_api: &spotify::Spoti
     }
     let token = current_token(state).await?;
     let said = spotify_api.current_playback(&token).await;
-    state.lock().unwrap().elsewhere.compared_at = Some(Instant::now());
+    state.lock().unwrap().elsewhere.compared_at = Some(now());
     said
 }
 
@@ -442,7 +453,7 @@ pub fn is_laptop(guard: &AppState, id: Option<&str>) -> bool {
 pub fn name_the_active_one(guard: &AppState, listed: &mut Vec<Device>) {
     let own = guard.own_device_id();
     let is_paused_there = |heard: &Heard| Paused::by(heard).is_some_and(|there| Some(&there.device) != own.as_ref());
-    let Some(heard) = word(guard).filter(|heard| heard.at.elapsed() < FRESH_WORD && !is_paused_there(heard)) else { return };
+    let Some(heard) = word(guard).filter(|heard| age(heard.at) < FRESH_WORD && !is_paused_there(heard)) else { return };
     let active = devices(guard, &heard).into_iter().find(|device| device.is_active && device.id != own);
     for device in listed.iter_mut() {
         device.is_active = active.as_ref().is_some_and(|active| active.id == device.id);
@@ -463,7 +474,7 @@ pub fn name_the_laptops(guard: &AppState, listed: &mut [Device]) {
 /// gone.
 pub fn list_replaced(guard: &mut AppState) {
     let Followed { devices, came, .. } = &mut guard.elsewhere;
-    devices.retain(|(id, _)| !came.iter().any(|(new, at)| new == id && at.elapsed() < FRESH_WORD));
+    devices.retain(|(id, _)| !came.iter().any(|(new, at)| new == id && age(*at) < FRESH_WORD));
     follow_devices(guard);
     if !guard.config.plays_here {
         return;
@@ -569,7 +580,7 @@ async fn as_heard(state: &Arc<StateMutex<AppState>>, heard: &Heard) -> Option<Lo
     } else {
         (None, Vec::new())
     };
-    let since = if there.is_playing { heard.at.elapsed() } else { Duration::ZERO };
+    let since = if there.is_playing { age(heard.at) } else { Duration::ZERO };
     let mut progress_ms = i32::try_from(u128::from(there.position_ms) + since.as_millis()).unwrap_or(i32::MAX);
     {
         // Its device hasn't said yet that it went to the place picked here.
@@ -609,7 +620,7 @@ async fn named(state: &Arc<StateMutex<AppState>>, there: &PlayingThere) -> Optio
     let song = song.or_else(|| there.song.starts_with("spotify:local:").then(|| own_player::stand_in(&there.song)));
     let mut guard = state.lock().unwrap();
     let Some(song) = song else {
-        guard.elsewhere.unnamed = Some((there.song.clone(), Instant::now()));
+        guard.elsewhere.unnamed = Some((there.song.clone(), now()));
         return None;
     };
     let named = Named { song_uri: there.song.clone(), coming_up_uris: there.coming_up.clone(), song, coming_up };
@@ -679,7 +690,7 @@ impl AppState {
             None => self.parked.is_some() || there.is_from_before,
             Some(_) => there.may_be_back(heard),
         });
-        is_unknown || is_to_be_compared(heard, there.map(|there| there.since), self.elsewhere.compared_at, Instant::now())
+        is_unknown || is_to_be_compared(heard, there.map(|there| there.since), self.elsewhere.compared_at, now())
     }
 
     /// Keeps what the web service `said`, asked at `asked_at`, of the device with a paused song by
@@ -727,7 +738,7 @@ impl AppState {
         if self.is_there(heard) && Paused::by(heard).is_none() {
             // It couldn't be paused there, so play was to go on here. Music that begins there
             // later is shown.
-            return self.parked.is_some() && self.elsewhere.plays_on_there.is_some_and(|at| at.elapsed() < WAITS_TO_PLAY_HERE);
+            return self.parked.is_some() && self.elsewhere.plays_on_there.is_some_and(|at| age(at) < WAITS_TO_PLAY_HERE);
         }
         // Moved to another place here, which the other device wasn't told of, or left from last
         // time, when that device may be long gone.
@@ -778,13 +789,17 @@ mod tests {
     const SONG: &str = "spotify:track:a";
 
     fn ago(secs: u64) -> Instant {
-        Instant::now().checked_sub(Duration::from_secs(secs)).expect("the computer has been on for a while")
+        now() - Duration::from_secs(secs)
     }
 
-    /// A time a day from now, and times before that. No time can be from before the computer was
-    /// switched on, which may be minutes ago.
-    fn a_day_on() -> (Instant, impl Fn(u64) -> Instant) {
-        let now = Instant::now() + Duration::from_secs(24 * 3_600);
+    /// The same by the clock the player bar goes by, which runs on time in tests too.
+    fn ago_for_the_bar(secs: u64) -> Instant {
+        Instant::now() - Duration::from_secs(secs)
+    }
+
+    /// One time, and times so long before it to the nanosecond.
+    fn one_time() -> (Instant, impl Fn(u64) -> Instant) {
+        let now = now();
         (now, move |secs| now - Duration::from_secs(secs))
     }
 
@@ -899,7 +914,7 @@ mod tests {
 
     #[test]
     fn word_is_gone_by_until_its_song_must_be_over() {
-        let (now, ago) = a_day_on();
+        let (now, ago) = one_time();
         let good = |heard: &Heard| may_be_gone_by(heard, None, now);
         // It has 190 s to go.
         assert!(good(&phone_plays(ago(200))), "the next one may take a moment to be told");
@@ -917,7 +932,7 @@ mod tests {
 
     #[test]
     fn word_that_was_wrong_isnt_gone_by_until_there_is_newer() {
-        let now = Instant::now();
+        let now = now();
         let heard = phone_plays(ago(60));
         assert!(!may_be_gone_by(&heard, Some(heard.at), now));
         assert!(may_be_gone_by(&phone_plays(ago(5)), Some(heard.at), now));
@@ -925,7 +940,7 @@ mod tests {
 
     #[test]
     fn the_web_service_is_seldom_asked() {
-        let (now, ago) = a_day_on();
+        let (now, ago) = one_time();
         let is_due = |heard_ago, compared| is_to_be_compared(&phone_plays(ago(heard_ago)), None, compared, now);
         assert!(is_due(60, None));
         assert!(!is_due(2, None), "it may not know of the change yet");
@@ -969,7 +984,7 @@ mod tests {
         let looked = look_through(state, limit.map(|retry_after_secs| spotify::RateLimitError { retry_after_secs }), async || {
             asked = true;
             let said = said.expect("it isn't to be asked");
-            state.lock().unwrap().elsewhere.compared_at = Some(Instant::now());
+            state.lock().unwrap().elsewhere.compared_at = Some(now());
             said
         })
         .await;
@@ -1009,7 +1024,7 @@ mod tests {
         let (looked, asked) = looks(&state, None, second()).await;
         assert_eq!((song_of(looked).as_deref(), asked), (Some("Second"), true));
         // That word isn't gone by any more, not even in a wait. Newer word is.
-        state.lock().unwrap().elsewhere.compared_at = Some(Instant::now());
+        state.lock().unwrap().elsewhere.compared_at = Some(now());
         assert!(looks(&state, Some(60), None).await.0.is_err());
         hears(&state, phone_plays(ago(1)));
         assert_eq!(song_of(looks(&state, None, None).await.0).as_deref(), Some("First"));
@@ -1022,7 +1037,7 @@ mod tests {
         let (looked, asked) = looks(&state, None, Some(Ok(said_by_the_web(Some(song("spotify:track:b", "Second")), true)))).await;
         assert_eq!((song_of(looked).as_deref(), asked), (Some("First"), true));
         // Not asked again so soon.
-        state.lock().unwrap().elsewhere.compared_at = Some(Instant::now());
+        state.lock().unwrap().elsewhere.compared_at = Some(now());
         assert_eq!(song_of(looks(&state, None, None).await.0).as_deref(), Some("First"));
     }
 
@@ -1058,7 +1073,7 @@ mod tests {
         hears(&state, paused(ago(60)));
         assert!(looks(&state, None, Some(Ok(None))).await.0.unwrap().playback.is_none());
         // And it stays so, without asking, also when something else changes.
-        compared(Instant::now());
+        compared(now());
         assert!(looks(&state, None, None).await.0.unwrap().playback.is_none());
         hears(&state, paused(ago(1)));
         assert!(looks(&state, None, None).await.0.unwrap().playback.is_none());
@@ -1068,13 +1083,13 @@ mod tests {
         compared(ago(400));
         let still_there = Some(Ok(said_by_the_web(Some(song(SONG, "First")), false)));
         assert_eq!(song_of(looks(&state, None, still_there).await.0).as_deref(), Some("First"));
-        compared(Instant::now());
+        compared(now());
         assert_eq!(song_of(looks(&state, None, None).await.0).as_deref(), Some("First"));
         assert_eq!(music_is_somewhere(&state.lock().unwrap()), Some(true));
         // It's picked up again and paused further on.
         compared(ago(400));
         assert!(looks(&state, None, Some(Ok(None))).await.0.unwrap().playback.is_none());
-        compared(Instant::now());
+        compared(now());
         let mut further = paused(ago(1));
         further.playing.as_mut().unwrap().position_ms = 50_000;
         hears(&state, further);
@@ -1094,13 +1109,13 @@ mod tests {
         hears(&state, phone_plays(ago(5)));
         assert!(!stays().await);
         keeps_a_song(&state);
-        state.lock().unwrap().elsewhere.plays_on_there = Some(Instant::now());
+        state.lock().unwrap().elsewhere.plays_on_there = Some(now());
         assert!(stays().await, "it was to go on here");
         // It isn't played here, and the phone plays on.
         state.lock().unwrap().elsewhere.plays_on_there = Some(ago(601));
         assert!(!stays().await);
         // Paused on the phone itself, and playing again later.
-        state.lock().unwrap().elsewhere.plays_on_there = Some(Instant::now());
+        state.lock().unwrap().elsewhere.plays_on_there = Some(now());
         hears(&state, paused(ago(3)));
         assert!(stays().await);
         hears(&state, phone_plays(ago(1)));
@@ -1109,13 +1124,13 @@ mod tests {
         assert!(stays().await);
         hears(&state, phone_plays(ago(1)));
         assert!(!stays().await, "music began there");
-        state.lock().unwrap().elsewhere.plays_on_there = Some(Instant::now());
+        state.lock().unwrap().elsewhere.plays_on_there = Some(now());
         hears(&state, Heard { active: None, playing: None, ..phone_plays(ago(2)) });
         assert!(looks(&state, Some(60), None).await.0.unwrap().playback.is_none(), "nothing has the music");
         hears(&state, phone_plays(ago(1)));
         assert!(!stays().await, "it was closed there and opened again");
         // The wait is over.
-        state.lock().unwrap().elsewhere.plays_on_there = Some(Instant::now());
+        state.lock().unwrap().elsewhere.plays_on_there = Some(now());
         assert_eq!(song_of(looks(&state, None, None).await.0).as_deref(), Some("First"));
         // What played took over from the song that waited.
         let mut guard = state.lock().unwrap();
@@ -1132,7 +1147,7 @@ mod tests {
         assert!(looks(&state, None, Some(Err(anyhow!("no network")))).await.0.is_err(), "nor the next time");
         assert!(looks(&state, None, Some(Ok(None))).await.0.unwrap().playback.is_none(), "that phone was put away");
         // Somebody picks it up and moves the song on.
-        let mut further = paused(Instant::now());
+        let mut further = paused(now());
         further.playing.as_mut().unwrap().position_ms = 50_000;
         hears(&state, further);
         let there = Some(Ok(said_by_the_web(Some(song(SONG, "First")), false)));
@@ -1318,7 +1333,7 @@ mod tests {
         let there = said_by_the_web(Some(song(SONG, "First")), false).map(|playback| PlaybackState { item: None, ..playback });
         assert!(looks(&state, None, Some(Ok(there))).await.1);
         // Its volume is changed, and the song goes on waiting here.
-        hears(&state, podcast(Instant::now()));
+        hears(&state, podcast(now()));
         assert!(!looks(&state, None, None).await.1);
     }
 
@@ -1496,7 +1511,7 @@ mod tests {
         guard.current_track_uri = Some(SONG.into());
         guard.elsewhere.bar_shows_theirs = true;
         guard.active_device_id = Some("phone".into());
-        guard.playback_reported_at = Some(ago(20));
+        guard.playback_reported_at = Some(ago_for_the_bar(20));
         guard.playback_clock.sync(10_000, 200_000, true);
         assert_eq!(guard.note_if_the_bar_is_old(true), None, "one miss");
         // Waking forgets which device had the music, and that anything was reported.
@@ -1557,7 +1572,7 @@ mod tests {
     fn a_song_that_is_old_doesnt_play_on() {
         let mut clock = PlaybackClock::default();
         clock.sync(10_000, 200_000, true);
-        clock.last_sync = ago(20);
+        clock.last_sync = ago_for_the_bar(20);
         clock.stop_where_it_is();
         let stopped = clock.displayed_progress_ms();
         assert_eq!(stopped / 1_000, 30);
@@ -1568,7 +1583,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(clock.displayed_progress_ms(), 90_000, "nor from another place that was picked");
         clock.sync(40_000, 200_000, true);
-        clock.last_sync = ago(5);
+        clock.last_sync = ago_for_the_bar(5);
         assert_eq!(clock.displayed_progress_ms() / 1_000, 45, "news of it has it go on");
     }
 }

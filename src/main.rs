@@ -1713,7 +1713,7 @@ fn main() -> Result<()> {
                     value = value.clamp(0, duration_ms.max(1));
                     let is_playing = guard.playback_clock.is_playing;
                     guard.playback_clock.move_to(value);
-                    guard.elsewhere.place_picked_at = Some(Instant::now());
+                    guard.elsewhere.place_picked_at = Some(elsewhere::now());
                     guard.fast_playback_refresh_until = Some(Instant::now() + Duration::from_secs(2));
                     (duration_ms, is_playing)
                 };
@@ -5165,7 +5165,7 @@ fn bind_playback_callbacks(
                             let device = ui.get_playing_device_name().to_string();
                             let is_kept = park_now_playing(&ui, &state_inner);
                             if is_kept {
-                                state_inner.lock().unwrap().elsewhere.plays_on_there = Some(Instant::now());
+                                state_inner.lock().unwrap().elsewhere.plays_on_there = Some(elsewhere::now());
                             }
                             if is_kept && !device.is_empty() {
                                 show_toast(&ui, &format!("Can't reach {device} just now. Play carries on here."), true);
@@ -8493,7 +8493,7 @@ fn optimistic_previous(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) -> boo
         let mut guard = state.lock().unwrap();
         if guard.playback_clock.displayed_progress_ms() > 3_000 {
             guard.playback_clock.move_to(0);
-            guard.elsewhere.place_picked_at = Some(Instant::now());
+            guard.elsewhere.place_picked_at = Some(elsewhere::now());
             guard.optimistic_playback_until = Some(Instant::now() + Duration::from_secs(2));
             ui.set_progress_ms(0);
             ui.set_elapsed("0:00".into());
