@@ -525,3 +525,10 @@ offered it as a place to play (28 December 2026).
   apps read it as `DeviceThere::is_laptop` (`src/state/heard.rs`).
 
 Run its tests with `cargo test -p librespot-connect no_music_is_played` and `cargo test -p librespot-connect laptop`.
+
+## Hearts pressed on other devices
+
+`src/hearts.rs` (new): `hearts(&session)` gives every song put into Liked Songs or taken out, on any
+of the account's devices, as Spotify tells them all at once. It isn't counted among the web
+service's requests. Call it before `Spirc::new`, so nothing is missed. It needs the vendored
+librespot-core, which reads the message. Run its test with `cargo test -p librespot-connect hearts`.

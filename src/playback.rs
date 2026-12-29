@@ -1,6 +1,6 @@
 use anyhow::Result;
 use librespot::discovery::Discovery;
-use librespot_connect::{ConnectConfig, Spirc};
+use librespot_connect::{ConnectConfig, Heart, Spirc};
 use librespot_core::{authentication::Credentials, config::DeviceType, Session, SessionConfig};
 use librespot_playback::{
     config::{Bitrate, NormalisationMethod, PlayerConfig, VolumeCtrl},
@@ -8,7 +8,7 @@ use librespot_playback::{
     player::{Player, PlayerEventChannel},
 };
 use std::sync::{atomic::{AtomicU16, Ordering}, Arc};
-use tokio::task::JoinHandle;
+use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
 /// Librespot's own soft mixer sets the volume of audio as it is decoded, so a
 /// change only comes out after the buffer. This one sets it at the output, on the
@@ -49,6 +49,7 @@ pub struct PlaybackEngine {
     _spirc_task: JoinHandle<()>,
     player_events: Option<PlayerEventChannel>,
     finished: Option<tokio::sync::oneshot::Receiver<()>>,
+    hearts: Option<UnboundedReceiver<Heart>>,
 }
 
 impl PlaybackEngine {
@@ -126,6 +127,9 @@ impl PlaybackEngine {
             ..Default::default()
         };
 
+        // Without them a heart pressed elsewhere shows later, which is no reason to have no player.
+        let hearts = librespot_connect::hearts(&session).ok();
+
         // Register as a Connect device but do NOT call `spirc.activate()`:
         // activating makes this the active device and steals playback from
         // whatever Spotify app is currently playing. Playback is moved here
@@ -154,6 +158,7 @@ impl PlaybackEngine {
             _spirc_task: handle,
             player_events: Some(player_events),
             finished: Some(finished_rx),
+            hearts,
         })
     }
 
@@ -169,6 +174,11 @@ impl PlaybackEngine {
     /// Resolves once the player has stopped, for whatever reason.
     pub fn take_finished_signal(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         self.finished.take()
+    }
+
+    /// The hearts pressed on any of the account's devices while this player is connected.
+    pub fn take_hearts(&mut self) -> Option<UnboundedReceiver<Heart>> {
+        self.hearts.take()
     }
 
     /// Resumes if paused. Does nothing if already playing.

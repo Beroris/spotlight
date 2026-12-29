@@ -134,6 +134,8 @@ opt-level = 3
 [patch.crates-io]
 # Adds a way to reorder the queue without touching the song. See its SPOTLIGHT-CHANGES.md.
 librespot-connect = { path = "vendor/librespot-connect" }
+# Reads what Spotify says of songs being liked. See its SPOTLIGHT-CHANGES.md.
+librespot-core = { path = "vendor/librespot-core" }
 # Adds crossfade, one song fading into the next. See its SPOTLIGHT-CHANGES.md.
 librespot-playback = { path = "vendor/librespot-playback" }
 # Stops a second, identical frame after every change, and frame requests while in the tray.
@@ -146,7 +148,7 @@ i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
 members = ["vendor/librespot-connect"]
 # Kept out of the workspace so Cargo.lock lists only what Spotlight builds. A member's
 # optional backends (wgpu, Vulkan, other audio outputs) would all be locked, though never built.
-exclude = ["vendor/i-slint-backend-winit", "vendor/i-slint-renderer-femtovg", "vendor/librespot-playback"]
+exclude = ["vendor/i-slint-backend-winit", "vendor/i-slint-renderer-femtovg", "vendor/librespot-core", "vendor/librespot-playback"]
 
 [profile.dev.package.realfft]
 opt-level = 3

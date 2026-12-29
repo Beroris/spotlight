@@ -13,6 +13,7 @@ mod config;
 mod cpal_stream;
 mod crash_restart;
 mod elsewhere;
+mod hearts;
 mod history;
 mod home;
 mod hub;
@@ -244,6 +245,8 @@ struct AppState {
     library_tries: LibraryTries,
     /// Whether songs asked about lately are in Liked Songs, and when Spotify said so.
     liked_answers: HashMap<String, (bool, Instant)>,
+    /// The hearts pressed here that Spotify hasn't answered yet.
+    heart_presses: hearts::Presses,
     /// Spotify's own list of what was played, which session's, and when it came.
     recent_from_spotify: Option<(u64, Instant, Vec<(i64, FullTrack)>)>,
     /// How much of each long list of songs is loaded, by the list's link. Liked Songs too.
@@ -456,6 +459,7 @@ impl AppState {
             library_tries: LibraryTries::default(),
             old_player_went_at: Instant::now(),
             liked_answers: HashMap::new(),
+            heart_presses: Default::default(),
             recent_from_spotify: None,
             next_allowed_library_refresh_at_epoch,
             last_device_display: None,
@@ -2554,6 +2558,7 @@ fn bind_callbacks(
                     guard.account_asked_at = None;
                     guard.play_watch.stopped();
                     guard.liked_answers.clear();
+                    guard.heart_presses = Default::default();
                     guard.recent_from_spotify = None;
                     if let Some(engine) = guard.playback_engine.as_ref() {
                         engine.shutdown();
@@ -2747,6 +2752,7 @@ fn bind_callbacks(
                             guard.session = guard.session.wrapping_add(1);
                             guard.play_watch.stopped();
                             guard.liked_answers.clear();
+                            guard.heart_presses = Default::default();
                             guard.recent_from_spotify = None;
                             guard.mix.clear();
                             guard.playing_source = None;
@@ -3847,8 +3853,10 @@ fn bind_callbacks(
                 ui.set_track_context_title(song.map_or("", |song| song.name.as_str()).into());
             }
             let liked = song.is_some_and(|song| {
-                (list == 0 && guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
-                    || guard.config.library_snapshot.liked_songs.iter().any(|liked| liked.uri == song.uri)
+                known_liked(&guard, &song.uri).unwrap_or_else(|| {
+                    (list == 0 && guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
+                        || guard.config.library_snapshot.liked_songs.iter().any(|liked| liked.uri == song.uri)
+                })
             });
             let has_album = song.is_some_and(|song| song.album.id.is_some());
             ui.set_track_context_liked(liked);
@@ -3884,11 +3892,21 @@ fn bind_callbacks(
                     let ui_weak = ui_weak.clone();
                     let state = Arc::clone(&state);
                     let spotify_api = spotify_api.clone();
-                    let session = state.lock().unwrap().session;
-                    let place = if liked { None } else { liked_place(&state.lock().unwrap(), &song.uri) };
+                    let (session, mut turn) = {
+                        let mut guard = state.lock().unwrap();
+                        (guard.session, guard.heart_presses.pressed(&song.uri, liked))
+                    };
                     runtime.spawn(async move {
+                        turn.comes().await;
+                        let place = {
+                            let guard = state.lock().unwrap();
+                            if guard.session != session {
+                                return;
+                            }
+                            if liked { None } else { liked_place(&guard, &song.uri) }
+                        };
                         let mut added_at = None;
-                        let result = async {
+                        let mut result = async {
                             let token = current_token(&state).await?;
                             if let Some(place) = place {
                                 added_at = spotify_api.liked_added_at(&token, place, &song.uri).await;
@@ -3896,39 +3914,32 @@ fn bind_callbacks(
                             spotify_api.set_in_library(&token, &song.uri, liked).await
                         }
                         .await;
-                        {
+                        let heart = {
                             // As with the heart: only for the account that asked.
                             let mut guard = state.lock().unwrap();
                             if ensure_same_session(&guard, session).is_err() {
                                 return;
                             }
-                            if result.is_ok() {
+                            let answered = guard.heart_presses.answered(&song.uri, result.is_ok());
+                            if answered.worked {
+                                result = Ok(());
                                 remember_liked(&mut guard, &song.uri, liked.then_some(&song));
                             }
-                        }
+                            hearts::settle(&mut guard, &song.uri, &answered)
+                        };
                         let _ = slint::invoke_from_event_loop(move || {
                             let Some(ui) = ui_weak.upgrade() else { return };
                             if state.lock().unwrap().session != session {
                                 return;
                             }
+                            show_heart(&ui, &state, &song.uri, heart);
+                            refresh_liked_songs(&ui, &state);
                             match result {
                                 Ok(()) => {
-                                    if ui.get_current_track_uri() == song.uri.as_str() {
-                                        ui.set_track_liked(liked);
-                                    }
                                     if liked {
                                         show_toast(&ui, "Added to Liked Songs", false);
                                     } else {
                                         offer_undo(&ui, "Removed from Liked Songs", Undo::Unliked(UnlikedSong { song: song.clone(), place, added_at, session }));
-                                    }
-                                    let liked_songs = {
-                                        let guard = state.lock().unwrap();
-                                        (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
-                                            .then(|| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI).cloned())
-                                            .flatten()
-                                    };
-                                    if let Some(songs) = liked_songs {
-                                        refresh_tracks_in_place(&ui, songs);
                                     }
                                 }
                                 Err(error) => {
@@ -4129,7 +4140,7 @@ fn bind_callbacks(
                 let coming = current_queue_tracks(&state);
                 let asked = songs_to_ask_about(&state.lock().unwrap(), &uri, &coming);
                 let Ok(answers) = spotify_api.library_contains(&token, &asked).await else { return };
-                let liked = {
+                {
                     let mut guard = state.lock().unwrap();
                     if ensure_same_session(&guard, session).is_err() {
                         return;
@@ -4140,13 +4151,10 @@ fn bind_callbacks(
                             note_liked(&mut guard, song, liked);
                         }
                     }
-                    known_liked(&guard, &uri) == Some(true)
-                };
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
-                        if ui.get_current_track_uri() == uri.as_str() {
-                            ui.set_track_liked(liked);
-                        }
+                        show_heart(&ui, &state, &uri, Some(false));
                     }
                 });
             });
@@ -4200,9 +4208,21 @@ fn bind_callbacks(
             let ui_weak = ui_weak.clone();
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
+            let turn = {
+                let mut guard = state.lock().unwrap();
+                // After a Reconnect its answer isn't looked at, so it would wait for good.
+                (guard.session == unliked.session).then(|| guard.heart_presses.pressed(&unliked.song.uri, true))
+            };
             runtime.spawn(async move {
                 let UnlikedSong { song, place, added_at, session } = unliked;
-                let result = async {
+                let mut turn = turn;
+                if let Some(turn) = &mut turn {
+                    turn.comes().await;
+                    if state.lock().unwrap().session != session {
+                        return;
+                    }
+                }
+                let mut result = async {
                     let token = current_token(&state).await?;
                     if let Some(added_at) = &added_at {
                         if spotify_api.like_as_of(&token, &song.uri, added_at).await.is_ok() {
@@ -4213,10 +4233,14 @@ fn bind_callbacks(
                     Ok(false)
                 }
                 .await;
-                {
+                let heart = {
                     let mut guard = state.lock().unwrap();
                     if ensure_same_session(&guard, session).is_err() {
                         return;
+                    }
+                    let answered = guard.heart_presses.answered(&song.uri, result.is_ok());
+                    if answered.worked {
+                        result = result.or(Ok(false));
                     }
                     if let Ok(in_place) = result {
                         remember_liked(&mut guard, &song.uri, Some(&song));
@@ -4232,28 +4256,19 @@ fn bind_callbacks(
                             }
                         }
                     }
-                }
+                    hearts::settle(&mut guard, &song.uri, &answered)
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_weak.upgrade() else { return };
                     if state.lock().unwrap().session != session {
                         return;
                     }
+                    show_heart(&ui, &state, &song.uri, heart);
+                    refresh_liked_songs(&ui, &state);
                     match result {
                         Ok(in_place) => {
-                            if ui.get_current_track_uri() == song.uri.as_str() {
-                                ui.set_track_liked(true);
-                            }
                             append_log(&ui, if in_place { "Undo: the song is back at its place in Liked Songs." } else { "Undo: the song is back in Liked Songs, at the top." });
                             show_toast(&ui, "Back in Liked Songs", false);
-                            let liked_songs = {
-                                let guard = state.lock().unwrap();
-                                (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
-                                    .then(|| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI).cloned())
-                                    .flatten()
-                            };
-                            if let Some(songs) = liked_songs {
-                                refresh_tracks_in_place(&ui, songs);
-                            }
                         }
                         Err(error) => {
                             append_log(&ui, &format!("Liked Songs update failed: {error}"));
@@ -4281,21 +4296,28 @@ fn bind_callbacks(
             let ui_weak = ui_weak.clone();
             let state = Arc::clone(&state);
             let spotify_api = spotify_api.clone();
-            let session = state.lock().unwrap().session;
-            // An unliked song is kept for a moment, so the toast can offer to put it back.
-            let gone = if liked {
-                None
-            } else {
-                let guard = state.lock().unwrap();
-                let place = liked_place(&guard, &uri);
-                let song = place
-                    .and_then(|place| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI)?.get(place).cloned())
-                    .or_else(|| guard.now_playing.clone().filter(|song| song.uri == uri));
-                song.map(|song| (song, place))
+            let (session, playing, mut turn) = {
+                let mut guard = state.lock().unwrap();
+                let playing = guard.now_playing.clone().filter(|song| song.uri == uri);
+                (guard.session, playing, guard.heart_presses.pressed(&uri, liked))
             };
             runtime.spawn(async move {
+                turn.comes().await;
+                // An unliked song is kept for a moment, so the toast can offer to put it back.
+                let gone = {
+                    let guard = state.lock().unwrap();
+                    // It may be another account by now.
+                    if guard.session != session {
+                        return;
+                    }
+                    let place = liked_place(&guard, &uri);
+                    let song = place
+                        .and_then(|place| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI)?.get(place).cloned())
+                        .or(playing);
+                    song.filter(|_| !liked).map(|song| (song, place))
+                };
                 let mut added_at = None;
-                let result = async {
+                let mut result = async {
                     let token = current_token(&state).await?;
                     if let Some(place) = gone.as_ref().and_then(|(_, place)| *place) {
                         added_at = spotify_api.liked_added_at(&token, place, &uri).await;
@@ -4311,13 +4333,17 @@ fn bind_callbacks(
                     })
                 }
                 .await;
-                {
+                let heart = {
                     // Signed out or into another account meanwhile: this was for the one before.
                     // Checked in the same hold of the lock as the change, so a sign-out can't
                     // come in between.
                     let mut guard = state.lock().unwrap();
                     if ensure_same_session(&guard, session).is_err() {
                         return;
+                    }
+                    let answered = guard.heart_presses.answered(&uri, result.is_ok());
+                    if answered.worked {
+                        result = result.or(Ok(None));
                     }
                     match (&result, liked) {
                         (Ok(track), false) | (Ok(track @ Some(_)), true) => remember_liked(&mut guard, &uri, track.as_ref()),
@@ -4330,32 +4356,23 @@ fn bind_callbacks(
                         },
                         (Err(_), _) => {}
                     }
-                }
+                    hearts::settle(&mut guard, &uri, &answered)
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_weak.upgrade() else { return };
                     if state.lock().unwrap().session != session {
                         return;
                     }
+                    show_heart(&ui, &state, &uri, heart);
+                    refresh_liked_songs(&ui, &state);
                     match result {
                         Ok(_) => {
                             match gone {
                                 Some((song, place)) => offer_undo(&ui, "Removed from Liked Songs", Undo::Unliked(UnlikedSong { song, place, added_at, session })),
                                 None => show_toast(&ui, if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }, false),
                             }
-                            let liked_tracks = {
-                                let guard = state.lock().unwrap();
-                                (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
-                                    .then(|| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI).cloned())
-                                    .flatten()
-                            };
-                            if let Some(tracks) = liked_tracks {
-                                refresh_tracks_in_place(&ui, tracks);
-                            }
                         }
                         Err(error) => {
-                            if ui.get_current_track_uri() == uri.as_str() {
-                                ui.set_track_liked(!liked);
-                            }
                             append_log(&ui, &format!("Liked Songs update failed: {error}"));
                             let needs_permission = error.to_string().contains("403") || error.to_string().to_lowercase().contains("scope");
                             show_toast(
@@ -5750,12 +5767,24 @@ fn note_liked(guard: &mut AppState, uri: &str, liked: bool) {
 
 /// Whether a song is in Liked Songs, as far as is known without asking.
 fn known_liked(guard: &AppState, uri: &str) -> Option<bool> {
+    if let Some(pressed) = guard.heart_presses.waiting(uri) {
+        return Some(pressed);
+    }
     if let Some((liked, _)) = guard.liked_answers.get(uri).filter(|(_, at)| at.elapsed() < LIKED_ANSWER_HOLDS) {
         return Some(*liked);
     }
     let listed = guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI)?.iter().any(|track| track.uri == uri);
     // Not in the part loaded so far says nothing about the rest.
     listed.then_some(true)
+}
+
+/// Shows a song's heart in the player bar, if that is the song there: as it is known by now, or as
+/// `otherwise` when it isn't.
+fn show_heart(ui: &AppWindow, state: &Arc<StateMutex<AppState>>, uri: &str, otherwise: Option<bool>) {
+    let known = known_liked(&state.lock().unwrap(), uri);
+    if let Some(liked) = known.or(otherwise).filter(|_| ui.get_current_track_uri() == uri) {
+        ui.set_track_liked(liked);
+    }
 }
 
 /// Drops the songs of Liked Songs held here, so they're fetched afresh when it next opens.
@@ -7406,6 +7435,19 @@ fn show_tracks(ui: &AppWindow, tracks: Vec<FullTrack>) {
     ui.set_artist_all(false);
     apply_track_filter(ui);
     ui.invoke_scroll_tracks_top();
+}
+
+/// Shows Liked Songs as it is now, when that is the list on screen.
+fn refresh_liked_songs(ui: &AppWindow, state: &Arc<StateMutex<AppState>>) {
+    let songs = {
+        let guard = state.lock().unwrap();
+        (guard.selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI)
+            .then(|| guard.playlist_track_cache.get(LIKED_SONGS_PLAYLIST_URI).cloned())
+            .flatten()
+    };
+    if let Some(songs) = songs {
+        refresh_tracks_in_place(ui, songs);
+    }
 }
 
 /// Swap in fresher data for the same list (e.g. a library refresh) without
@@ -12490,7 +12532,8 @@ async fn refresh_everything(
     let mut playlists_found: Option<(usize, usize)> = None;
     let mut all_playlists_came = true;
     let mut asked_at_revision = 0;
-    let (playlist_uris, playlist_track_hrefs, playlist_track_counts, liked_uris, liked_table_columns, snapshot) = if include_library {
+    let mut library_asked_at = Instant::now();
+    let (playlist_uris, playlist_track_hrefs, playlist_track_counts, liked_uris, snapshot) = if include_library {
         let now = config::now_epoch();
         let refresh_gate = {
             let mut guard = state.lock().unwrap();
@@ -12514,8 +12557,9 @@ async fn refresh_everything(
                     }
                 }
             });
-                (None, None, None, None, None, None)
+                (None, None, None, None, None)
         } else {
+            library_asked_at = Instant::now();
             let (playlists_asked, liked_wanted) = {
                 let guard = state.lock().unwrap();
                 asked_at_revision = guard.playlists_revision;
@@ -12600,7 +12644,6 @@ async fn refresh_everything(
             let liked_uris = liked.as_ref().map(|liked| {
                 liked.iter().map(|track| track.uri.clone()).collect::<Vec<_>>()
             });
-            let liked_table_columns = liked.clone();
             let snapshot = if let (Some(playlists), Some(liked)) = (playlists.as_ref(), liked.as_ref()) {
                 Some((
                     playlists.iter().map(cached_playlist).collect::<Vec<_>>(),
@@ -12615,10 +12658,10 @@ async fn refresh_everything(
             } else {
                 None
             };
-            (playlist_uris, playlist_track_hrefs, playlist_track_counts, liked_uris, liked_table_columns, snapshot)
+            (playlist_uris, playlist_track_hrefs, playlist_track_counts, liked_uris, snapshot)
         }
     } else {
-        (None, None, None, None, None, None)
+        (None, None, None, None, None)
     };
 
     {
@@ -12785,7 +12828,6 @@ async fn refresh_everything(
                 liked_loaded.is_some_and(|fresh| guard.loaded.get(LIKED_SONGS_PLAYLIST_URI).is_some_and(|now| now.wanted > fresh.wanted))
             };
             let liked_uris = liked_uris.filter(|_| !liked_superseded);
-            let liked_table_columns = liked_table_columns.filter(|_| !liked_superseded);
             let mut library_moved = false;
             {
                 let mut guard = state.lock().unwrap();
@@ -12845,6 +12887,9 @@ async fn refresh_everything(
                     }
                     config::save_config_background(&guard.config);
                 }
+                if liked_uris.is_some() {
+                    hearts::list_came(&mut guard, library_asked_at);
+                }
             }
             if library_moved {
                 ui.invoke_close_library_menu();
@@ -12891,8 +12936,8 @@ async fn refresh_everything(
                 ui.set_more_playlists(more);
             }
             if state.lock().unwrap().selected_playlist_uri == LIKED_SONGS_PLAYLIST_URI && !ui.get_show_home() {
-                if let Some(liked_tracks) = liked_table_columns {
-                    refresh_tracks_in_place(&ui, liked_tracks);
+                if liked_uris.is_some() {
+                    refresh_liked_songs(&ui, &state);
                     show_more_to_load(&ui, &state);
                 }
             }
@@ -14786,14 +14831,18 @@ fn restart_local_player_when_it_stops(
     state: Arc<StateMutex<AppState>>,
     ui_weak: slint::Weak<AppWindow>,
     engine_generation: u64,
-    session: u64,
 ) {
     tokio::spawn(async move {
         // An error only means the player went without saying so; it has stopped all the same.
         let _ = finished.await;
-        if state.lock().unwrap().playback_engine_generation != engine_generation {
-            return; // Stopped on purpose, by a restart or a sign-out.
-        }
+        // The session as it is now: Reconnect starts a new one and leaves the player be.
+        let session = {
+            let guard = state.lock().unwrap();
+            if guard.playback_engine_generation != engine_generation {
+                return; // Stopped on purpose, by a restart or a sign-out.
+            }
+            guard.session
+        };
         // It stopped with music just asked of it and not begun: the usual end of a player
         // whose connection died while the computer slept. A new one is asked at once.
         if let Some(asked) = start_to_ask_again(&state, None) {
@@ -14900,7 +14949,7 @@ async fn start_local_playback(
     // to it, undoing a mute or a change made from a phone, and to full when volumes aren't
     // remembered.
     let startup_volume = state.lock().unwrap().local_volume_percent.clamp(0, 100);
-    let (events, finished, on_here, engine_generation) = loop {
+    let (events, finished, hearts, on_here, engine_generation) = loop {
         let settings = made_with(&state.lock().unwrap().config);
         let (audio_quality, normalize_volume, volume_from, similar_songs, song_cache_gb, plays_here) = settings.clone();
         let song_cache = (song_cache_gb > 0)
@@ -14935,6 +14984,7 @@ async fn start_local_playback(
         };
         let events = engine.take_player_events();
         let finished = engine.take_finished_signal();
+        let hearts = engine.take_hearts();
         let on_here = engine.on_here();
         let taken_on = {
             let mut guard = state.lock().unwrap();
@@ -14961,7 +15011,7 @@ async fn start_local_playback(
             }
         };
         match taken_on {
-            Ok(generation) => break (events, finished, on_here, generation),
+            Ok(generation) => break (events, finished, hearts, on_here, generation),
             // One with the new answer is started.
             Err(engine) => engine.shutdown(),
         }
@@ -14975,8 +15025,11 @@ async fn start_local_playback(
         ));
     }
     tokio::spawn(own_player::follow(on_here, ui_weak.clone(), Arc::clone(&state), engine_generation));
+    if let Some(hearts) = hearts {
+        tokio::spawn(hearts::follow(hearts, ui_weak.clone(), Arc::clone(&state), engine_generation));
+    }
     if let Some(finished) = finished {
-        restart_local_player_when_it_stops(finished, Arc::clone(&state), ui_weak.clone(), engine_generation, session);
+        restart_local_player_when_it_stops(finished, Arc::clone(&state), ui_weak.clone(), engine_generation);
     }
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
