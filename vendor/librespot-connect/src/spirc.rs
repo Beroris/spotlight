@@ -27,6 +27,7 @@ use crate::{
         user_attributes::UserAttributesMutation,
     },
     state::{
+        Heard, OnHere,
         context::{ContextType, ResetContext},
         handed_over::HandedOver,
         handle::SentQueue,
@@ -46,7 +47,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::sleep,
+};
 
 #[derive(Debug, Error)]
 enum SpircError {
@@ -60,13 +64,15 @@ enum SpircError {
     FailedDealerSetup,
     #[error("unknown endpoint: {0:#?}")]
     UnknownEndpoint(serde_json::Value),
+    #[error("no music is played on this device")]
+    TakesNoMusic,
 }
 
 impl From<SpircError> for Error {
     fn from(err: SpircError) -> Self {
         use SpircError::*;
         match err {
-            NoData | NoUri(_) => Error::unavailable(err),
+            NoData | NoUri(_) | TakesNoMusic => Error::unavailable(err),
             InvalidUri(_) | FailedDealerSetup => Error::aborted(err),
             UnknownEndpoint(_) => Error::unimplemented(err),
         }
@@ -82,7 +88,19 @@ struct SpircTask {
     connect_established: bool,
 
     play_request_id: Option<u64>,
+    /// Spotlight: whether the length in the state is that of the song last loaded. The player
+    /// says how long a song is once it has loaded.
+    length_is_known: bool,
     play_status: SpircPlayStatus,
+    /// Spotlight: a song that waits is paused because the player gave up on it, not because
+    /// pause was pressed.
+    gave_up: bool,
+    /// Spotlight: tells old word of another device having the music from new.
+    music_here: MusicHere,
+    /// Spotlight: how many times it was asked to let go, up to now ([`Spirc::let_go`]), and how
+    /// many of those it has got to.
+    let_go: watch::Receiver<u64>,
+    let_go_done: u64,
 
     connection_id_update: BoxedStreamResult<String>,
     connect_state_update: BoxedStreamResult<ClusterUpdate>,
@@ -126,6 +144,8 @@ struct SpircTask {
     /// for it ([`ConnectConfig::only_marked_volume`]).
     only_marked_volume: bool,
     volume_marks: VolumeMarks,
+    /// Spotlight: whether music may be played here at all ([`ConnectConfig::takes_music`]).
+    takes_music: bool,
 
     /// Spotlight: when the music runs out, songs like it carry on
     /// ([`ConnectConfig::similar_songs`]). See `state/similar.rs`.
@@ -133,6 +153,12 @@ struct SpircTask {
     /// Spotlight: whether the song playing here is such a similar song, for the app to read
     /// ([`Spirc::playing_a_similar_song`]).
     playing_a_similar_song: Arc<AtomicBool>,
+    /// Spotlight: what this player has on, for the app to read ([`Spirc::on_here`]).
+    on_here: watch::Sender<Option<OnHere>>,
+    /// Spotlight: what Spotify last said of all the account's devices ([`Spirc::heard`]).
+    heard: watch::Sender<Option<Heard>>,
+    /// Spotlight: whether the music was here when the app was last told.
+    was_here: bool,
 
     /// when set to true, it will update the volume after [UPDATE_STATE_DELAY],
     /// when no other future resolves, otherwise resets the delay
@@ -151,6 +177,8 @@ enum SpircCommand {
     Prev,
     /// Spotlight: with the number of the skip the app made for it, if it made one.
     Next(Option<u64>),
+    /// Spotlight: on to a song that is coming up, and which of them if it is there more than once.
+    SkipTo { uri: String, nth: usize },
     VolumeUp,
     VolumeDown,
     Shutdown,
@@ -158,6 +186,8 @@ enum SpircCommand {
     Repeat(bool),
     RepeatTrack(bool),
     Disconnect { pause: bool },
+    /// Spotlight: see [`Spirc::let_go`].
+    LetGo(oneshot::Sender<()>),
     SetPosition(u32),
     SetVolume(u16),
     SetVolumeFrom {
@@ -165,6 +195,8 @@ enum SpircCommand {
         only_marked_volume: bool,
     },
     SetSimilarSongs(bool),
+    /// Spotlight: see [`Spirc::look_again`].
+    LookAgain,
     Activate,
     Transfer(Option<TransferRequest>),
     Load(LoadRequest),
@@ -175,6 +207,77 @@ enum SpircCommand {
 }
 
 const CONTEXT_FETCH_THRESHOLD: usize = 2;
+
+/// Spotlight: whether Spotify knows that the music is on this device. Music started here makes
+/// this the active device at once, and Spotify hears of it a moment later. What it says in that
+/// time can still be about the device before, and arrive after the music began here. It was taken
+/// for that device having taken the music back: this one stopped what it had just been given, and
+/// nothing played anywhere.
+#[derive(Debug, Default)]
+struct MusicHere {
+    /// Whether Spotify was told since the music came here, or at least tried to.
+    told: bool,
+    /// Whether what was asked of this device failed, so that there was nothing to tell.
+    failed: bool,
+    /// Spotify's own time as it had heard, in ms, or 0 if it didn't say.
+    since: i64,
+    /// Whether word of another device was passed over before Spotify was told.
+    passed_over: bool,
+}
+
+impl MusicHere {
+    /// Music has just come to this device, or other music than before.
+    fn begins() -> Self {
+        Self::default()
+    }
+
+    /// Spotify was told what plays here, and gave this answer, if any. Only the first word of it
+    /// counts. One that couldn't be told may be behind on more than this, so anything it says
+    /// from then on is believed.
+    ///
+    /// False when the word passed over was right after all: Spotify has heard, and says that
+    /// another device has the music.
+    #[must_use]
+    fn is_told(&mut self, answer: Option<&[u8]>, this_device: &str) -> bool {
+        self.failed = false;
+        if self.told {
+            return true;
+        }
+        self.told = true;
+        let Some(cluster) =
+            answer.and_then(|answer| <Cluster as protobuf::Message>::parse_from_bytes(answer).ok())
+        else {
+            return true;
+        };
+        if cluster.active_device_id == this_device {
+            self.since = cluster.server_timestamp_ms;
+            return true;
+        }
+        !(self.passed_over && !cluster.active_device_id.is_empty())
+    }
+
+    /// What was asked of this device failed, so nothing is reported that would settle where the
+    /// music is. Spotify's word does.
+    fn didnt_begin(&mut self) {
+        if !self.told {
+            self.told = true;
+            self.failed = true;
+        }
+    }
+
+    /// Whether Spotify may have this as the device with the music, so that it's told how the
+    /// music stopped as it leaves. Told by a device Spotify didn't have it on, that takes the
+    /// music from the one that does.
+    fn is_known(&self) -> bool {
+        self.told && !self.failed
+    }
+
+    /// Whether word that another device has the music, sent at `sent` by Spotify's time, is from
+    /// before Spotify knew that it's here.
+    fn is_older(&self, sent: i64) -> bool {
+        !self.told || (sent != 0 && sent < self.since)
+    }
+}
 
 /// What a list of songs plays under, having no playlist or album of its own.
 const WEB_API_URI: &str = "spotify:web-api";
@@ -257,6 +360,20 @@ pub fn mark_for_volume(percent: u32) -> u32 {
 /// How long after its mark a volume still counts as marked. The two come a request to
 /// Spotify apart, which is meant to be well under a second.
 pub const VOLUME_MARK_WINDOW: Duration = Duration::from_secs(3);
+
+/// Spotlight: how often Spotify has said that something changed on one of the account's devices.
+static CHANGES_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Spotlight: goes up each time Spotify tells this player that something changed on any of the
+/// account's devices. The app looks at what plays then, rather than asking all the time.
+pub fn changes_told() -> u64 {
+    CHANGES_TOLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Spotlight: counts a change, also one this player made itself.
+pub fn note_change() {
+    CHANGES_TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Spotlight: a volume another device or app asked for.
 #[derive(Debug, PartialEq)]
@@ -357,6 +474,9 @@ fn all_in_list<'a>(brought: &[ContextTrack], list: impl Iterator<Item = &'a str>
 const VOLUME_UPDATE_DELAY: Duration = Duration::from_millis(500);
 // to reduce updates to remote, we group some request by waiting for a set amount of time
 const UPDATE_STATE_DELAY: Duration = Duration::from_millis(200);
+/// Spotlight: how long Spotify may take to answer [`Spirc::look_again`]. Nothing else is taken
+/// meanwhile, music that is asked for here included.
+const LOOK_AGAIN_WITHIN: Duration = Duration::from_secs(2);
 /// Spotlight: the least time between two log lines about refused volumes.
 const REFUSED_VOLUME_LOG_GAP: Duration = Duration::from_secs(5);
 
@@ -365,6 +485,12 @@ pub struct Spirc {
     commands: mpsc::UnboundedSender<SpircCommand>,
     /// Spotlight: see [`Spirc::playing_a_similar_song`].
     playing_a_similar_song: Arc<AtomicBool>,
+    /// Spotlight: see [`Spirc::on_here`].
+    on_here: watch::Receiver<Option<OnHere>>,
+    /// Spotlight: see [`Spirc::heard`].
+    heard: watch::Receiver<Option<Heard>>,
+    /// Spotlight: how many times [`Spirc::let_go`] was asked for.
+    let_go: watch::Sender<u64>,
 }
 
 impl Spirc {
@@ -394,7 +520,11 @@ impl Spirc {
 
         let only_marked_volume = config.only_marked_volume;
         let similar_songs = config.similar_songs;
+        let takes_music = config.takes_music;
         let playing_a_similar_song = Arc::new(AtomicBool::new(false));
+        let (on_here, what_is_on_here) = watch::channel(None);
+        let (heard, what_is_heard) = watch::channel(None);
+        let (let_go, is_to_let_go) = watch::channel(0);
         let connect_state = ConnectState::new(config, &session);
 
         let connection_id_update = session
@@ -455,7 +585,12 @@ impl Spirc {
             connect_established: false,
 
             play_request_id: None,
+            length_is_known: true,
             play_status: SpircPlayStatus::Stopped,
+            gave_up: false,
+            music_here: MusicHere::default(),
+            let_go: is_to_let_go,
+            let_go_done: 0,
 
             connection_id_update,
             connect_state_update,
@@ -482,8 +617,12 @@ impl Spirc {
             volumes_refused: (0, None, 0),
             only_marked_volume,
             volume_marks: VolumeMarks::default(),
+            takes_music,
             similar_songs,
             playing_a_similar_song: playing_a_similar_song.clone(),
+            on_here,
+            heard,
+            was_here: false,
             update_state: false,
 
             spirc_id,
@@ -492,6 +631,9 @@ impl Spirc {
         let spirc = Spirc {
             commands: cmd_tx,
             playing_a_similar_song,
+            on_here: what_is_on_here,
+            heard: what_is_heard,
+            let_go,
         };
 
         let initial_volume = task.connect_state.device_info().volume;
@@ -561,6 +703,40 @@ impl Spirc {
     /// librespot-playback).
     pub fn next_after_skip(&self, skip: u64) -> Result<(), Error> {
         Ok(self.commands.send(SpircCommand::Next(Some(skip)))?)
+    }
+
+    /// Spotlight: plays the song with this address among those coming up, passing over the ones
+    /// before it. `nth` says which, counted from 0, when it is coming up more than once. The
+    /// list, its shuffle and its repeat stay as they are, as with the next button. A song that
+    /// isn't coming up changes nothing.
+    ///
+    /// Does nothing if we are not the active device.
+    pub fn skip_to(&self, uri: String, nth: usize) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::SkipTo { uri, nth })?)
+    }
+
+    /// Spotlight: what this player has on, kept up to date. `None` while another device has
+    /// the music, or none. The app reads the song, what comes up, shuffle and repeat from here
+    /// instead of asking Spotify for what this player told it.
+    pub fn on_here(&self) -> watch::Receiver<Option<OnHere>> {
+        self.on_here.clone()
+    }
+
+    /// Spotlight: what Spotify last said of all the account's devices, kept up to date: which has
+    /// the music, what it has on, and which others there are. `None` until this player is
+    /// connected, and once it's gone. It comes over the player's own connection, so it isn't
+    /// counted among the requests Spotify's web service allows.
+    pub fn heard(&self) -> watch::Receiver<Option<Heard>> {
+        self.heard.clone()
+    }
+
+    /// Spotlight: asks Spotify now what the account's devices play, for when word of it should have
+    /// come and didn't. What it answers comes out of [`Spirc::heard`], and isn't counted among the
+    /// requests its web service allows.
+    ///
+    /// Does nothing if we are the active device, which knows that by itself.
+    pub fn look_again(&self) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::LookAgain)?)
     }
 
     /// Increases the volume by configured steps of [ConnectConfig].
@@ -676,6 +852,20 @@ impl Spirc {
     /// Does nothing if we are not the active device.
     pub fn disconnect(&self, pause: bool) -> Result<(), Error> {
         Ok(self.commands.send(SpircCommand::Disconnect { pause })?)
+    }
+
+    /// Spotlight: stops the music here and leaves it to another device. What this gives is ready
+    /// once Spotify has been told all there is to tell of it, or couldn't be. Another device
+    /// that is asked to play sooner can get word of the music here after its own has begun, and
+    /// takes that for this one having taken it back.
+    ///
+    /// A list Spotify is still being asked for, for music started here just before, isn't waited
+    /// for: that music isn't wanted here any more.
+    pub fn let_go(&self) -> Result<oneshot::Receiver<()>, Error> {
+        let (done, is_done) = oneshot::channel();
+        self.commands.send(SpircCommand::LetGo(done))?;
+        self.let_go.send_modify(|asked| *asked += 1);
+        Ok(is_done)
     }
 
     /// Acquires the control as active connect device.
@@ -902,6 +1092,8 @@ impl SpircTask {
                 },
                 else => break
             }
+            // Spotlight: whatever it was, the app hears of what it changed.
+            self.say_what_is_on_here();
         }
 
         if !self.shutdown && self.connect_state.is_active() {
@@ -1008,10 +1200,14 @@ impl SpircTask {
             }
         }
 
+        let handing_over = self.transfer_state.is_some();
         let update_state = if self
             .context_resolver
             .try_finish(&mut self.connect_state, &mut self.transfer_state)
         {
+            if handing_over {
+                self.put_in_the_order_it_had();
+            }
             self.add_autoplay_resolving_when_required();
             true
         } else {
@@ -1049,6 +1245,12 @@ impl SpircTask {
                     rx.close()
                 }
                 disconnected?;
+            }
+            // Spotlight: each of these would make this the device with the music.
+            SpircCommand::Load(_) | SpircCommand::Transfer(_) | SpircCommand::Activate
+                if !self.takes_music =>
+            {
+                Err(SpircError::TakesNoMusic)?
             }
             SpircCommand::Transfer(request) if !self.connect_state.is_active() => {
                 let device_id = self.session.device_id();
@@ -1089,12 +1291,29 @@ impl SpircTask {
                     return Ok(());
                 }
             }
+            SpircCommand::LookAgain => return self.look_again().await,
+            SpircCommand::LetGo(done) => {
+                self.let_go_done += 1;
+                let told = if !self.connect_state.is_active() {
+                    Ok(())
+                } else {
+                    self.player.stop();
+                    self.handle_disconnect().await
+                };
+                // What was still to be said of the music here isn't any more.
+                self.update_state = false;
+                // Whoever asked may have stopped waiting.
+                let _ = done.send(());
+                return told;
+            }
             // Spotlight: music started on this device makes it the active one, as a play
             // command Spotify passes on does. Before, the app had to send `Activate` first,
             // and the song only began loading once Spotify had been told of that.
             SpircCommand::Load(command) if !self.connect_state.is_active() => {
                 self.handle_activate();
-                self.handle_load(command, None, None, Vec::new()).await?
+                if !self.load(command).await? {
+                    return Ok(());
+                }
             }
             _ if !self.connect_state.is_active() => {
                 warn!("SpircCommand::{cmd:?} will be ignored while Not Active")
@@ -1117,6 +1336,15 @@ impl SpircTask {
                     crate::playback::player::a_skip_moved_nothing(skip);
                 }
             }
+            SpircCommand::SkipTo { uri, nth } => {
+                if self.connect_state.next_track_to(&uri, nth)? {
+                    self.add_autoplay_resolving_when_required();
+                    // A song picked by hand plays, also when the one before it was paused.
+                    self.load_track(true, 0)?;
+                } else {
+                    info!(target: "spotlight", "The song picked isn't coming up any more. The song plays on");
+                }
+            }
             SpircCommand::VolumeUp => self.handle_volume_up(),
             SpircCommand::VolumeDown => self.handle_volume_down(),
             SpircCommand::Shuffle(shuffle) => self.handle_shuffle(shuffle)?,
@@ -1125,7 +1353,10 @@ impl SpircTask {
             SpircCommand::SetPosition(position) => self.handle_seek(position),
             SpircCommand::SetVolume(volume) => self.set_volume_chosen_here(volume),
             SpircCommand::Load(command) => {
-                self.handle_load(command, None, None, Vec::new()).await?
+                self.music_here = MusicHere::begins();
+                if !self.load(command).await? {
+                    return Ok(());
+                }
             }
             SpircCommand::SetUpcoming {
                 rows_before,
@@ -1165,7 +1396,8 @@ impl SpircTask {
     fn handle_player_event(&mut self, event: PlayerEvent) -> Result<(), Error> {
         if let PlayerEvent::TrackChanged { audio_item } = event {
             self.connect_state.update_duration(audio_item.duration_ms);
-            self.update_state = true;
+            self.length_is_known = true;
+            self.tell_of_the_player();
             return Ok(());
         }
 
@@ -1196,6 +1428,7 @@ impl SpircTask {
             return Ok(());
         }
 
+        let is_playing = matches!(event, PlayerEvent::Playing { .. });
         match event {
             PlayerEvent::EndOfTrack { .. } => {
                 let next_track = self
@@ -1251,6 +1484,22 @@ impl SpircTask {
                             preloading_of_next_track_triggered: false,
                         };
                     }
+                    // Spotlight: paused and played again before the player's word of the pause
+                    // got here. That word was believed over the play just pressed, and this one
+                    // passed over: the music played, a pause was taken for one already made and
+                    // did nothing, and play was sent to a player that played. The player says
+                    // both in the order they happened, so its last word is right.
+                    SpircPlayStatus::Paused {
+                        preloading_of_next_track_triggered,
+                        ..
+                    } if is_playing => {
+                        self.connect_state
+                            .update_position(position_ms, self.now_ms());
+                        self.play_status = SpircPlayStatus::Playing {
+                            nominal_start_time: new_nominal_start_time,
+                            preloading_of_next_track_triggered,
+                        };
+                    }
                     _ => return Ok(()),
                 }
             }
@@ -1296,11 +1545,44 @@ impl SpircTask {
                     self.handle_next(None)?
                 }
             }
+            // Spotlight: Spotify won't hand the song over, or didn't answer. That says nothing
+            // about the song, so it isn't marked and the music doesn't move on. It stands where
+            // it was to start: still loading while the player tries again by itself, else paused
+            // until something is pressed.
+            PlayerEvent::Refused {
+                retry_in, paused, ..
+            } => {
+                let position_ms = self.position();
+                let tries_again = retry_in.is_some();
+                let pause_pressed = !self.gave_up;
+                let Some(waits) = waiting_at(
+                    &self.play_status,
+                    position_ms,
+                    tries_again,
+                    paused,
+                    pause_pressed,
+                ) else {
+                    return Ok(());
+                };
+                self.gave_up = !tries_again && !paused;
+                self.connect_state
+                    .update_position(position_ms, self.now_ms());
+                self.play_status = waits;
+            }
             _ => return Ok(()),
         }
 
-        self.update_state = true;
+        self.tell_of_the_player();
         Ok(())
+    }
+
+    /// Spotlight: Spotify is to hear of something the player said, if the music is still here. A
+    /// player that was stopped can have a word left on its way. Passed on after another device
+    /// took the music, it said that none is played here, just as the other one began.
+    fn tell_of_the_player(&mut self) {
+        if self.connect_state.is_active() {
+            self.update_state = true;
+        }
     }
 
     async fn handle_connection_id_update(&mut self, connection_id: String) -> Result<(), Error> {
@@ -1326,6 +1608,16 @@ impl SpircTask {
         );
 
         self.connect_established = true;
+        self.note_heard(&cluster, false);
+        // Spotlight: connected again while it plays, Spotify may not know that yet.
+        self.was_here = false;
+        self.say_what_is_on_here();
+        note_change();
+
+        // Spotlight: with no device active, the music left off last would begin here below.
+        if !self.takes_music {
+            return Ok(());
+        }
 
         let same_session = cluster.player_state.session_id == self.session.session_id()
             || cluster.player_state.session_id.is_empty();
@@ -1413,6 +1705,17 @@ impl SpircTask {
         &mut self,
         mut cluster_update: ClusterUpdate,
     ) -> Result<(), Error> {
+        // Spotlight: from before Spotify knew that the music is here, so it stays.
+        let is_old = cluster_update.cluster.as_ref().is_some_and(|cluster| {
+            self.connect_state.is_active()
+                && cluster.active_device_id != self.session.device_id()
+                && self.music_here.is_older(cluster.server_timestamp_ms)
+        });
+        // Spotlight: the app reads it once it's told of a change.
+        if let Some(cluster) = cluster_update.cluster.as_ref() {
+            self.note_heard(cluster, is_old);
+        }
+        note_change();
         let reason = cluster_update.update_reason.enum_value();
 
         let device_ids = cluster_update.devices_that_changed.join(", ");
@@ -1427,9 +1730,24 @@ impl SpircTask {
             if cluster.active_device_id != self.session.device_id() {
                 self.playing_elsewhere = cluster.player_state.take();
             }
-            let became_inactive = self.connect_state.is_active()
+            let is_elsewhere = self.connect_state.is_active()
                 && cluster.active_device_id != self.session.device_id();
-            if became_inactive {
+            if is_old {
+                if !self.music_here.told {
+                    self.music_here.passed_over = true;
+                    // It began here after it did there, also when it had been here before.
+                    self.connect_state.began_just_now();
+                }
+                info!(
+                    target: "spotlight",
+                    "Spotify's word that another device has the music was from before it began here ({}), so it stays",
+                    if self.music_here.told {
+                        format!("{} ms", self.music_here.since - cluster.server_timestamp_ms)
+                    } else {
+                        "which Spotify hasn't been told yet".into()
+                    }
+                );
+            } else if is_elsewhere {
                 info!("device became inactive");
                 // Spotlight: stops playing even when telling Spotify fails. Another device has
                 // the music now, and two shouldn't be heard at once.
@@ -1462,6 +1780,7 @@ impl SpircTask {
         (request, sender): RequestReply,
     ) -> Result<(), Error> {
         self.connect_state.set_last_command(request.clone());
+        note_change();
 
         debug!(
             "handling: '{}' from {}",
@@ -1479,8 +1798,27 @@ impl SpircTask {
         sender.send(response).map_err(Into::into)
     }
 
+    /// Spotlight: what another device asked this one to play couldn't be had. Made the active
+    /// device for it, this one stayed so, and its next report took the music from the one that
+    /// has it.
+    async fn nothing_began(&mut self, had_music: bool) {
+        self.music_here.didnt_begin();
+        if had_music || !self.connect_state.is_active() {
+            return;
+        }
+        self.player.stop();
+        if let Err(why) = self.leave().await {
+            debug!("couldn't say that nothing began here: {why}");
+        }
+    }
+
     async fn handle_request(&mut self, request: Request) -> Result<(), Error> {
         use Command::*;
+
+        // Spotlight: no list of devices has this one, but its id may still be known somewhere.
+        if !self.takes_music {
+            Err(SpircError::TakesNoMusic)?
+        }
 
         match request.command {
             // errors and unknown commands
@@ -1509,14 +1847,17 @@ impl SpircTask {
             }
             // modification and update of the connect_state
             Transfer(transfer) => {
-                self.handle_transfer(transfer.data.expect("by condition checked"))?;
+                let had_music = self.connect_state.is_active();
+                self.music_here = MusicHere::begins();
+                let taken = self.handle_transfer(transfer.data.expect("by condition checked"));
+                if taken.is_err() {
+                    self.nothing_began(had_music).await;
+                }
+                taken?;
+                // Spotlight: the music is here from now on, also when this can't be told.
                 return self.notify().await;
             }
             Play(mut play) => {
-                if !self.connect_state.is_active() {
-                    self.handle_activate()
-                }
-
                 // Spotlight: the songs the command brought along, as they came: each with the
                 // id Spotify knows it by, which tells two of the same song apart.
                 let brought: Vec<ContextTrack> = play
@@ -1537,6 +1878,14 @@ impl SpircTask {
                     named_or_brought(play.context.uri.take(), &brought, playing.as_deref())
                         .ok_or(SpircError::NoUri("context"))?;
 
+                // Spotlight: a device that has the music, as far as it knows, may not have heard
+                // yet that another one took it. That word is older than this command too.
+                let had_music = self.connect_state.is_active();
+                self.music_here = MusicHere::begins();
+                if !had_music {
+                    self.handle_activate()
+                }
+
                 let context_options = play
                     .options
                     .player_options_override
@@ -1550,21 +1899,26 @@ impl SpircTask {
                     .and_then(|s| s.track_index)
                     .map(|i| i as usize);
 
-                self.handle_load(
-                    LoadRequest {
-                        context,
-                        options: LoadRequestOptions {
-                            start_playing: true,
-                            seek_to: play.options.seek_to.unwrap_or_default(),
-                            playing_track: play.options.skip_to.and_then(|s| s.try_into().ok()),
-                            context_options,
+                let loaded = self
+                    .handle_load(
+                        LoadRequest {
+                            context,
+                            options: LoadRequestOptions {
+                                start_playing: true,
+                                seek_to: play.options.seek_to.unwrap_or_default(),
+                                playing_track: play.options.skip_to.and_then(|s| s.try_into().ok()),
+                                context_options,
+                            },
                         },
-                    },
-                    play.context.pages.pop(),
-                    fallback_index,
-                    brought,
-                )
-                .await?;
+                        play.context.pages.pop(),
+                        fallback_index,
+                        brought,
+                    )
+                    .await;
+                if loaded.is_err() {
+                    self.nothing_began(had_music).await;
+                }
+                loaded?;
 
                 self.connect_state.set_origin(play.play_origin)
             }
@@ -1646,10 +2000,17 @@ impl SpircTask {
 
         // Spotlight: a handover still waiting on its playlist is replaced by this one, and
         // that playlist is no longer waited for: arriving late, it would replace this music.
-        if self.transfer_state.take().is_some() {
+        let waited_for = self.handed_over.take();
+        let still_waiting = self.transfer_state.take().is_some();
+        if still_waiting {
             self.context_resolver.clear();
         }
-        self.handed_over = None;
+        // The same music handed here once more, as when it's picked twice: what this player
+        // has by now is the song alone.
+        let the_same_again = still_waiting
+            && self.connect_state.is_active()
+            && ctx_uri.as_ref() == Some(self.connect_state.context_uri());
+        let waited_for = waited_for.filter(|_| the_same_again);
         // The music can also be handed to the device that has it, by picking it again. What
         // it plays is then what this player has, and the handover holds less of it.
         // Anything kept of another device is from before the music came here.
@@ -1701,8 +2062,15 @@ impl SpircTask {
         match (ctx_uri.is_some(), playlist) {
             (true, Some(playlist)) => {
                 self.context_resolver.add(playlist);
-                // Spotlight: kept in case the playlist can't be had.
-                self.handed_over = list.take();
+                // Spotlight: kept for the order its songs had, and in case the playlist can't be
+                // had.
+                self.handed_over = HandedOver::to_put_in_order_by(
+                    waited_for,
+                    elsewhere.as_ref(),
+                    list.take(),
+                    self.connect_state.current_track(|track| track),
+                    transfer.options.shuffling_context(),
+                );
             }
             // Spotlight: this used the handover's pages as they came, and so lost the songs
             // already played and any queued ones.
@@ -1727,6 +2095,15 @@ impl SpircTask {
             None => ctx_uri.clone(),
         };
         state.handle_initial_transfer(&mut transfer, named);
+        // Spotlight: Spotify may leave out how the list was dealt. The other device's report
+        // has it too.
+        if let Some(playlist) = ctx_uri.as_deref() {
+            let known = self.handed_over.as_mut().and_then(|list| list.dealt.take());
+            let dealt = state.deal_as(known.or_else(|| HandedOver::dealt_there(elsewhere.as_ref(), playlist)));
+            if let Some(list) = self.handed_over.as_mut() {
+                list.dealt = dealt;
+            }
+        }
 
         // adjust active context, so resolve knows for which context it should set up the state
         state.active_context = if autoplay {
@@ -1813,7 +2190,22 @@ impl SpircTask {
         self.play_status = SpircPlayStatus::Stopped {};
         self.connect_state
             .update_position_in_relation(self.now_ms());
-        self.notify().await?;
+        // Spotlight: it leaves even when Spotify can't be told how it stopped.
+        let told = if self.music_here.is_known() {
+            self.notify().await
+        } else {
+            Ok(())
+        };
+        let left = self.leave().await;
+        told.and(left)
+    }
+
+    /// Spotlight: the music leaves this device, without a report of how it stopped here.
+    async fn leave(&mut self) -> Result<(), Error> {
+        self.context_resolver.clear();
+        self.transfer_state = None;
+        self.handed_over = None;
+        self.play_status = SpircPlayStatus::Stopped {};
 
         // Spotlight: the state is inactive from here on, even when telling Spotify fails, so
         // the event goes out either way. Before, a failed request left the app believing
@@ -1832,12 +2224,20 @@ impl SpircTask {
         self.connect_state.update_position(0, self.now_ms());
         self.connect_state.clear_next_tracks();
 
+        // Spotlight: a list ended by hand doesn't begin again.
+        if self.connect_state.stays_ended() {
+            return;
+        }
+
         if let Err(why) = self.connect_state.reset_playback_to_position(None) {
             warn!("failed filling up next_track during stopping: {why}")
         }
     }
 
     fn handle_activate(&mut self) {
+        if !self.connect_state.is_active() {
+            self.music_here = MusicHere::begins();
+        }
         self.connect_state.set_active(true);
         self.player
             .emit_session_connected_event(self.session.connection_id(), self.session.username());
@@ -1864,6 +2264,22 @@ impl SpircTask {
             self.connect_state.repeat_context(),
             self.connect_state.repeat_track(),
         );
+    }
+
+    /// Spotlight: plays what the app asked for. False when the music is to leave this device
+    /// before that could begin ([`Spirc::let_go`]), and there is nothing to report of it.
+    async fn load(&mut self, command: LoadRequest) -> Result<bool, Error> {
+        let (mut let_go, done) = (self.let_go.clone(), self.let_go_done);
+        let is_to_let_go = async { let_go.wait_for(|asked| *asked > done).await.is_ok() };
+        let loaded = tokio::select! {
+            biased;
+            true = is_to_let_go => return Ok(false),
+            loaded = self.handle_load(command, None, None, Vec::new()) => loaded,
+        };
+        if loaded.is_err() {
+            self.music_here.didnt_begin();
+        }
+        loaded.map(|()| true)
     }
 
     async fn handle_load(
@@ -2063,6 +2479,21 @@ impl SpircTask {
         Ok(())
     }
 
+    /// Spotlight: the playlist a handover named is here. Its songs go in the order they had on
+    /// the other device.
+    fn put_in_the_order_it_had(&mut self) {
+        let Some(list) = self.handed_over.take() else { return };
+        // Similar songs playing aren't the playlist's, and have no place in it.
+        if self.connect_state.active_context != ContextType::Default {
+            return;
+        }
+        match self.connect_state.carry_on_in_order_of(&list) {
+            Ok(true) => log_carried_on(&list, ", in the order they had there"),
+            Ok(false) => {}
+            Err(why) => warn!(target: "spotlight", "The songs coming up lost the order they had: {why}"),
+        }
+    }
+
     /// Spotlight: the playlist a handover named couldn't be had from Spotify, so the music
     /// carries on with the songs the handover brought. Before, only the song playing was
     /// left, and the handover stayed waiting, to be finished by whatever list was asked for
@@ -2122,6 +2553,13 @@ impl SpircTask {
                 self.player.play();
                 self.play_status = SpircPlayStatus::LoadingPlay { position_ms };
             }
+            // Spotlight: a song that waits for its next try is tried now. Otherwise the player
+            // takes no notice, unless this side is behind: with late word of an earlier press
+            // believed, the last of three quick presses was taken for one already made.
+            SpircPlayStatus::LoadingPlay { .. } | SpircPlayStatus::Playing { .. } => {
+                self.player.play();
+                return;
+            }
             _ => return,
         }
 
@@ -2144,6 +2582,7 @@ impl SpircTask {
     }
 
     fn handle_pause(&mut self) {
+        self.gave_up = false;
         match self.play_status {
             SpircPlayStatus::Playing {
                 nominal_start_time,
@@ -2162,13 +2601,19 @@ impl SpircTask {
                 self.player.pause();
                 self.play_status = SpircPlayStatus::LoadingPause { position_ms };
             }
+            // Spotlight: as in `handle_play`.
+            SpircPlayStatus::LoadingPause { .. } | SpircPlayStatus::Paused { .. } => {
+                self.player.pause()
+            }
             _ => (),
         }
     }
 
     fn handle_seek(&mut self, position_ms: u32) {
         let duration = self.connect_state.player().duration;
-        if i64::from(position_ms) > duration {
+        // Spotlight: a song that just began can be moved in before its length is known here. It
+        // was measured against the length of the song before, and the move dropped.
+        if self.length_is_known && i64::from(position_ms) > duration {
             warn!("tried to seek to {position_ms}ms of {duration}ms");
             return;
         }
@@ -2366,12 +2811,13 @@ impl SpircTask {
         let mut has_next_track =
             matches!(track_uri, Some(ref track_uri) if current_uri == track_uri);
 
+        let playing = self.connect_state.current_track(|track| track.clone().into_option());
         if !has_next_track {
             has_next_track = match track_uri {
                 // Spotlight: a row picked on another device that isn't coming up here, as
                 // when Next up was emptied here a moment before. It was looked for song
                 // after song without end, and no command was taken after it.
-                Some(ref uri) if !self.connect_state.next_track_to(uri)? => {
+                Some(ref uri) if !self.connect_state.next_track_to(uri, 0)? => {
                     info!(
                         target: "spotlight",
                         "Another device skipped to a song that isn't coming up here. The song plays on"
@@ -2388,6 +2834,7 @@ impl SpircTask {
             self.load_track(continue_playing, 0)
         } else {
             info!("Not playing next track because there are no more tracks left in queue.");
+            self.connect_state.stay_on(playing);
             self.handle_stop();
             Ok(())
         }
@@ -2399,7 +2846,14 @@ impl SpircTask {
         // Over 3s it seeks to zero (retains previous play status)
         if self.position() < 3000 {
             let repeat_context = self.connect_state.repeat_context();
+            let ended_by_hand = self.connect_state.list_ended_by_hand();
+            let playing = self.connect_state.current_track(|track| track.clone().into_option());
             match self.connect_state.prev_track()? {
+                // Spotlight: nor does going back from its only song begin it again.
+                None if ended_by_hand => {
+                    self.connect_state.stay_on(playing);
+                    self.handle_stop()
+                }
                 None if repeat_context => self.connect_state.reset_playback_to_position(None)?,
                 None => {
                     self.connect_state.reset_playback_to_position(None)?;
@@ -2603,6 +3057,7 @@ impl SpircTask {
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
         self.player.load(id, start_playing, position_ms);
+        self.length_is_known = false;
 
         self.connect_state
             .update_position(position_ms, self.now_ms());
@@ -2630,11 +3085,71 @@ impl SpircTask {
         }
 
         self.connect_state.set_now(self.now_ms() as u64);
+        // Spotlight: before Spotify is told, which can take as long as the network does.
+        self.say_what_is_on_here();
 
-        self.connect_state
-            .send_state(&self.session)
-            .await
-            .map(|_| ())
+        let answer = self.connect_state.send_state(&self.session).await;
+        if self.connect_state.is_active() {
+            let stays = self.music_here.is_told(
+                answer.as_ref().ok().map(|answer| answer.as_ref()),
+                self.session.device_id(),
+            );
+            if !stays {
+                info!(target: "spotlight", "Spotify says that another device has the music, so it stops here");
+                self.player.stop();
+                return self.leave().await;
+            }
+        }
+        answer.map(|_| ())
+    }
+
+    /// Spotlight: see [`Spirc::look_again`]. Spotify answers what a device says of itself with what
+    /// all of them play, as it does when this player connects.
+    async fn look_again(&mut self) -> Result<(), Error> {
+        use protobuf::Message;
+
+        if self.connect_state.is_active() {
+            return Ok(());
+        }
+        let said = self.connect_state.notify_new_device_appeared(&self.session);
+        let answer = tokio::time::timeout(LOOK_AGAIN_WITHIN, said).await.map_err(Error::deadline_exceeded)??;
+        let mut cluster = Cluster::parse_from_bytes(&answer)?;
+        self.note_heard(&cluster, false);
+        note_change();
+        if cluster.active_device_id != self.session.device_id() {
+            self.playing_elsewhere = cluster.player_state.take();
+        }
+        Ok(())
+    }
+
+    /// Spotlight: passes on what Spotify says of all the account's devices ([`Spirc::heard`]).
+    /// `is_old` as for [`Heard::take`].
+    fn note_heard(&self, cluster: &Cluster, is_old: bool) {
+        let newer = Heard::from_cluster(cluster, self.session.device_id(), Instant::now(), self.now_ms());
+        self.heard.send_modify(|heard| match heard {
+            Some(heard) => heard.take(newer, is_old, self.takes_music),
+            None => *heard = Some(newer),
+        });
+    }
+
+    /// Spotlight: passes on what this player has on, if that has changed ([`Spirc::on_here`]).
+    fn say_what_is_on_here(&mut self) {
+        // Only the moment it comes or goes says more than Spotify did. While it leaves for a
+        // device Spotify just named, this player is still the active one until it has said so.
+        let is_here = self.connect_state.is_active();
+        if std::mem::replace(&mut self.was_here, is_here) != is_here {
+            self.heard.send_if_modified(|heard| {
+                heard.as_mut().is_some_and(|heard| heard.goes_by_this_player(self.session.device_id(), is_here, Instant::now()))
+            });
+        }
+        let now = self.connect_state.on_here();
+        self.on_here.send_if_modified(|before| {
+            let changed = *before != now;
+            if changed {
+                *before = now;
+            }
+            changed
+        });
     }
 
     fn set_volume(&mut self, volume: u16) {
@@ -2670,6 +3185,31 @@ impl SpircTask {
 impl Drop for SpircTask {
     fn drop(&mut self) {
         debug!("drop Spirc[{}]", self.spirc_id);
+        // Spotlight: a player that is gone has nothing on.
+        self.on_here.send_replace(None);
+        // Nor does it hear of the others any more.
+        self.heard.send_replace(None);
+    }
+}
+
+/// Spotlight: how a song stands that Spotify didn't hand over. `None` leaves it as it is `now`:
+/// play or pause was pressed after the player said this, and it answers that next.
+fn waiting_at(
+    now: &SpircPlayStatus,
+    position_ms: u32,
+    tries_again: bool,
+    paused: bool,
+    pause_pressed: bool,
+) -> Option<SpircPlayStatus> {
+    match now {
+        SpircPlayStatus::LoadingPlay { .. } if paused => None,
+        // Not where the player gave up: play can be pressed before that word gets here, and
+        // then this is the answer to it.
+        SpircPlayStatus::LoadingPause { .. } if !paused && pause_pressed => None,
+        _ if tries_again => Some(SpircPlayStatus::LoadingPlay { position_ms }),
+        // Not `Paused`: the player has nothing loaded, and play would be told to Spotify as
+        // music that plays, before it does.
+        _ => Some(SpircPlayStatus::LoadingPause { position_ms }),
     }
 }
 
@@ -2693,6 +3233,23 @@ mod tests {
         assert_eq!(song_that_sounds(&plays).as_deref(), Some(uri));
         let paused = PlayerEvent::Paused { play_request_id: 1, track_id, position_ms: 0 };
         assert_eq!(song_that_sounds(&paused), None, "loaded paused, it hasn't sounded");
+    }
+
+    #[test]
+    fn a_song_that_waits_for_spotify_keeps_its_place() {
+        let (to_play, to_pause) = (SpircPlayStatus::LoadingPlay { position_ms: 61_000 }, SpircPlayStatus::LoadingPause { position_ms: 61_000 });
+        let tries_again = waiting_at(&to_play, 61_000, true, false, false);
+        assert!(matches!(tries_again, Some(SpircPlayStatus::LoadingPlay { position_ms: 61_000 })));
+        // Play then asks for it, where `Paused` would tell Spotify it plays before it does.
+        let given_up = waiting_at(&to_play, 61_000, false, false, false);
+        assert!(matches!(given_up, Some(SpircPlayStatus::LoadingPause { position_ms: 61_000 })));
+        assert!(matches!(waiting_at(&to_pause, 61_000, false, true, true), Some(SpircPlayStatus::LoadingPause { .. })));
+
+        // Said before the last press, which the player still has to hear of.
+        assert!(waiting_at(&to_play, 61_000, false, true, false).is_none(), "play was pressed since");
+        assert!(waiting_at(&to_pause, 61_000, true, false, true).is_none(), "pause was pressed since");
+        // Play was pressed just before word came that the player had given up.
+        assert!(matches!(waiting_at(&to_pause, 61_000, true, false, false), Some(SpircPlayStatus::LoadingPlay { .. })));
     }
 
     fn songs(uris: &[&str]) -> Vec<ContextTrack> {
@@ -2911,3 +3468,7 @@ mod tests {
         assert!(!all_in_list(&[ContextTrack::default()], here.into_iter()));
     }
 }
+
+/// Spotlight: music that goes from one device to another, message by message.
+#[cfg(test)]
+mod two_devices;

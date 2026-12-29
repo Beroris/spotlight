@@ -12,16 +12,164 @@ pub struct RateLimitError {
 
 impl std::fmt::Display for RateLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "spotify request rate-limited; retry after {}s", self.retry_after_secs)
+        write!(f, "{ASKED_TO_WAIT}, {} to go", wait_in_words(self.retry_after_secs))
     }
 }
 
 impl std::error::Error for RateLimitError {}
 
+/// How every message about Spotify's limit begins.
+pub const ASKED_TO_WAIT: &str = "Spotify asked Spotlight to wait";
+
+fn wait_in_words(secs: u64) -> String {
+    let (count, unit) = match secs {
+        0..=89 => (secs.max(1), "second"),
+        90..=5_399 => ((secs + 30) / 60, "minute"),
+        _ => ((secs + 1_800) / 3_600, "hour"),
+    };
+    format!("about {count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The requests made since the time beside them, by what they were for. Spotify counts them
+/// over all of an account's copies of Spotlight, and doesn't say how many it allows.
+static REQUESTS: std::sync::Mutex<Option<(std::time::Instant, std::collections::BTreeMap<String, u32>)>> = std::sync::Mutex::new(None);
+
+/// Counts a request, and puts the count in the log once an hour, or when Spotify has just asked
+/// to wait: which ones use up the allowance shows nowhere else.
+fn count_request(url: &str, told_to_wait: Option<u64>) {
+    const EVERY: Duration = Duration::from_secs(3_600);
+    let mut requests = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (since, counts) = requests.get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
+    if told_to_wait.is_none() {
+        *counts.entry(request_kind(url)).or_default() += 1;
+    }
+    let to_log = told_to_wait.is_some() || since.elapsed() >= EVERY;
+    let note = |day: &mut DayCount, now| match told_to_wait {
+        Some(secs) => day.told_to_wait(now, secs),
+        None => day.count += 1,
+    };
+    let today = count_for_the_day(note, to_log);
+    if to_log {
+        let limit = told_to_wait.map(|secs| format!("Spotify asked Spotlight to wait {secs} s. ")).unwrap_or_default();
+        crate::file_log(&format!("{limit}{}", in_the_log(*since, counts, &today)));
+        *requests = None;
+    }
+}
+
+/// Puts what was counted since the last time in the log, and the day's count on disk, as
+/// Spotlight closes. The next run counts on from there.
+pub fn keep_count() {
+    let counted = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let Some((since, counts)) = counted else { return };
+    let today = count_for_the_day(|_, _| {}, true);
+    crate::file_log(&in_the_log(since, &counts, &today));
+}
+
+fn in_the_log(since: std::time::Instant, counts: &std::collections::BTreeMap<String, u32>, today: &DayCount) -> String {
+    let list = counts.iter().map(|(kind, count)| format!("{kind} {count}")).collect::<Vec<_>>().join(", ");
+    let (minutes, sum) = (since.elapsed().as_secs() / 60, counts.values().sum::<u32>());
+    format!("Requests to Spotify in the last {minutes} min: {sum} ({list}). {} since {}", today.count, crate::local_clock(today.since_epoch))
+}
+
+const DAY_SECS: u64 = 24 * 3_600;
+/// A wait at least this long lasts until Spotify's day is over.
+const FOR_THE_DAY_SECS: u64 = 600;
+
+/// This computer's requests in one of Spotify's days, kept between runs. Every long wait has
+/// ended at the same time of day, about 12:30, whenever it began: that's when Spotify starts
+/// counting again. All of an account's copies of Spotlight share what it allows in a day, and
+/// each counts only its own.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DayCount {
+    since_epoch: u64,
+    ends_epoch: u64,
+    count: u32,
+}
+
+impl DayCount {
+    /// The first one. `a_wait_ended` is when some long wait ends or ended: Spotify's day ends at
+    /// that time. Until one is known, a day is any 24 hours.
+    fn starting(now: u64, a_wait_ended: Option<u64>) -> Self {
+        let into_the_day = a_wait_ended.map_or(0, |ended| (now % DAY_SECS + DAY_SECS - ended % DAY_SECS) % DAY_SECS);
+        Self { since_epoch: now, ends_epoch: now + DAY_SECS - into_the_day, count: 0 }
+    }
+
+    /// Starts the next day once this one is over. Returns the one that ended, if anything was
+    /// asked for in it.
+    fn turn(&mut self, now: u64) -> Option<Self> {
+        // The clock was set back, or this comes from a file that says something odd.
+        if self.ends_epoch > now + DAY_SECS || self.since_epoch > now {
+            *self = Self::starting(now, Some(self.ends_epoch));
+            return None;
+        }
+        if now < self.ends_epoch {
+            return None;
+        }
+        let since_epoch = now - (now - self.ends_epoch) % DAY_SECS;
+        let ended = std::mem::replace(self, Self { since_epoch, ends_epoch: since_epoch + DAY_SECS, count: 0 });
+        (ended.count > 0).then_some(ended)
+    }
+
+    /// Spotify asked for a wait of `secs`. A long one lasts until its day is over.
+    fn told_to_wait(&mut self, now: u64, secs: u64) {
+        if (FOR_THE_DAY_SECS..=DAY_SECS).contains(&secs) {
+            self.ends_epoch = now + secs;
+        }
+    }
+}
+
+/// Has `note` count a request towards the day, or what else there is to note at the time it's
+/// given. `save` puts it on disk now, rather than when it's next due.
+fn count_for_the_day(note: impl FnOnce(&mut DayCount, u64), save: bool) -> DayCount {
+    const SAVED_EVERY: Duration = Duration::from_secs(60);
+    static TODAY: std::sync::Mutex<Option<(DayCount, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let file = crate::config::config_dir().ok().map(|folder| folder.join("requests-today.json"));
+    let now = crate::config::now_epoch();
+    let mut today = TODAY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (day, saved_at) = today.get_or_insert_with(|| {
+        let kept = file.as_ref().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // One that is over may have been a short one, which says nothing of the day.
+        let ends = || {
+            let wait = serde_json::from_slice::<KeptWait>(&std::fs::read(wait_file()?).ok()?).ok()?;
+            (wait.until_epoch > now + FOR_THE_DAY_SECS).then_some(wait.until_epoch)
+        };
+        (kept.unwrap_or_else(|| DayCount::starting(now, ends())), std::time::Instant::now())
+    });
+    let ended = day.turn(now);
+    note(day, now);
+    if save || ended.is_some() || saved_at.elapsed() >= SAVED_EVERY {
+        if let (Some(path), Ok(bytes)) = (file, serde_json::to_vec(&*day)) {
+            let _ = std::fs::write(path, bytes);
+        }
+        *saved_at = std::time::Instant::now();
+    }
+    if let Some(ended) = ended {
+        let (from, to) = (crate::local_clock(ended.since_epoch), crate::local_clock(ended.ends_epoch));
+        crate::file_log(&format!("Spotify's day is over. Requests from this computer, {from} to {to}: {}", ended.count));
+    }
+    day.clone()
+}
+
+/// What a request is for: its address without the ids in it.
+fn request_kind(url: &str) -> String {
+    let path = url.split('?').next().unwrap_or(url);
+    let path = path.split_once("/v1/").map_or(path, |(_, path)| path);
+    path.split('/').filter(|part| part.len() < 20).collect::<Vec<_>>().join("/")
+}
+
 /// When Spotify last said to wait until, in ms since Spotlight started. Not by the wall clock,
 /// which setting back could stretch the wait by. Its limit counts every
 /// request the app makes, so background checks hold off for all of them.
 static QUIET_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How often Spotify has refused a request that counts since Spotlight started.
+static TIMES_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`TIMES_REFUSED`]. More than before means something was refused in between, also if the wait
+/// that came with it is over by now.
+pub fn times_refused() -> u64 {
+    TIMES_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The longest one wait lasts before background checks look again. The whole of Spotify's
 /// Retry-After is still kept to: asking sooner only makes it longer.
 const LONGEST_RATE_LIMIT_WAIT: Duration = Duration::from_secs(600);
@@ -31,10 +179,97 @@ fn clock_ms() -> u64 {
     STARTED.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// Added to every wait. Spotify gives it in whole seconds, and refuses what comes a moment too
+/// soon: on 28 December 2026 two computers asked as the wait ended, and were told to wait 1 s more.
+const A_LITTLE_LONGER: Duration = Duration::from_secs(3);
+
+/// When a wait with `left_secs` to go is over, by [`clock_ms`].
+fn over_at(now_ms: u64, left_secs: u64) -> u64 {
+    now_ms.saturating_add(left_secs.saturating_mul(1_000)).saturating_add(A_LITTLE_LONGER.as_millis() as u64)
+}
+
 /// How long background checks should still wait after Spotify last asked to slow down.
 pub fn rate_limit_wait() -> Option<Duration> {
     let left = QUIET_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(clock_ms());
     (left > 0).then(|| Duration::from_millis(left).min(LONGEST_RATE_LIMIT_WAIT))
+}
+
+/// The whole of what is left of the wait Spotify asked for, as the error a request would get.
+pub fn rate_limited() -> Option<RateLimitError> {
+    let left = QUIET_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(clock_ms());
+    (left > 0).then(|| RateLimitError { retry_after_secs: left.div_ceil(1000) })
+}
+
+/// A wait as it is kept between runs: when it ends by the wall clock, and which Client ID it is
+/// for. Spotify counts requests by Client ID.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct KeptWait {
+    until_epoch: u64,
+    client_id: String,
+}
+
+/// The wait there is, and the Client ID requests are made with.
+static KEPT_WAIT: std::sync::Mutex<(String, Option<KeptWait>)> = std::sync::Mutex::new((String::new(), None));
+/// A shorter wait is over before a restart, so it isn't kept.
+const WORTH_KEEPING_SECS: u64 = 60;
+/// The longest wait taken from an earlier run. Spotify's have been under a day, and the wall
+/// clock can have been set back since.
+const LONGEST_KEPT_SECS: u64 = 24 * 3_600;
+
+fn kept_wait() -> std::sync::MutexGuard<'static, (String, Option<KeptWait>)> {
+    KEPT_WAIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait_file() -> Option<std::path::PathBuf> {
+    Some(crate::config::config_dir().ok()?.join("asked-to-wait.json"))
+}
+
+/// How much of a kept wait is left at `now`, if it was for this Client ID.
+fn left_of(kept: &KeptWait, client_id: &str, now: u64) -> Option<u64> {
+    let left = kept.until_epoch.saturating_sub(now);
+    (kept.client_id == client_id && (1..=LONGEST_KEPT_SECS).contains(&left)).then_some(left)
+}
+
+/// Requests are made with this Client ID from now on. A wait Spotify asked of it before is kept
+/// to, also one from before a restart: opening Spotlight again used to send a few requests
+/// before it was told of the wait again. One asked of another Client ID no longer counts.
+pub fn requests_are_for(client_id: &str) {
+    let mut kept = kept_wait();
+    if kept.0 == client_id {
+        return;
+    }
+    kept.0 = client_id.to_string();
+    kept.1 = wait_file()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<KeptWait>(&bytes).ok())
+        .filter(|wait| left_of(wait, client_id, crate::config::now_epoch()).is_some());
+    let left = kept.1.as_ref().and_then(|wait| left_of(wait, client_id, crate::config::now_epoch()));
+    let until = left.map_or(0, |left| over_at(clock_ms(), left));
+    QUIET_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+    if let Some(left) = left {
+        crate::file_log(&format!("Spotify's wait from before still has {left} s to go, so it isn't asked for anything until then"));
+    }
+}
+
+/// After the computer slept. On a Mac and on Linux the app's own count of time stands still
+/// meanwhile, so the wait is counted anew by the wall clock.
+pub fn woke() {
+    let kept = kept_wait();
+    let Some(wait) = &kept.1 else { return };
+    let left = left_of(wait, &kept.0, crate::config::now_epoch()).unwrap_or(0);
+    QUIET_UNTIL_MS.fetch_min(over_at(clock_ms(), left), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn keep_wait(secs: u64) {
+    if secs < WORTH_KEEPING_SECS {
+        return;
+    }
+    let mut kept = kept_wait();
+    let wait = KeptWait { until_epoch: crate::config::now_epoch().saturating_add(secs), client_id: kept.0.clone() };
+    if let (Some(path), Ok(bytes)) = (wait_file(), serde_json::to_vec(&wait)) {
+        let _ = std::fs::write(path, bytes);
+    }
+    kept.1 = Some(wait);
 }
 
 /// Where the player's state and its commands are.
@@ -280,6 +515,8 @@ impl SpotifyApi {
             // A device that doesn't answer won't answer a transfer either. Trying only makes
             // the wait three times as long before the music can start somewhere else.
             Err(error) if error.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_timeout()) => Err(error),
+            // Nor does one Spotify doesn't know.
+            Err(error) if error.to_string().to_ascii_lowercase().contains("device not found") => Err(error),
             Err(_) => {
                 self.transfer(token, device_id, false).await?;
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -337,11 +574,14 @@ impl SpotifyApi {
         Ok(())
     }
 
-    pub async fn library_contains(&self, token: &TokenStore, uri: &str) -> Result<bool> {
-        let url = format!("https://api.spotify.com/v1/me/library/contains?uris={}", urlencoding::encode(uri));
+    /// Whether each of `uris`, 40 at most, is saved.
+    pub async fn library_contains(&self, token: &TokenStore, uris: &[String]) -> Result<Vec<bool>> {
+        let list = uris.iter().map(|uri| urlencoding::encode(uri)).collect::<Vec<_>>().join(",");
+        let url = format!("https://api.spotify.com/v1/me/library/contains?uris={list}");
         let response = self.request(token, Method::GET, &url, None).await?;
         let saved: Vec<bool> = response.json().await?;
-        Ok(saved.first().copied().unwrap_or(false))
+        anyhow::ensure!(saved.len() == uris.len(), "asked about {} songs and told about {}", uris.len(), saved.len());
+        Ok(saved)
     }
 
     pub async fn set_in_library(&self, token: &TokenStore, uri: &str, saved: bool) -> Result<()> {
@@ -371,17 +611,18 @@ impl SpotifyApi {
         Ok(())
     }
 
-    pub async fn add_tracks_to_playlist(&self, token: &TokenStore, playlist_id: &str, track_uris: &[String]) -> Result<()> {
-        self.request(
-            token,
-            Method::POST,
-            &format!(
-                "https://api.spotify.com/v1/playlists/{}/items",
-                urlencoding::encode(playlist_id)
-            ),
-            Some(json!({ "uris": track_uris })),
-        ).await?;
-        Ok(())
+    pub async fn add_tracks_to_playlist(&self, token: &TokenStore, playlist_id: &str, track_uris: &[String]) -> Result<Option<String>> {
+        let response = self
+            .request(
+                token,
+                Method::POST,
+                &format!("https://api.spotify.com/v1/playlists/{}/items", urlencoding::encode(playlist_id)),
+                Some(json!({ "uris": track_uris })),
+            )
+            .await?;
+        // They're in, whether or not the answer can be read.
+        let answer = response.json::<Value>().await.unwrap_or_default();
+        Ok(answer.get("snapshot_id").and_then(Value::as_str).map(str::to_string))
     }
 
     /// The signed-in account's id.
@@ -395,6 +636,9 @@ impl SpotifyApi {
         let body = json!({ "name": name, "public": false });
         let response = match self.request(token, Method::POST, "https://api.spotify.com/v1/me/playlists", Some(body.clone())).await {
             Ok(response) => response,
+            // Any other failure, such as an answer that came too late, can come after Spotify
+            // made the playlist. Asking again would make a second one.
+            Err(error) if !address_refused(&error) => return Err(error),
             // Where it was before Spotify moved it: under the account's id.
             Err(first) => {
                 let Ok(user) = self.account_id(token).await else { return Err(first) };
@@ -433,33 +677,6 @@ impl SpotifyApi {
             )
             .await?;
         Ok(response.json().await?)
-    }
-
-    pub async fn tracks(&self, token: &TokenStore, track_ids: &[String]) -> Result<Vec<FullTrack>> {
-        if track_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = track_ids
-            .iter()
-            .take(50)
-            .map(|id| urlencoding::encode(id))
-            .collect::<Vec<_>>()
-            .join(",");
-        let response = self
-            .request(
-                token,
-                Method::GET,
-                &format!("https://api.spotify.com/v1/tracks?ids={ids}"),
-                None,
-            )
-            .await?;
-        Ok(response
-            .json::<crate::models::TracksResponse>()
-            .await?
-            .tracks
-            .into_iter()
-            .flatten()
-            .collect())
     }
 
     pub async fn search_tracks(&self, token: &TokenStore, query: &str, limit: u8) -> Result<Vec<FullTrack>> {
@@ -578,49 +795,9 @@ impl SpotifyApi {
         Ok(response.json::<ArtistImages>().await?.images.into_iter().next().map(|image| image.url))
     }
 
-    /// The artists this account follows, as name, id and a card-sized picture.
-    pub async fn followed_artists(&self, token: &TokenStore) -> Result<Vec<(String, String, Option<String>)>> {
-        #[derive(serde::Deserialize)]
-        struct Picture {
-            url: String,
-            #[serde(default)]
-            width: Option<u32>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Followed {
-            id: String,
-            name: String,
-            #[serde(default)]
-            images: Vec<Picture>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Page {
-            items: Vec<Followed>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Response {
-            artists: Page,
-        }
-        let response = self
-            .request(token, Method::GET, "https://api.spotify.com/v1/me/following?type=artist&limit=50", None)
-            .await?;
-        Ok(response
-            .json::<Response>()
-            .await?
-            .artists
-            .items
-            .into_iter()
-            .map(|artist| {
-                // Largest first, so the last one at least this big is the best fit.
-                let picture = artist.images.iter().rev().find(|image| image.width.unwrap_or(0) >= 200).or(artist.images.first());
-                (artist.name, artist.id, picture.map(|image| image.url.clone()))
-            })
-            .collect())
-    }
-
     /// An artist's songs. Spotify no longer offers top tracks to apps like this
-    /// one and caps search pages at 10, so this walks a few pages of search.
-    pub async fn artist_tracks(&self, token: &TokenStore, artist: &str) -> Result<Vec<FullTrack>> {
+    /// one and caps search pages at 10, so this walks a few pages of search: `pages` of them.
+    pub async fn artist_tracks(&self, token: &TokenStore, artist: &str, pages: std::ops::Range<usize>) -> Result<Vec<FullTrack>> {
         let query = format!("artist:\"{artist}\"");
         let query = urlencoding::encode(&query);
         let page = |page: usize| {
@@ -632,20 +809,17 @@ impl SpotifyApi {
             }
         };
         // Asked for together: one after another, ten pages took about three seconds, which
-        // was most of the wait for an artist's page. The first few go first, as an artist
-        // with few songs has no more, and the rest only if those were all there.
+        // was most of the wait for an artist's page.
         let mut all: Vec<FullTrack> = Vec::new();
-        'pages: for wave in [0..3, 3..10] {
-            for items in join_in_order(wave.map(page)).await {
-                let items = items?;
-                // Pages can come back short with more after them, so only an empty one ends it.
-                if items.is_empty() {
-                    break 'pages;
-                }
-                all.extend(items.into_iter().filter(|track| {
-                    track.artists.iter().any(|candidate| candidate.name.eq_ignore_ascii_case(artist))
-                }));
+        for items in join_in_order(pages.map(page)).await {
+            let items = items?;
+            // Pages can come back short with more after them, so only an empty one ends it.
+            if items.is_empty() {
+                break;
             }
+            all.extend(items.into_iter().filter(|track| {
+                track.artists.iter().any(|candidate| candidate.name.eq_ignore_ascii_case(artist))
+            }));
         }
         Ok(all)
     }
@@ -756,6 +930,16 @@ impl SpotifyApi {
     }
 
     async fn request(&self, token: &TokenStore, method: Method, url: &str, body: Option<Value>) -> Result<reqwest::Response> {
+        // The player's own sign-in goes by another Client ID, with a limit of its own. It comes
+        // without a refresh token.
+        let counts = !token.refresh_token.is_empty();
+        if counts {
+            // Whatever asks: Spotify refuses everything until the wait is over.
+            if let Some(limit) = rate_limited() {
+                return Err(limit.into());
+            }
+            count_request(url, None);
+        }
         let requires_empty_body = body.is_none() && (method == Method::POST || method == Method::PUT);
         let mut builder = self.http.request(method, url).bearer_auth(&token.access_token);
         // Spotify holds a player command until the device answers. One that has closed or
@@ -781,8 +965,14 @@ impl SpotifyApi {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(5);
-            let wait_ms = retry_after_secs.max(1).saturating_mul(1000);
-            QUIET_UNTIL_MS.fetch_max(clock_ms().saturating_add(wait_ms), std::sync::atomic::Ordering::Relaxed);
+            if counts {
+                TIMES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if rate_limited().is_none() {
+                    count_request(url, Some(retry_after_secs));
+                    keep_wait(retry_after_secs);
+                }
+                QUIET_UNTIL_MS.fetch_max(over_at(clock_ms(), retry_after_secs), std::sync::atomic::Ordering::Relaxed);
+            }
             // Return immediately. Sleeping here used to hold the caller's
             // playback-refresh permit for the full Retry-After duration.
             return Err(RateLimitError { retry_after_secs }.into());
@@ -802,8 +992,31 @@ impl SpotifyApi {
         if status == StatusCode::NOT_FOUND && message.to_ascii_lowercase().contains("device") {
             return Err(anyhow!("no active device: {message}"));
         }
-        Err(anyhow!("spotify request failed ({status}): {message}"))
+        Err(RequestRefused { status, message }.into())
     }
+}
+
+/// Spotify turned a request down, for a reason of its own.
+#[derive(Debug)]
+struct RequestRefused {
+    status: StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for RequestRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "spotify request failed ({}): {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for RequestRefused {}
+
+/// Whether Spotify said that what was asked for isn't to be had at this address, and so did
+/// nothing.
+fn address_refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RequestRefused>()
+        .is_some_and(|refused| matches!(refused.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::GONE))
 }
 
 fn endpoint_with_device(base: &str, device_id: Option<&str>) -> String {
@@ -815,7 +1028,80 @@ fn endpoint_with_device(base: &str, device_id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_in_order, later_pages};
+    use super::{address_refused, join_in_order, later_pages, left_of, over_at, request_kind, DayCount, KeptWait, RateLimitError, RequestRefused, DAY_SECS};
+
+    #[test]
+    fn a_wait_from_before_counts_for_the_same_client_id_while_it_lasts() {
+        let kept = KeptWait { until_epoch: 10_000, client_id: "mine".into() };
+        assert_eq!(left_of(&kept, "mine", 9_000), Some(1_000));
+        assert_eq!(left_of(&kept, "mine", 10_000), None);
+        assert_eq!(left_of(&kept, "another", 9_000), None);
+        // The clock was set back by days: a wait that long was never asked for.
+        let kept = KeptWait { until_epoch: 1_000_000, client_id: "mine".into() };
+        assert_eq!(left_of(&kept, "mine", 1_000), None);
+    }
+
+    #[test]
+    fn a_wait_ends_a_little_later_than_spotify_says() {
+        assert_eq!(over_at(5_000, 1), 9_000);
+        assert_eq!(over_at(5_000, 61_933), 61_941_000);
+        assert_eq!(over_at(5_000, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_playlist_is_only_made_elsewhere_when_the_address_was_refused() {
+        let refused = |status| RequestRefused { status, message: String::new() }.into();
+        assert!(address_refused(&refused(reqwest::StatusCode::NOT_FOUND)));
+        assert!(!address_refused(&refused(reqwest::StatusCode::BAD_GATEWAY)));
+        assert!(!address_refused(&anyhow::anyhow!("it took too long")));
+    }
+
+    #[test]
+    fn a_wait_is_told_in_plain_words() {
+        let told = |retry_after_secs| RateLimitError { retry_after_secs }.to_string();
+        assert_eq!(told(53_428), "Spotify asked Spotlight to wait, about 15 hours to go");
+        assert_eq!(told(5), "Spotify asked Spotlight to wait, about 5 seconds to go");
+        assert_eq!(told(90), "Spotify asked Spotlight to wait, about 2 minutes to go");
+    }
+
+    #[test]
+    fn a_day_of_requests_ends_when_spotifys_waits_do() {
+        // A wait ended at 12:30 some days ago. It's 20:00 now, so 16 and a half hours are left.
+        let (at, day) = (|days: u64, clock: u64| days * DAY_SECS + clock, 1_000);
+        let (half_past_twelve, eight) = (12 * 3_600 + 1_800, 20 * 3_600);
+        let mut count = DayCount::starting(at(day, eight), Some(at(day - 3, half_past_twelve)));
+        assert_eq!(count.ends_epoch, at(day + 1, half_past_twelve));
+        count.count = 700;
+        assert_eq!(count.turn(at(day + 1, half_past_twelve) - 1), None);
+        // Two days later: the one before is told of, and the new one began today.
+        let ended = count.turn(at(day + 3, eight)).unwrap();
+        assert_eq!((ended.since_epoch, ended.count), (at(day, eight), 700));
+        assert_eq!(count, DayCount { since_epoch: at(day + 3, half_past_twelve), ends_epoch: at(day + 4, half_past_twelve), count: 0 });
+        // Nothing was asked for in this one, so there's nothing to tell.
+        assert_eq!(count.turn(at(day + 5, eight)), None);
+    }
+
+    #[test]
+    fn a_long_wait_says_when_spotifys_day_ends() {
+        let now = 1_000 * DAY_SECS;
+        let mut count = DayCount::starting(now, None);
+        assert_eq!(count.ends_epoch, now + DAY_SECS);
+        count.count = 40;
+        count.told_to_wait(now + 60, 5);
+        assert_eq!(count.ends_epoch, now + DAY_SECS, "a short one says nothing about the day");
+        count.told_to_wait(now + 60, 61_933);
+        assert_eq!((count.ends_epoch, count.count), (now + 60 + 61_933, 40));
+        // The clock is set back by a week: the count starts again, and the time of day stays.
+        let ends = count.ends_epoch;
+        assert_eq!(count.turn(now - 7 * DAY_SECS), None);
+        assert_eq!((count.count, count.ends_epoch % DAY_SECS), (0, ends % DAY_SECS));
+    }
+
+    #[test]
+    fn requests_are_counted_by_what_they_are_for() {
+        assert_eq!(request_kind("https://api.spotify.com/v1/me/player/play?device_id=abc"), "me/player/play");
+        assert_eq!(request_kind("https://api.spotify.com/v1/playlists/0aBcDeFgHiJkLmNoPqRsTu/items?offset=100"), "playlists/items");
+    }
 
     #[test]
     fn the_pages_after_the_first_cover_the_part_asked_for_and_no_more() {

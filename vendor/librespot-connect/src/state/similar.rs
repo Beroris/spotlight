@@ -154,6 +154,31 @@ impl ConnectState {
         self.list_ended_by_hand
     }
 
+    /// Whether the music that has stopped is left as it is: on its last song, with nothing coming
+    /// up. A list that ran out goes back to its first song with the rest behind it, ready to play
+    /// again, which put back every song taken off by hand.
+    pub fn stays_ended(&self) -> bool {
+        self.list_ended_by_hand && self.player().track.is_some()
+    }
+
+    /// There was nothing to move on to from `playing`, which was let go in the looking. In a list
+    /// ended by hand it is the current song again.
+    pub fn stay_on(&mut self, playing: Option<ProvidedTrack>) {
+        let Some(playing) = playing.filter(|_| self.list_ended_by_hand) else {
+            return;
+        };
+        let is_it = |track: Option<&ProvidedTrack>| {
+            track.is_some_and(|track| track.uri == playing.uri && track.uid == playing.uid)
+        };
+        // Looking on put it behind, looking back in front.
+        if is_it(self.prev_tracks().last()) {
+            self.player_mut().prev_tracks.pop();
+        } else if is_it(self.next_tracks().first()) {
+            self.player_mut().next_tracks.remove(0);
+        }
+        self.set_track(playing);
+    }
+
     /// Notes a song once it sounds. One passed over on the way to a row picked further down
     /// never does, nor one loaded paused and left for another. The similar songs let go
     /// when Next up is emptied took with them which of them had played, and the ones that
@@ -298,7 +323,7 @@ impl ConnectState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         protocol::{
@@ -310,7 +335,7 @@ mod tests {
     use protobuf::MessageField;
 
     /// Playing the first of these songs from a list of them, as Spotlight starts music.
-    fn playing(list: &[&str]) -> ConnectState {
+    pub(in crate::state) fn playing(list: &[&str]) -> ConnectState {
         let mut state = ConnectState::default();
         state.request.device = MessageField::some(Device {
             player_state: MessageField::some(PlayerState::default()),
@@ -412,7 +437,7 @@ mod tests {
     }
 
     /// A song's address from a short name. Spotify's ids are 22 characters long.
-    fn song(name: &str) -> String {
+    pub(in crate::state) fn song(name: &str) -> String {
         if name.contains(':') { name.to_string() } else { format!("spotify:track:{name:0>22}") }
     }
 
@@ -448,6 +473,15 @@ mod tests {
             .iter()
             .filter(|track| !track.uid.starts_with(IDENTIFIER_DELIMITER))
             .map(|track| name(&track.uri))
+            .collect()
+    }
+
+    fn songs_played(state: &mut ConnectState, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|_| {
+                state.next_track().unwrap();
+                state.current_track(|track| name(&track.uri))
+            })
             .collect()
     }
 
@@ -598,6 +632,92 @@ mod tests {
         assert!(state.ended_by_hand(), "shuffle and repeat are no new music");
         state.reset_context(crate::state::context::ResetContext::Completely);
         assert!(!state.ended_by_hand());
+    }
+
+    /// The song playing ends with nothing after it, as `handle_next` and `handle_stop` in
+    /// `spirc.rs` have it.
+    fn the_music_runs_out(state: &mut ConnectState) {
+        let playing = state.current_track(|track| track.clone().into_option());
+        assert!(state.next_track().unwrap().is_none(), "nothing is left to move on to");
+        state.stay_on(playing);
+        state.clear_next_tracks();
+        if !state.stays_ended() {
+            state.reset_playback_to_position(None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_list_emptied_by_hand_stays_empty_when_its_song_ends() {
+        let mut state = playing(&["a", "b", "c", "d"]);
+        state.next_track().unwrap();
+        similar_songs_come(&mut state, &["x"], None);
+        let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
+        state.set_upcoming(&rows, &[]);
+        let song_now = |state: &ConnectState| state.current_track(|track| name(&track.uri));
+
+        the_music_runs_out(&mut state);
+        assert_eq!(song_now(&state), "b", "the song that ended, not the list's first");
+        assert!(coming_up(&state).is_empty(), "the songs taken off came back");
+        assert_eq!(state.prev_tracks().len(), 1, "it isn't also the song before itself");
+        // Played once more, it ends the same way.
+        the_music_runs_out(&mut state);
+        assert_eq!(song_now(&state), "b");
+        assert!(coming_up(&state).is_empty());
+
+        // A song put on after that ends without the list too, though nothing is ended by it.
+        state.set_upcoming(&[], &[song("q")]);
+        state.next_track().unwrap();
+        the_music_runs_out(&mut state);
+        assert_eq!(song_now(&state), "q");
+        assert!(coming_up(&state).is_empty());
+    }
+
+    #[test]
+    fn a_list_that_runs_out_by_itself_begins_again() {
+        let mut state = playing(&["a", "b", "c"]);
+        assert_eq!(songs_played(&mut state, 2), ["b", "c"]);
+        the_music_runs_out(&mut state);
+        assert_eq!(state.current_track(|track| name(&track.uri)), "a");
+        assert_eq!(coming_up(&state), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_repeating_list_emptied_by_hand_stays_empty_once_a_song_is_added() {
+        let mut state = playing(&["a", "b", "c"]);
+        state.handle_set_repeat_context(true).unwrap();
+        let rows: Vec<String> = state.next_tracks().iter().map(|track| track.uri.clone()).collect();
+        state.set_upcoming(&rows, &[]);
+        state.set_upcoming(&[], &[song("q")]);
+        assert_eq!(songs_played(&mut state, 1), ["q"]);
+        assert!(coming_up(&state).is_empty(), "the list came back: {:?}", coming_up(&state));
+    }
+
+    #[test]
+    fn shuffle_and_repeat_bring_back_a_list_that_then_ends_as_any_other() {
+        for repeat in [true, false] {
+            let mut state = playing(&["a", "b", "c"]);
+            state.set_upcoming(&[song("b"), song("c")], &[]);
+            assert!(state.list_ended_by_hand());
+            if repeat {
+                state.handle_set_repeat_context(true).unwrap();
+            } else {
+                state.handle_shuffle(true).unwrap();
+            }
+            assert!(!coming_up(&state).is_empty());
+            assert!(!state.list_ended_by_hand());
+        }
+    }
+
+    #[test]
+    fn going_back_from_the_only_song_of_an_emptied_list_brings_nothing_back() {
+        let mut state = playing(&["a", "b", "c"]);
+        state.set_upcoming(&[song("b"), song("c")], &[]);
+        let playing = state.current_track(|track| track.clone().into_option());
+        assert!(state.prev_track().unwrap().is_none());
+        state.stay_on(playing);
+        assert!(state.stays_ended());
+        assert_eq!(state.current_track(|track| name(&track.uri)), "a");
+        assert!(coming_up(&state).is_empty(), "nor is the song itself coming up");
     }
 
     #[test]
@@ -1088,13 +1208,13 @@ mod tests {
     #[test]
     fn a_row_picked_elsewhere_that_isnt_coming_up_changes_nothing() {
         let mut state = playing(&["a", "b", "c", "d"]);
-        assert!(!state.next_track_to(&song("z")).unwrap());
+        assert!(!state.next_track_to(&song("z"), 0).unwrap());
         assert_eq!(state.current_track(|track| name(&track.uri)), "a");
         assert_eq!(coming_up(&state), ["b", "c", "d"]);
 
         // With repeat on the rows never run out, and it was looked for without end.
         state.handle_set_repeat_context(true).unwrap();
-        assert!(!state.next_track_to(&song("z")).unwrap());
+        assert!(!state.next_track_to(&song("z"), 0).unwrap());
         assert_eq!(state.current_track(|track| name(&track.uri)), "a");
 
         // The marker where the list begins again is a row, but no song to go to.
@@ -1104,10 +1224,10 @@ mod tests {
             .find(|track| track.uid.starts_with(IDENTIFIER_DELIMITER))
             .map(|track| track.uri.clone())
             .expect("repeat is on");
-        assert!(!state.next_track_to(&marker).unwrap());
+        assert!(!state.next_track_to(&marker, 0).unwrap());
         assert_eq!(state.current_track(|track| name(&track.uri)), "a");
 
-        assert!(state.next_track_to(&song("c")).unwrap());
+        assert!(state.next_track_to(&song("c"), 0).unwrap());
         assert_eq!(state.current_track(|track| name(&track.uri)), "c");
         assert_eq!(coming_up(&state)[..1], ["d"]);
     }
@@ -1138,7 +1258,7 @@ mod tests {
         similar_songs_come(&mut state, &["x", "y", "z"], None);
         // The row with z is picked, and z is what sounds: the player is given z alone to
         // load (`handle_next` in `spirc.rs`), and names only that as playing.
-        assert!(state.next_track_to(&song("z")).unwrap());
+        assert!(state.next_track_to(&song("z"), 0).unwrap());
         sounds(&mut state);
         assert!(state.prev_tracks().iter().any(|track| track.uri == song("x")), "passed over");
         state.end_similar_songs();

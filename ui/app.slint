@@ -85,6 +85,9 @@ export global AppTheme {
     in-out property <color> subtle-text: #a0a0a0;
     in-out property <color> muted-text: #767676;
     in-out property <color> accent: #1ed760;
+    // The accent for words, icons and thin marks on the page. The accent itself is too pale to read
+    // on the light theme, so there this is a darker one. Filled buttons keep the accent.
+    in-out property <color> accent-ink: #1ed760;
     in-out property <color> on-accent: #000000;
     in-out property <color> accent-soft: #1ed76028;
     in-out property <color> accent-border: #1ed7606e;
@@ -119,8 +122,62 @@ export global AppTheme {
     in-out property <duration> motion-fold: reduce-motion ? 0ms : 450ms;
 }
 
+export struct Drawing {
+    name: string,
+    picture: image,
+}
+
+// Every icon by its file name, for the app to hand out. This way they're part of the program,
+// and none has to be read from the disk as the window opens.
+export global Drawings {
+    out property <[Drawing]> all: [
+        { name: "add.svg", picture: @image-url("../assets/icons/add.svg") },
+        { name: "back.svg", picture: @image-url("../assets/icons/back.svg") },
+        { name: "clock.svg", picture: @image-url("../assets/icons/clock.svg") },
+        { name: "close.svg", picture: @image-url("../assets/icons/close.svg") },
+        { name: "computer.svg", picture: @image-url("../assets/icons/computer.svg") },
+        { name: "device.svg", picture: @image-url("../assets/icons/device.svg") },
+        { name: "fullscreen.svg", picture: @image-url("../assets/icons/fullscreen.svg") },
+        { name: "heart-filled.svg", picture: @image-url("../assets/icons/heart-filled.svg") },
+        { name: "heart.svg", picture: @image-url("../assets/icons/heart.svg") },
+        { name: "home.svg", picture: @image-url("../assets/icons/home.svg") },
+        { name: "laptop.svg", picture: @image-url("../assets/icons/laptop.svg") },
+        { name: "liked-songs.svg", picture: @image-url("../assets/icons/liked-songs.svg") },
+        { name: "lyrics.svg", picture: @image-url("../assets/icons/lyrics.svg") },
+        { name: "mini-player.svg", picture: @image-url("../assets/icons/mini-player.svg") },
+        { name: "next.svg", picture: @image-url("../assets/icons/next.svg") },
+        { name: "page-account.svg", picture: @image-url("../assets/icons/page-account.svg") },
+        { name: "page-appearance.svg", picture: @image-url("../assets/icons/page-appearance.svg") },
+        { name: "page-developer.svg", picture: @image-url("../assets/icons/page-developer.svg") },
+        { name: "page-general.svg", picture: @image-url("../assets/icons/page-general.svg") },
+        { name: "page-playback.svg", picture: @image-url("../assets/icons/page-playback.svg") },
+        { name: "page-shortcuts.svg", picture: @image-url("../assets/icons/page-shortcuts.svg") },
+        { name: "pause.svg", picture: @image-url("../assets/icons/pause.svg") },
+        { name: "phone.svg", picture: @image-url("../assets/icons/phone.svg") },
+        { name: "play.svg", picture: @image-url("../assets/icons/play.svg") },
+        { name: "playlist.svg", picture: @image-url("../assets/icons/playlist.svg") },
+        { name: "plus.svg", picture: @image-url("../assets/icons/plus.svg") },
+        { name: "previous.svg", picture: @image-url("../assets/icons/previous.svg") },
+        { name: "queue.svg", picture: @image-url("../assets/icons/queue.svg") },
+        { name: "refresh.svg", picture: @image-url("../assets/icons/refresh.svg") },
+        { name: "repeat-one.svg", picture: @image-url("../assets/icons/repeat-one.svg") },
+        { name: "repeat.svg", picture: @image-url("../assets/icons/repeat.svg") },
+        { name: "search.svg", picture: @image-url("../assets/icons/search.svg") },
+        { name: "settings.svg", picture: @image-url("../assets/icons/settings.svg") },
+        { name: "shuffle.svg", picture: @image-url("../assets/icons/shuffle.svg") },
+        { name: "sidebar.svg", picture: @image-url("../assets/icons/sidebar.svg") },
+        { name: "speaker.svg", picture: @image-url("../assets/icons/speaker.svg") },
+        { name: "spinner.svg", picture: @image-url("../assets/icons/spinner.svg") },
+        { name: "tv.svg", picture: @image-url("../assets/icons/tv.svg") },
+        { name: "volume-low.svg", picture: @image-url("../assets/icons/volume-low.svg") },
+        { name: "volume-mute.svg", picture: @image-url("../assets/icons/volume-mute.svg") },
+        { name: "volume.svg", picture: @image-url("../assets/icons/volume.svg") },
+        { name: "spotlight-mark.svg", picture: @image-url("../assets/spotlight-mark.svg") },
+    ];
+}
+
 // Icons the small parts below draw for themselves. The app fills these in at start, from
-// the same files as the rest.
+// the same drawings as the rest.
 export global Glyphs {
     in-out property <image> home;
     in-out property <image> sidebar;
@@ -352,6 +409,8 @@ component ArtistLinks inherits Rectangle {
     in property <color> tint: AppTheme.subtle-text;
     // The fade is in the window's color, so it is left off where something else is behind.
     in property <bool> fades: true;
+    // What the names lie on, which they fade into.
+    in property <color> page: AppTheme.page-at(root.absolute-position.y / AppTheme.page-height);
     callback clicked(string);
 
     preferred-width: line.preferred-width;
@@ -374,7 +433,38 @@ component ArtistLinks inherits Rectangle {
     if root.fades && line.preferred-width > root.width : Rectangle {
         x: root.width - self.width;
         width: min(40px, root.width);
-        background: @linear-gradient(90deg, AppTheme.window-bg.with-alpha(0) 0%, AppTheme.window-bg 100%);
+        background: @linear-gradient(90deg, root.page.with-alpha(0) 0%, root.page 100%);
+    }
+}
+
+// Stands in for the artists while it can't be found out what another device plays by now, so
+// that an old song isn't taken for the one playing.
+component LastSeen inherits Rectangle {
+    in property <string> device;
+    in property <length> size: 12px;
+
+    preferred-width: root.size + note.preferred-width;
+    min-width: 0px;
+    height: note.preferred-height;
+
+    Rectangle {
+        x: 0px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        width: root.size / 2;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: AppTheme.warning;
+    }
+    note := Text {
+        x: root.size;
+        y: 0px;
+        width: parent.width - self.x;
+        height: self.preferred-height;
+        text: "Last seen on " + root.device;
+        color: AppTheme.secondary-text;
+        font-size: root.size;
+        horizontal-alignment: left;
+        overflow: elide;
     }
 }
 
@@ -417,7 +507,7 @@ component IconButton inherits Rectangle {
 
     Image {
         source: root.icon;
-        colorize: !root.enabled ? AppTheme.disabled-border : (root.active ? AppTheme.accent : (touch.has-hover ? AppTheme.text : root.icon-color));
+        colorize: !root.enabled ? AppTheme.disabled-border : (root.active ? AppTheme.accent-ink : (touch.has-hover ? AppTheme.text : root.icon-color));
         width: root.icon-size;
         height: root.icon-size;
         image-fit: contain;
@@ -433,7 +523,7 @@ component IconButton inherits Rectangle {
         width: self.dot;
         height: self.dot;
         border-radius: self.dot / 2;
-        background: AppTheme.accent;
+        background: AppTheme.accent-ink;
         y: parent.height - 5px - self.dot / 2;
         animate dot { duration: AppTheme.motion-spring; easing: ease-out; }
     }
@@ -548,7 +638,7 @@ component SlimSlider inherits Rectangle {
             width: parent.width * root.ratio;
             height: parent.height;
             border-radius: parent.border-radius;
-            background: root.hot ? AppTheme.accent : root.rest-fill;
+            background: root.hot ? AppTheme.accent-ink : root.rest-fill;
             animate background { duration: AppTheme.motion-duration; easing: ease-out; }
         }
     }
@@ -874,6 +964,21 @@ component CrossfadeArt inherits Rectangle {
     }
 }
 
+// Where a cover goes while there is no song to show one for.
+component EmptyCover inherits Rectangle {
+    in property <image> icon;
+    background: AppTheme.text.with-alpha(0.06);
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: round(parent.width * 0.42 / 1px) * 1px;
+        height: self.width;
+        source: root.icon;
+        colorize: AppTheme.muted-text;
+        image-fit: contain;
+    }
+}
+
 component Divider inherits Rectangle {
     background: AppTheme.border;
 }
@@ -959,8 +1064,8 @@ component MiniWindowButton inherits Rectangle {
         viewbox-height: 12;
         width: 10px * root.scale;
         height: 10px * root.scale;
-        fill: root.lit ? AppTheme.accent : transparent;
-        stroke: touch.has-hover && root.danger ? #ffffff : (root.lit ? AppTheme.accent : (touch.has-hover ? AppTheme.text : AppTheme.subtle-text));
+        fill: root.lit ? AppTheme.accent-ink : transparent;
+        stroke: touch.has-hover && root.danger ? #ffffff : (root.lit ? AppTheme.accent-ink : (touch.has-hover ? AppTheme.text : AppTheme.subtle-text));
         stroke-width: 1px * max(1, root.scale);
         animate stroke { duration: AppTheme.motion-duration; easing: ease-out; }
     }
@@ -1826,7 +1931,7 @@ component TrackRow inherits Rectangle {
             }
             if root.playing : PlayingBars {
                 moving: !root.paused && !root.unseen && !row-touch.has-hover && !AppTheme.reduce-motion;
-                tint: root.paused ? AppTheme.subtle-text : AppTheme.accent;
+                tint: root.paused ? AppTheme.subtle-text : AppTheme.accent-ink;
                 animate tint { duration: AppTheme.motion-duration; }
                 opacity: row-touch.has-hover ? 0 : 1;
                 animate opacity { duration: AppTheme.motion-duration; }
@@ -1890,7 +1995,7 @@ component TrackRow inherits Rectangle {
             min-width: 0px;
             Text {
                 text: root.item.title;
-                color: root.playing ? AppTheme.accent : AppTheme.text;
+                color: root.playing ? AppTheme.accent-ink : AppTheme.text;
                 animate color { duration: AppTheme.motion-duration; }
                 font-size: 14px;
                 font-weight: root.playing ? 600 : 400;
@@ -2006,7 +2111,7 @@ component BarGlyph inherits Rectangle {
         width: root.glyph;
         height: root.glyph;
         image-fit: contain;
-        colorize: root.lit ? AppTheme.accent : (glyph-touch.has-hover ? AppTheme.text : AppTheme.subtle-text);
+        colorize: root.lit ? AppTheme.accent-ink : (glyph-touch.has-hover ? AppTheme.text : AppTheme.subtle-text);
         animate colorize { duration: AppTheme.motion-duration; easing: ease-out; }
     }
     glyph-touch := TouchArea {
@@ -2186,6 +2291,40 @@ component ListTab inherits Rectangle {
     }
     touch := TouchArea {
         mouse-cursor: root.chosen ? MouseCursor.default : MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// What Recently played says while it has no songs to show.
+component RecentNote inherits Text {
+    in property <string> state;
+    height: 40px;
+    text: root.state == "loading" ? "Loading…" : root.state == "failed" ? "Couldn't load this. Open it again to retry." : "Songs you play show up here.";
+    color: AppTheme.subtle-text;
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// Twenty more songs. Quiet words, like Clear.
+component ShowMore inherits Rectangle {
+    callback clicked();
+    height: 36px;
+    label := Text {
+        x: 12px;
+        width: self.preferred-width;
+        height: parent.height;
+        text: "Show more";
+        color: touch.has-hover ? AppTheme.text : AppTheme.subtle-text;
+        font-size: 12px;
+        font-weight: 500;
+        vertical-alignment: center;
+        animate color { duration: AppTheme.motion-duration; easing: ease-out; }
+    }
+    touch := TouchArea {
+        x: 0px;
+        width: label.preferred-width + 24px;
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -2786,7 +2925,7 @@ component DeviceRow inherits Rectangle {
             width: 22px;
             Image {
                 source: root.icon;
-                colorize: root.active ? AppTheme.accent : (device-hover.has-hover ? AppTheme.text : AppTheme.subtle-text);
+                colorize: root.active ? AppTheme.accent-ink : (device-hover.has-hover ? AppTheme.text : AppTheme.subtle-text);
                 width: 20px;
                 height: 20px;
                 image-fit: contain;
@@ -2800,14 +2939,14 @@ component DeviceRow inherits Rectangle {
             horizontal-stretch: 1;
             Text {
                 text: root.title;
-                color: root.active ? AppTheme.accent : AppTheme.text;
+                color: root.active ? AppTheme.accent-ink : AppTheme.text;
                 font-size: 13px;
                 font-weight: 600;
                 overflow: elide;
             }
             Text {
                 text: root.active ? "Current device" : root.subtitle;
-                color: root.active ? AppTheme.accent : AppTheme.muted-text;
+                color: root.active ? AppTheme.accent-ink : AppTheme.muted-text;
                 font-size: 12px;
                 overflow: elide;
             }
@@ -2821,7 +2960,7 @@ component DeviceRow inherits Rectangle {
             opacity: self.show > 0.01 ? self.show : 1;
             Image {
                 source: root.spinner;
-                colorize: AppTheme.accent;
+                colorize: AppTheme.accent-ink;
                 width: 16px;
                 height: 16px;
                 image-fit: contain;
@@ -3016,8 +3155,8 @@ component LyricsView inherits Rectangle {
                         font-weight: 700;
                         letter-spacing: -0.4px;
                         color: parent.active ? AppTheme.text
-                            : (line-touch.has-hover ? AppTheme.text.transparentize(0.3)
-                            : (index < root.current ? AppTheme.text.transparentize(0.55) : AppTheme.text.transparentize(0.7)));
+                            : (line-touch.has-hover || synced.holding ? AppTheme.text.with-alpha(0.7)
+                            : (index < root.current ? AppTheme.text.with-alpha(AppTheme.is-light ? 0.6 : 0.55) : AppTheme.text.with-alpha(AppTheme.is-light ? 0.5 : 0.4)));
                         animate color { duration: AppTheme.reduce-motion ? 0ms : 260ms; easing: ease-out; }
                         // Lines fade out as they leave by the top, rather than being cut off.
                         opacity: max(0, min(1, (row.y + synced.offset + row.height / 2) / 64px));
@@ -3389,7 +3528,7 @@ component GuidePills inherits HorizontalLayout {
             width: index + 1 == root.current ? 22px : 6px;
             height: 6px;
             border-radius: 3px;
-            background: index + 1 <= root.current ? AppTheme.accent : AppTheme.text.with-alpha(0.14);
+            background: index + 1 <= root.current ? AppTheme.accent-ink : AppTheme.text.with-alpha(0.14);
             animate width { duration: AppTheme.motion-slow; easing: ease-out; }
             animate background { duration: AppTheme.motion-slow; easing: ease-out; }
         }
@@ -3450,7 +3589,7 @@ component GuideStep inherits Rectangle {
         border-color: AppTheme.accent-border;
         Text {
             text: root.number;
-            color: AppTheme.accent;
+            color: AppTheme.accent-ink;
             font-size: 12px;
             font-weight: 700;
         }
@@ -3489,10 +3628,12 @@ component GuideStep inherits Rectangle {
 component WaitingDots inherits Rectangle {
     width: 26px;
     height: 14px;
+    // Nobody can see it.
+    in property <bool> paused: false;
     property <int> lit: 0;
     Timer {
         interval: 220ms;
-        running: !AppTheme.reduce-motion;
+        running: !AppTheme.reduce-motion && !root.paused;
         triggered => { root.lit = mod(root.lit + 1, 3); }
     }
     for index in 3 : Rectangle {
@@ -3501,7 +3642,7 @@ component WaitingDots inherits Rectangle {
         width: 6px;
         height: 6px;
         border-radius: 3px;
-        background: AppTheme.accent;
+        background: AppTheme.accent-ink;
         opacity: AppTheme.reduce-motion || index == root.lit ? 1 : 0.3;
     }
 }
@@ -3560,6 +3701,10 @@ export component AppWindow inherits Window {
     in-out property <string> connection_status: "Not connected";
     // Why Spotlight can't keep up with Spotify just now, such as "Offline", or "" while it can.
     in-out property <string> sync_trouble: "";
+    // The same in fewer words, for a window with little room for it.
+    in-out property <string> sync_trouble_short: "";
+    // Spotify refuses the song in the player bar, and it's asked for again soon.
+    in-out property <bool> waits_for_spotify: false;
     in-out property <string> player_status: "Offline";
     in-out property <bool> signed_in: false;
     in-out property <string> track_title: "Nothing playing";
@@ -3568,6 +3713,10 @@ export component AppWindow inherits Window {
     in-out property <string> track_release_date: "";
     in-out property <string> current_track_uri: "";
     in-out property <string> playing_device_name: "";
+    // It couldn't be found out for a while what the other device plays, so it may be another
+    // song by now.
+    in-out property <bool> bar_is_old: false;
+    property <bool> song-is-old: root.bar_is_old && root.has-track && root.playing_device_name != "";
     in-out property <string> active_device_name: "";
     in-out property <string> local_device_name: "Spotlight PC";
     in-out property <string> stream_quality: "";
@@ -3672,6 +3821,8 @@ export component AppWindow inherits Window {
     in-out property <string> theme_mode: "Dark";
     in-out property <string> accent_color: "Green";
     in-out property <string> audio_quality: "Normal";
+    // Whether music may play on this computer. Off, it's in no list of devices.
+    in-out property <bool> plays_here: true;
     in-out property <string> output_device: "";
     in property <[string]> output_devices;
     in-out property <bool> output_device_missing: false;
@@ -3773,6 +3924,7 @@ export component AppWindow inherits Window {
     in-out property <[HomeSection]> home_sections: [];
     in-out property <bool> home_loading: false;
     in-out property <string> home_error: "";
+    in-out property <string> home_error_detail: "";
     in-out property <bool> tracks_have_album: false;
     in-out property <string> track_filter: "";
     in-out property <string> search_query: "";
@@ -3895,13 +4047,16 @@ export component AppWindow inherits Window {
             root.lyrics_wanted();
         }
         if (root.recent_shown) {
-            root.recent_wanted();
+            root.recent_wanted(false);
         }
     }
     // For Windows' media controls and the taskbar's buttons.
     callback now_playing_changed();
     changed track_title => { root.now_playing_changed(); }
     changed is_playing => { root.now_playing_changed(); }
+    property <int> library-spins: 0;
+    property <angle> library-spin-angle: root.library-spins * 360deg;
+    animate library-spin-angle { duration: AppTheme.reduce-motion ? 0ms : 800ms; easing: ease-in-out; }
     property <int> device-spins: 0;
     property <angle> device-spin-angle: root.device-spins * 360deg;
     animate device-spin-angle { duration: AppTheme.reduce-motion ? 0ms : 800ms; easing: ease-in-out; }
@@ -4156,7 +4311,21 @@ export component AppWindow inherits Window {
     // Home sits just before the search box, and counts as part of it.
     property <length> caption-search-left: home-button.absolute-position.x;
     // The settings button sits straight after the search box.
-    property <length> caption-search-right: search-box.absolute-position.x + search-box.width + 48px;
+    // So does the note about the sign-in, which is clicked to put it right.
+    property <length> caption-search-right: search-box.absolute-position.x + search-box.width + 48px
+        + (root.trouble-is-sign-in && root.signed_in ? 240px : 0px);
+    property <bool> trouble-is-sign-in: !root.waits_for_spotify && root.sync_trouble == "Reconnect Spotify in Settings";
+    // Settings turns to its first page as it opens, so this is asked for after that.
+    property <bool> wants-account: false;
+    function open-account-settings() {
+        root.wants-account = true;
+        if (root.show_settings) {
+            root.settings-page = 4;
+            root.wants-account = false;
+        } else {
+            root.show_settings = true;
+        }
+    }
     property <bool> caption-back: (root.in-search || ((root.can_go_back || (root.show_home && root.year_open)) && !root.show_settings)) && !root.onboarding-shown;
     public function report-caption-layout() {
         root.caption_layout(root.caption-search-left, root.caption-search-right, root.caption-back, root.top-connect-shown);
@@ -4221,6 +4390,12 @@ export component AppWindow inherits Window {
             let left = filter-box.absolute-position.x;
             let top = filter-box.absolute-position.y;
             if (x < left || x > left + filter-box.width || y < top || y > top + filter-box.height) {
+                keys.focus();
+            }
+        } else if (library-filter-input.has-focus) {
+            let left = library-filter-box.absolute-position.x;
+            let top = library-filter-box.absolute-position.y;
+            if (x < left || x > left + library-filter-box.width || y < top || y > top + library-filter-box.height) {
                 keys.focus();
             }
         }
@@ -4370,6 +4545,8 @@ export component AppWindow inherits Window {
     property <length> home-span: max(root.home-grid-width, root.home-room);
     property <length> home-span-shown: root.home-span;
     animate home-span-shown { duration: root.panel-moving ? AppTheme.motion-slow : 0ms; easing: ease-in-out; }
+    property <length> home-right-shown: root.home-right;
+    animate home-right-shown { duration: root.panel-moving ? AppTheme.motion-slow : 0ms; easing: ease-in-out; }
     property <length> home-tiles-span: min(root.home-span, root.home-room) - 4px;
     // One column when two would be too narrow for a shortcut's picture and name.
     property <int> home-tile-cols: root.home-tiles-span >= 760px ? 4 : (root.home-tiles-span >= 300px ? 2 : 1);
@@ -4507,6 +4684,7 @@ export component AppWindow inherits Window {
     }
 
     public function open-home() {
+        root.leave-dialogs();
         root.page-enter();
         root.show_settings = false;
         root.stage_open = false;
@@ -4545,8 +4723,9 @@ export component AppWindow inherits Window {
         let top = root.selected_liked_song_index * root.row-height;
         if (top < -track-list.viewport-y) {
             track-list.viewport-y = -top;
-        } else if (top + root.row-height > -track-list.viewport-y + track-list.visible-height) {
-            track-list.viewport-y = -(top + root.row-height - track-list.visible-height);
+        } else if (top + root.row-height > -track-list.viewport-y + track-list.visible-height - 96px) {
+            // Clear of the player bar, which lies over the last of the list.
+            track-list.viewport-y = -(top + root.row-height - track-list.visible-height + 96px);
         }
     }
 
@@ -4564,6 +4743,7 @@ export component AppWindow inherits Window {
     }
 
     function go-back() {
+        root.leave-dialogs();
         if (root.show_settings) {
             root.show_settings = false;
         } else if (root.show_home && root.year_open) {
@@ -4684,7 +4864,10 @@ export component AppWindow inherits Window {
     in-out property <[string]> recent_artists;
     in-out property <[image]> recent_images;
     in-out property <bool> recent_shown: false;
-    callback recent_wanted();
+    // "loading", "failed" or "".
+    in-out property <string> recent_state: "";
+    // Whether the list has just been opened.
+    callback recent_wanted(bool);
     callback play_recent_item(int);
     in-out property <int> recent_limit: 20;
     in-out property <bool> recent_has_more: false;
@@ -4692,7 +4875,7 @@ export component AppWindow inherits Window {
     changed recent_shown => {
         if (root.recent_shown) {
             root.recent_limit = 20;
-            root.recent_wanted();
+            root.recent_wanted(true);
         }
     }
 
@@ -4731,6 +4914,11 @@ export component AppWindow inherits Window {
         root.set_volume(root.volume_percent);
     }
 
+    // Whether the page's Play has something to play. A playlist's goes by its link, so it needn't
+    // wait for the songs. The last row is empty space.
+    property <bool> view-playable: (root.track_rows.length > 1 && !root.track_view_loading)
+        || (root.selected_playlist_index > 0 && !root.in-search && root.track_filter == "" && (root.track_view_loading || root.track_view_trouble != ""));
+
     function play-view() {
         if (root.show_home) {
             return;
@@ -4749,6 +4937,36 @@ export component AppWindow inherits Window {
     // Whether the page's songs are what the window shows. Keys leave them alone when not.
     property <bool> list-shown: !root.show_home && !root.stage_open && !root.lyrics_open && !root.show_settings
         && !root.track_view_loading;
+    // Up, Down and the Page keys on a page that has no list to move through. The page that shows
+    // takes the turn, as some of them are only there while they're open.
+    property <int> key-scrolls: 0;
+    property <float> key-scroll-by: 0;
+    property <bool> page-scrolls: root.show_settings || (root.show_home && !root.stage_open && !root.lyrics_open);
+    function scroll-page(pages: float) {
+        root.key-scroll-by = pages;
+        root.key-scrolls += 1;
+    }
+    function scrolled-by(at: length, seen: length, whole: length) -> length {
+        return max(min(0px, seen - whole), min(0px, at - root.key-scroll-by * seen));
+    }
+    // The song chosen with the arrows has the menu its right click has, from the keyboard.
+    function open-selected-menu() {
+        if (root.list-shown && root.selected_liked_song_index >= 0 && root.selected_liked_song_index < root.track_rows.length - 1) {
+            root.scroll-to-selection();
+            root.open-track-menu(root.track_rows[root.selected_liked_song_index], track-list.absolute-position.x + 64px,
+                track-list.absolute-position.y + track-list.viewport-y + (root.selected_liked_song_index + 1) * root.row-height - 6px);
+        }
+    }
+    function open-track-menu(row: TrackItem, x: length, y: length) {
+        root.track_context_list = 0;
+        root.track_context_index = row.source-index;
+        root.track_context_uri = row.uri;
+        root.track_context_title = row.title;
+        root.track_context_popup_x = min(x, root.width - 228px);
+        root.track_context_popup_y = y;
+        root.track_menu_opened(row.source-index);
+        track-menu.show();
+    }
     function move-selection(delta: int) {
         if (root.track_rows.length == 0 || !root.list-shown) {
             return;
@@ -4776,16 +4994,29 @@ export component AppWindow inherits Window {
         keys.focus();
     }
 
+    // The top bar stays in reach over both of these. Going anywhere by it leaves them.
+    function leave-dialogs() {
+        root.picker_open = false;
+        root.new_playlist_open = false;
+    }
+
+    function pick-new-playlist() {
+        let song = root.picker_uri;
+        root.close-picker();
+        root.open-new-playlist(song);
+    }
+
     function pick-playlist(playlist-index: int) {
         root.add_to_playlist(root.picker_uri, playlist-index);
         root.close-picker();
     }
 
     function move-picker-cursor(delta: int) {
-        if (root.picker_indices.length == 0) {
+        // One up from the first is "New playlist", over the list.
+        root.picker_cursor = max(-1, min(root.picker_indices.length - 1, root.picker_cursor + delta));
+        if (root.picker_cursor < 0) {
             return;
         }
-        root.picker_cursor = max(0, min(root.picker_indices.length - 1, root.picker_cursor + delta));
         // Keep the highlighted row in view.
         if (root.picker_cursor * 54px + picker-list.viewport-y < 0px) {
             picker-list.viewport-y = -(root.picker_cursor * 54px);
@@ -4806,6 +5037,7 @@ export component AppWindow inherits Window {
             root.record_shortcut("");
         }
         if (root.show_settings) {
+            root.leave-dialogs();
             root.page-enter();
             root.refresh_output_devices();
             root.measure_cover_cache();
@@ -4880,7 +5112,9 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if (event.text == Key.Return) {
-                    if (root.picker_indices.length > 0) {
+                    if (root.picker_cursor < 0) {
+                        root.pick-new-playlist();
+                    } else if (root.picker_cursor < root.picker_indices.length) {
                         root.pick-playlist(root.picker_indices[root.picker_cursor]);
                     }
                     return accept;
@@ -4895,8 +5129,9 @@ export component AppWindow inherits Window {
                 if (!root.show_settings && root.signed_in) {
                     root.stage_open = false;
                     root.lyrics_open = false;
-                    // Search results have no filter, so it refines the search instead.
-                    if (root.search-page) {
+                    // Search results, Home and a page that couldn't load have no filter, so it goes
+                    // to the search instead.
+                    if (root.search-page || root.show_home || root.track_view_trouble != "") {
                         search-input.focus();
                     } else {
                         filter-input.focus();
@@ -4945,8 +5180,20 @@ export component AppWindow inherits Window {
                 root.step-settings-page(event.text == Key.DownArrow ? 1 : -1);
                 return accept;
             }
+            if (root.page-scrolls && (event.text == Key.PageDown || event.text == Key.PageUp)) {
+                root.scroll-page(event.text == Key.PageDown ? 0.8 : -0.8);
+                return accept;
+            }
             if (root.show_settings && event.text != Key.Escape) {
                 return reject;
+            }
+            if (root.page-scrolls && (event.text == Key.DownArrow || event.text == Key.UpArrow)) {
+                root.scroll-page(event.text == Key.DownArrow ? 0.15 : -0.15);
+                return accept;
+            }
+            if (event.text == Key.Menu || (event.modifiers.shift && event.text == Key.F10)) {
+                root.open-selected-menu();
+                return accept;
             }
             if (event.text == Key.UpArrow) {
                 root.move-selection(-1);
@@ -5163,6 +5410,11 @@ export component AppWindow inherits Window {
                                             vertical-alignment: center;
                                             single-line: true;
                                             text <=> root.search_query;
+                                            changed has-focus => {
+                                                if (self.has-focus) {
+                                                    root.leave-dialogs();
+                                                }
+                                            }
                                             edited => {
                                                 root.search_highlight = -1;
                                                 root.search_changed(self.text);
@@ -5231,7 +5483,7 @@ export component AppWindow inherits Window {
                             width: 8px;
                             height: 8px;
                             border-radius: 4px;
-                            background: AppTheme.accent;
+                            background: AppTheme.accent-ink;
                         }
                         settings-touch := TouchArea {
                             mouse-cursor: pointer;
@@ -5239,28 +5491,63 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Quiet, and only while it lasts, so the app doesn't look stuck.
-                    if root.sync_trouble != "" && root.signed_in : Rectangle {
-                        width: trouble-text.preferred-width + 34px;
-                        height: 28px;
-                        border-radius: 14px;
-                        background: AppTheme.text.with-alpha(0.05);
-                        Rectangle {
-                            x: 13px;
-                            width: 6px;
-                            height: 6px;
-                            border-radius: 3px;
-                            background: AppTheme.warning;
-                        }
-                        trouble-text := Text {
-                            x: 25px;
-                            text: root.sync_trouble;
-                            color: AppTheme.secondary-text;
-                            font-size: 12px;
+                    // Its width never depends on what is in it, or the search box would move.
+                    trouble-room := Rectangle {
+                        horizontal-stretch: 1;
+                        // Room for the short words in a small window, without moving the search
+                        // box in one that has it anyway.
+                        min-width: max(0px, 94px - (root.window-room - 1100px) * 0.6);
+                        // Quiet, and only while it lasts, so the app doesn't look stuck.
+                        if (root.waits_for_spotify || root.sync_trouble != "") && root.signed_in : Rectangle {
+                            // The short words stand in when the full ones don't fit. Both are always
+                            // here: a text that picked its words by another's width would have
+                            // Slint measure one inside the other, which crashes it.
+                            property <bool> in-full: trouble-full.preferred-width + 46px <= trouble-room.width;
+                            x: 0px;
+                            width: min(parent.width - 8px, ceil((self.in-full ? trouble-full.preferred-width : trouble-short.preferred-width) / 1px) * 1px + 38px);
+                            height: 28px;
+                            border-radius: 14px;
+                            background: AppTheme.text.with-alpha(trouble-touch.has-hover && root.trouble-is-sign-in ? 0.09 : 0.05);
+                            animate background { duration: AppTheme.motion-duration; easing: ease-out; }
+                            Rectangle {
+                                x: 13px;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: AppTheme.warning;
+                            }
+                            trouble-full := Text {
+                                x: 25px;
+                                width: parent.width - 37px;
+                                height: parent.height;
+                                visible: parent.in-full;
+                                text: root.waits_for_spotify ? "Spotify isn't letting songs play" : root.sync_trouble;
+                                color: AppTheme.secondary-text;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            trouble-short := Text {
+                                x: 25px;
+                                width: parent.width - 37px;
+                                height: parent.height;
+                                visible: !parent.in-full;
+                                text: root.waits_for_spotify ? "Waiting to play" : root.sync_trouble_short;
+                                color: AppTheme.secondary-text;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            trouble-touch := TouchArea {
+                                mouse-cursor: root.trouble-is-sign-in ? pointer : default;
+                                clicked => {
+                                    if (root.trouble-is-sign-in) {
+                                        root.open-account-settings();
+                                    }
+                                }
+                            }
                         }
                     }
-
-                    Rectangle { horizontal-stretch: 1; }
 
                     if root.top-connect-shown : Rectangle {
                         width: 150px;
@@ -5368,7 +5655,11 @@ export component AppWindow inherits Window {
                                 opacity: root.library-words;
                                 icon: root.refresh_icon;
                                 icon-size: 14px;
-                                clicked => { root.refresh_library(); }
+                                icon-rotation: root.library-spin-angle;
+                                clicked => {
+                                    root.library-spins += 1;
+                                    root.refresh_library();
+                                }
                             }
                             // Stays at the column's edge as it moves, and ends up over the covers.
                             LibrarySizeButton {
@@ -5642,7 +5933,8 @@ export component AppWindow inherits Window {
                                     opacity: root.page-in;
                                     HorizontalLayout {
                                         padding-left: 24px;
-                                        padding-right: 18px;
+                                        // The last words end 24px in, whichever they are.
+                                        padding-right: root.year_open ? 14px : 18px;
                                         alignment: stretch;
                                         Text {
                                             text: root.year_open ? "Your year" : "Home";
@@ -5728,6 +6020,12 @@ export component AppWindow inherits Window {
                                     // Another year starts from its top.
                                     property <int> choice: root.year_choice;
                                     changed choice => { self.viewport-y = 0px; }
+                                    property <int> key-scrolls: root.key-scrolls;
+                                    changed key-scrolls => {
+                                        if (!root.show_settings) {
+                                            self.viewport-y = root.scrolled-by(self.viewport-y, self.height, self.viewport-height);
+                                        }
+                                    }
                                     viewport-width: self.width;
                                     // With room at the end for the player bar, which lies over the page.
                                     viewport-height: root.year_empty ? self.height : self.note-y + 40px + 96px;
@@ -5846,6 +6144,12 @@ export component AppWindow inherits Window {
 
                                 home-list := ListView {
                                     visible: !root.year_open;
+                                    property <int> key-scrolls: root.key-scrolls;
+                                    changed key-scrolls => {
+                                        if (!root.show_settings && !root.year_open) {
+                                            self.viewport-y = root.scrolled-by(self.viewport-y, self.visible-height, self.viewport-height);
+                                        }
+                                    }
                                     changed viewport-y => { self.viewport-y = round(self.viewport-y / 1phx) * 1phx; }
                                     vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -5940,8 +6244,8 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         if !section.tiles && section.cards.length > home-row.cols : Rectangle {
-                                            // 8px in from where the row is cut, as a card's picture sits 8px in.
-                                            x: home-row.left + root.home-span-shown - 8px - self.width;
+                                            // Its words end 24px in from the page's edge, as "Your year" above them does.
+                                            x: home-row.left + root.home-span-shown - 20px + root.home-right-shown - self.width;
                                             y: 16px;
                                             // Whole pixels, so the cached words are sharp at rest.
                                             width: ceil(show-all-label.preferred-width / 1phx) * 1phx + 8px;
@@ -5961,6 +6265,8 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             show-all-touch := TouchArea {
+                                                y: -4px;
+                                                height: 28px;
                                                 mouse-cursor: pointer;
                                                 clicked => {
                                                     root.toggle-home-section(si);
@@ -6132,15 +6438,27 @@ export component AppWindow inherits Window {
 
                                 if !root.year_open && root.home_sections.length == 0 && root.home_error != "" : VerticalLayout {
                                     alignment: center;
-                                    spacing: 12px;
+                                    // Clear of the player bar, so it sits in the middle of what is seen.
+                                    padding-bottom: 80px;
+                                    padding-left: 40px;
+                                    padding-right: 40px;
+                                    spacing: 6px;
                                     Text {
                                         text: root.home_error;
                                         color: AppTheme.text;
-                                        font-size: 14px;
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.home_error_detail;
+                                        color: AppTheme.subtle-text;
+                                        font-size: 13px;
                                         horizontal-alignment: center;
                                         wrap: word-wrap;
                                     }
                                     if !root.home_loading : HorizontalLayout {
+                                        padding-top: 10px;
                                         alignment: center;
                                         TextButton {
                                             text: "Try again";
@@ -6188,7 +6506,7 @@ export component AppWindow inherits Window {
                                         radius: 10px;
                                         drop-shadow-blur: 24px;
                                         drop-shadow-offset-y: 8px;
-                                        drop-shadow-color: #00000070;
+                                        drop-shadow-color: AppTheme.is-light ? #00000038 : #00000070;
                                     }
                                     if root.in-search : Rectangle {
                                         width: 120px;
@@ -6246,7 +6564,11 @@ export component AppWindow inherits Window {
                                         clicked(name) => { root.show-view-artist(name); }
                                     }
                                     Text {
-                                        text: root.track_view_loading ? "Loading…" : (root.track_view_trouble != "" ? "" : root.track_view_meta);
+                                        // The library knows how many songs a playlist has before they load, or when they don't.
+                                        property <string> known: !root.in-search && root.playlist_subtitles[root.selected_playlist_index] != "Playlist"
+                                            ? root.playlist_subtitles[root.selected_playlist_index] : "";
+                                        text: !root.track_view_loading && root.track_view_trouble == "" ? root.track_view_meta
+                                            : (self.known == "" && root.track_view_loading ? "Loading…" : self.known);
                                         color: AppTheme.secondary-text;
                                         font-size: 13px;
                                     }
@@ -6256,20 +6578,20 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // Toolbar. On search results, only a little room under the top bar.
+                        // Toolbar. On search results, the page's title, as Home and Settings have theirs.
                         Rectangle {
-                            height: root.search-page ? 50px : 56px;
+                            height: root.search-page ? 62px : 56px;
                             if root.search-page : Text {
-                                x: 26px;
-                                y: 10px + root.rise(root.page-in);
-                                width: parent.width - 52px;
-                                height: 28px;
+                                x: 24px;
+                                y: root.rise(root.page-in);
+                                width: parent.width - 48px;
+                                height: 62px;
                                 opacity: root.page-in;
                                 text: (root.artist_all ? "Songs for “" : "Results for “") + root.track_view_title + "”";
                                 color: AppTheme.text;
-                                font-size: 20px;
+                                font-size: 26px;
                                 font-weight: 700;
-                                letter-spacing: -0.2px;
+                                letter-spacing: -0.3px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
@@ -6287,6 +6609,7 @@ export component AppWindow inherits Window {
                                     // play. A playlist's Play goes by its link, so it stays.
                                     visible: root.selected_playlist_index > 0 || root.track_view_trouble == "";
                                     width: play-pill-label.preferred-width + 52px;
+                                    opacity: root.view-playable ? 1 : 0.45;
                                     property <length> pill-grow: play-pill.pressed ? -3px : 0px;
                                     animate pill-grow { duration: AppTheme.motion-spring; easing: ease-out; }
                                     Rectangle {
@@ -6314,7 +6637,8 @@ export component AppWindow inherits Window {
                                     }
                                     play-pill := TouchArea {
                                         height: 38px;
-                                        mouse-cursor: pointer;
+                                        enabled: root.view-playable;
+                                        mouse-cursor: self.enabled ? pointer : default;
                                         clicked => { root.play-view(); }
                                     }
                                 }
@@ -6510,7 +6834,7 @@ export component AppWindow inherits Window {
                                     height: root.artist-extras-height;
                                     opacity: root.page-in;
                                     if root.artist_songs_folded : Rectangle {
-                                        x: 10px;
+                                        x: 6px;
                                         y: 10px;
                                         width: ceil(songs-all-label.preferred-width / 1phx) * 1phx + 8px;
                                         height: 20px;
@@ -6525,6 +6849,8 @@ export component AppWindow inherits Window {
                                             animate color { duration: AppTheme.motion-duration; easing: ease-out; }
                                         }
                                         songs-all-touch := TouchArea {
+                                            y: -4px;
+                                            height: 28px;
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 root.page-enter();
@@ -6533,7 +6859,8 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if root.found_artists.length > 0 : Rectangle {
-                                        x: 0px;
+                                        // Its cards start where the page above them does.
+                                        x: -2px;
                                         y: root.artist-songs-foot;
                                         height: root.found-artists-height;
                                         Text {
@@ -6568,7 +6895,8 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if root.artist_albums.length > 0 : Rectangle {
-                                        x: 0px;
+                                        // Its cards start where the page above them does.
+                                        x: -2px;
                                         y: root.artist-songs-foot + root.found-artists-height;
                                         height: root.artist-albums-height;
                                         Text {
@@ -6598,6 +6926,8 @@ export component AppWindow inherits Window {
                                                 animate color { duration: AppTheme.motion-duration; easing: ease-out; }
                                             }
                                             albums-all-touch := TouchArea {
+                                                y: -4px;
+                                                height: 28px;
                                                 mouse-cursor: pointer;
                                                 clicked => { root.artist_albums_open = !root.artist_albums_open; }
                                             }
@@ -6621,7 +6951,8 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if root.artist_similar.length > 0 : Rectangle {
-                                        x: 0px;
+                                        // Its cards start where the page above them does.
+                                        x: -2px;
                                         y: root.artist-songs-foot + root.found-artists-height + root.artist-albums-height;
                                         height: root.home-card-cell + 112px;
                                         Text {
@@ -6686,14 +7017,7 @@ export component AppWindow inherits Window {
                                         keys.focus();
                                     }
                                     context(x, y) => {
-                                        root.track_context_list = 0;
-                                        root.track_context_index = row.source-index;
-                                        root.track_context_uri = row.uri;
-                                        root.track_context_title = row.title;
-                                        root.track_context_popup_x = min(x, root.width - 228px);
-                                        root.track_context_popup_y = y;
-                                        root.track_menu_opened(row.source-index);
-                                        track-menu.show();
+                                        root.open-track-menu(row, x, y);
                                     }
                                   }
                                   }
@@ -6855,7 +7179,7 @@ export component AppWindow inherits Window {
                                 // The shadow slides out from under the side that comes forward.
                                 drop-shadow-offset-x: -10px * stage.tilt-x;
                                 drop-shadow-offset-y: 18px - 8px * stage.tilt-y;
-                                drop-shadow-color: #00000070;
+                                drop-shadow-color: AppTheme.is-light ? #00000040 : #00000070;
                             }
                             if stage.show-tilt : Image {
                                 width: stage.tilt-canvas;
@@ -6932,7 +7256,8 @@ export component AppWindow inherits Window {
                             function open-afresh() {
                                 self.asks-client-id = root.client_id == "";
                                 // Signed out, the account is what needs doing first.
-                                root.settings-page = root.signed_in ? 0 : 4;
+                                root.settings-page = root.signed_in && !root.wants-account ? 0 : 4;
+                                root.wants-account = false;
                                 settings-scroll.viewport-y = 0px;
                             }
                             init => { self.open-afresh(); }
@@ -7048,6 +7373,12 @@ export component AppWindow inherits Window {
                                     viewport-width: self.visible-width;
                                     // Whole pixels, so the words stay sharp.
                                     changed viewport-y => { self.viewport-y = round(self.viewport-y / 1phx) * 1phx; }
+                                    property <int> key-scrolls: root.key-scrolls;
+                                    changed key-scrolls => {
+                                        if (root.show_settings) {
+                                            self.viewport-y = root.scrolled-by(self.viewport-y, self.visible-height, self.viewport-height);
+                                        }
+                                    }
 
                                     VerticalLayout {
                                         x: 0px;
@@ -7153,10 +7484,20 @@ export component AppWindow inherits Window {
                                             spacing: 20px;
 
                                             SettingsGroup {
+                                                SettingToggle {
+                                                    label: "Play music on " + root.this-computer;
+                                                    description: root.plays_here ? "Your other devices can send music here too."
+                                                        : "It's in no list of devices, not even in Spotify's own apps. Spotlight still shows and controls what plays elsewhere.";
+                                                    checked <=> root.plays_here;
+                                                    toggled => { root.save_settings(); }
+                                                }
+                                            }
+
+                                            if root.plays_here : SettingsGroup {
                                                 title: "Sound";
                                                 device-row := SettingRow {
                                                     label: "Output device";
-                                                    description: root.output_device_missing ? (root.is_mac ? "Not connected right now, so Spotlight is using the Mac's own choice." : root.is_linux ? "Not connected right now, so Spotlight is using the system default." : "Not connected right now, so Spotlight is using the Windows default.") : (root.is_mac ? "Where Spotlight plays, whatever the Mac is set to." : root.is_linux ? "Where Spotlight plays, whatever the system is set to." : "Where Spotlight plays, whatever Windows is set to.");
+                                                    description: root.output_device_missing ? (root.is_mac ? "Not connected right now, so Spotlight is using the Mac's own choice." : root.is_linux ? "Not connected right now, so Spotlight is using the system default." : "Not connected right now, so Spotlight is using the Windows default.") : (root.is_mac ? "Spotlight plays here, whatever the Mac uses." : root.is_linux ? "Spotlight plays here, whatever the system uses." : "Spotlight plays here, whatever Windows uses.");
                                                     control-width: 260px;
                                                     clickable: true;
                                                     clicked => {
@@ -7269,7 +7610,7 @@ export component AppWindow inherits Window {
                                                 }
                                             }
 
-                                            SettingsGroup {
+                                            if root.plays_here : SettingsGroup {
                                                 title: "Saved songs";
                                                 SettingSegments {
                                                     label: "Keep played songs";
@@ -7295,12 +7636,14 @@ export component AppWindow inherits Window {
                                                 }
                                             }
 
-                                            SettingsGroup {
+                                            if root.plays_here : SettingsGroup {
                                                 title: "Volume";
                                                 SettingToggle { label: "Remember volume"; description: "Start at the volume you last used."; checked <=> root.remember_volume; toggled => { root.save_settings(); } }
                                                 SettingSegments {
                                                     label: "Volume from other devices";
-                                                    description: "Spotlight follows only your other Spotlight apps, as far as it can tell.";
+                                                    description: root.volume_from == "Spotlight" ? "Only your other Spotlight apps change it, as far as Spotlight can tell."
+                                                        : root.volume_from == "None" ? "Only " + root.this-computer + " changes it."
+                                                        : "Any app signed in to your Spotify account can change it.";
                                                     options: ["Any app", "Spotlight", "No one"];
                                                     segment-width: 80px;
                                                     selected: root.volume_from == "Spotlight" ? 1 : (root.volume_from == "None" ? 2 : 0);
@@ -7314,8 +7657,8 @@ export component AppWindow inherits Window {
                                             SettingsGroup {
                                                 title: "What plays";
                                                 SettingToggle { label: "Keep playing the list"; description: "After the song you pick, carry on with the rest of the list."; checked <=> root.autoplay_similar; toggled => { root.save_settings(); } }
-                                                SettingToggle { label: "Autoplay"; description: "When your music runs out, carry on with songs like it."; checked <=> root.similar_songs; toggled => { root.save_settings(); } }
-                                                SettingToggle { label: "Resume when Spotlight opens"; description: "Picks up where you left off, even if another device is playing."; checked <=> root.resume_on_startup; toggled => { root.save_settings(); } }
+                                                if root.plays_here : SettingToggle { label: "Autoplay"; description: "When your music runs out, carry on with songs like it."; checked <=> root.similar_songs; toggled => { root.save_settings(); } }
+                                                if root.plays_here : SettingToggle { label: "Resume when Spotlight opens"; description: "Picks up where you left off, even if another device is playing."; checked <=> root.resume_on_startup; toggled => { root.save_settings(); } }
                                             }
                                         }
 
@@ -7377,7 +7720,7 @@ export component AppWindow inherits Window {
                                                                 { name: "Green", tint: #1ed760 },
                                                                 { name: "Blue", tint: #4e9cff },
                                                                 { name: "Purple", tint: #ab84ff },
-                                                                { name: "White", tint: AppTheme.is-light ? #18181b : #e6e6e6 },
+                                                                { name: "White", tint: AppTheme.is-light ? #181818 : #e6e6e6 },
                                                             ] : VerticalLayout {
                                                                 alignment: center;
                                                                 AccentSwatch {
@@ -7901,12 +8244,89 @@ export component AppWindow inherits Window {
                     cache-rendering-hint: AppTheme.can-cache && parent.fade > 0.01 && !root.sides-dragging && !root.np-held;
                     CacheAnchor { }
 
-                    if !root.has-track : VerticalLayout {
-                        alignment: center;
-                        spacing: 6px;
-                        padding: 32px;
-                        Text { text: "Nothing playing"; color: AppTheme.text; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
-                        Text { text: "Double-click a song to start."; color: AppTheme.subtle-text; font-size: 13px; horizontal-alignment: center; }
+                    // With no song there is nothing coming up, but what was played before is still
+                    // there to go back to.
+                    if !root.has-track : idle := Rectangle {
+                        property <length> head: 52px;
+                        property <bool> row-held: false;
+                        if !root.recent_shown : VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            padding: 32px;
+                            padding-bottom: 96px;
+                            Text { text: "Nothing playing"; color: AppTheme.text; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
+                            Text { text: "Double-click a song to start."; color: AppTheme.subtle-text; font-size: 13px; horizontal-alignment: center; }
+                        }
+                        idle-scroll := ScrollView {
+                            y: idle.head;
+                            height: max(0px, idle.height - idle.head);
+                            visible: root.recent_shown;
+                            changed viewport-y => { self.viewport-y = round(self.viewport-y / 1phx) * 1phx; }
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                            viewport-width: self.visible-width;
+                            VerticalLayout {
+                                x: 0px;
+                                width: idle-scroll.visible-width;
+                                alignment: start;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-bottom: 100px;
+                                spacing: 4px;
+                                if root.recent_shown && root.recent_titles.length == 0 : RecentNote { state: root.recent_state; }
+                                if root.recent_shown : QueueList {
+                                    titles: root.recent_titles;
+                                    artists: root.recent_artists;
+                                    images: root.recent_images;
+                                    editable: false;
+                                    viewport-y: idle-scroll.viewport-y;
+                                    view-top: idle.head;
+                                    visible-height: idle-scroll.visible-height;
+                                    content-height: idle-scroll.viewport-height;
+                                    busy <=> idle.row-held;
+                                    advances: 0;
+                                    sliding: false;
+                                    scroll-to(y) => { idle-scroll.viewport-y = y; }
+                                    play(index) => { root.play_recent_item(index); }
+                                    context(index, x, y) => { root.open-side-menu(2, index, x, y); }
+                                }
+                                if root.recent_shown && root.recent_has_more : ShowMore {
+                                    clicked => {
+                                        root.recent_limit += 20;
+                                        root.recent_more_wanted();
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            x: 16px;
+                            y: 16px;
+                            width: parent.width - 32px;
+                            height: 28px;
+                            alignment: start;
+                            ListTab {
+                                text: "Next up";
+                                icon: Glyphs.queue;
+                                chosen: !root.recent_shown;
+                                clicked => { root.recent_shown = false; }
+                            }
+                            ListTab {
+                                text: "Recently played";
+                                icon: Glyphs.clock;
+                                chosen: root.recent_shown;
+                                clicked => { root.recent_shown = true; }
+                            }
+                        }
+                        OverlayScrollBar {
+                            x: parent.width - self.width;
+                            y: idle.head;
+                            height: max(0px, parent.height - idle.head);
+                            visible: root.recent_shown;
+                            viewport-y: idle-scroll.viewport-y;
+                            viewport-height: idle-scroll.viewport-height;
+                            visible-height: idle-scroll.visible-height;
+                            scroll-to(y) => { idle-scroll.viewport-y = y; }
+                        }
                     }
 
                     if root.has-track : np := Rectangle {
@@ -8092,13 +8512,7 @@ export component AppWindow inherits Window {
                                     remove(index) => { root.remove_queue_item(index); }
                                     reorder(from, to) => { root.move_queue_item(from, to); }
                                 }
-                                if root.recent_shown && root.recent_titles.length == 0 : Text {
-                                    height: 40px;
-                                    text: "Songs you play show up here.";
-                                    color: AppTheme.subtle-text;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                }
+                                if root.recent_shown && root.recent_titles.length == 0 : RecentNote { state: root.recent_state; }
                                 if root.recent_shown : QueueList {
                                     titles: root.recent_titles;
                                     artists: root.recent_artists;
@@ -8116,26 +8530,10 @@ export component AppWindow inherits Window {
                                     context(index, x, y) => { root.open-side-menu(2, index, x, y); }
                                 }
                                 // Twenty more songs. Quiet words, like Clear.
-                                if root.recent_shown && root.recent_has_more : Rectangle {
-                                    height: 36px;
-                                    all-label := Text {
-                                        x: 12px;
-                                        width: self.preferred-width;
-                                        text: "Show more";
-                                        color: all-touch.has-hover ? AppTheme.text : AppTheme.subtle-text;
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        vertical-alignment: center;
-                                        animate color { duration: AppTheme.motion-duration; easing: ease-out; }
-                                    }
-                                    all-touch := TouchArea {
-                                        x: 0px;
-                                        width: all-label.preferred-width + 24px;
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            root.recent_limit += 20;
-                                            root.recent_more_wanted();
-                                        }
+                                if root.recent_shown && root.recent_has_more : ShowMore {
+                                    clicked => {
+                                        root.recent_limit += 20;
+                                        root.recent_more_wanted();
                                     }
                                 }
                             }
@@ -8165,7 +8563,7 @@ export component AppWindow inherits Window {
                                     radius: 12px - 4px * np.fold;
                                     drop-shadow-blur: 30px - 22px * np.fold;
                                     drop-shadow-offset-y: 10px - 8px * np.fold;
-                                    drop-shadow-color: Colors.black.with-alpha(0.5 - 0.32 * np.fold);
+                                    drop-shadow-color: Colors.black.with-alpha((AppTheme.is-light ? 0.52 : 1) * (0.5 - 0.32 * np.fold));
                                 }
                                 np-art := TouchArea {
                                     mouse-cursor: pointer;
@@ -8233,6 +8631,8 @@ export component AppWindow inherits Window {
                                     animate color { duration: AppTheme.motion-duration; easing: ease-out; }
                                 }
                                 np-from-touch := TouchArea {
+                                    y: -5px;
+                                    height: parent.height + 10px;
                                     mouse-cursor: root.playing_from_index >= 0 ? pointer : default;
                                     clicked => {
                                         if (root.playing_from_index >= 0) {
@@ -8434,6 +8834,17 @@ export component AppWindow inherits Window {
                                 root.activate_device(index);
                             }
                         }
+                        if !root.plays_here && root.device_titles.length > 0 : VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 6px;
+                            Text {
+                                text: "Music doesn't play on " + root.this-computer + ", so it isn't listed. You can change that in Settings, under Playback.";
+                                color: AppTheme.subtle-text;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
                         Rectangle { vertical-stretch: 1; }
                     }
                     }
@@ -8493,7 +8904,7 @@ export component AppWindow inherits Window {
             property <length> mid-x: floor((self.inner-w - self.mid-w) / 2px) * 1px;
             // What each side group may take before it meets the middle one.
             property <length> side-room: self.mid-x - 10px;
-            property <length> left-w: self.centre ? self.start-w : min(ceil(left-row.preferred-width / 1px) * 1px, self.islands ? min(320px, self.side-room) : self.side-room);
+            property <length> left-w: self.centre ? self.start-w : min(ceil(left-row.preferred-width / 1px) * 1px, self.islands ? min(340px, self.side-room) : self.side-room);
             property <length> right-w: ceil(right-row.preferred-width / 1px) * 1px;
             // The song's display, in the middle layout. An island is the display itself.
             property <length> display-h: self.islands ? self.height : 52px;
@@ -8563,9 +8974,18 @@ export component AppWindow inherits Window {
                 Rectangle {
                     width: 44px;
                     CrossfadeArt {
+                        visible: root.has-track;
                         source: root.album_art;
                         artwork-size: 44px;
                         radius: player-bar.docked ? 6px : 8px;
+                    }
+                    if !root.has-track : EmptyCover {
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
+                        width: 44px;
+                        height: 44px;
+                        border-radius: player-bar.docked ? 6px : 8px;
+                        icon: root.playlist_icon;
                     }
                     art-touch := TouchArea {
                         mouse-cursor: root.has-track ? pointer : default;
@@ -8589,7 +9009,7 @@ export component AppWindow inherits Window {
                         bar-title := Text {
                             width: parent.width;
                             text: root.track_title;
-                            color: AppTheme.text;
+                            color: root.has-track && !root.song-is-old ? AppTheme.text : AppTheme.secondary-text;
                             font-size: 14px;
                             font-weight: 600;
                             overflow: elide;
@@ -8599,7 +9019,8 @@ export component AppWindow inherits Window {
                             clicked => { if (root.track_album != "") { root.show-album(); } }
                         }
                     }
-                    ArtistLinks { names: root.track_artists; size: 12px; fades: false; clicked(name) => { root.show-artist(name); } }
+                    if root.has-track && !root.song-is-old : ArtistLinks { names: root.track_artists; size: 12px; fades: false; clicked(name) => { root.show-artist(name); } }
+                    if root.song-is-old : LastSeen { device: root.playing_device_name; }
                 }
 
                 if root.has-track : HorizontalLayout {
@@ -8687,9 +9108,14 @@ export component AppWindow inherits Window {
                     width: 40px;
                     height: 40px;
                     CrossfadeArt {
+                        visible: root.has-track;
                         source: root.album_art;
                         artwork-size: 40px;
                         radius: 6px;
+                    }
+                    if !root.has-track : EmptyCover {
+                        border-radius: 6px;
+                        icon: root.playlist_icon;
                     }
                     TouchArea {
                         mouse-cursor: root.has-track ? pointer : default;
@@ -8716,7 +9142,7 @@ export component AppWindow inherits Window {
                             display-title := Text {
                                 width: parent.width;
                                 text: root.track_title;
-                                color: AppTheme.text;
+                                color: root.has-track && !root.song-is-old ? AppTheme.text : AppTheme.secondary-text;
                                 font-size: 14px;
                                 font-weight: 600;
                                 horizontal-alignment: center;
@@ -8730,7 +9156,8 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         alignment: center;
-                        ArtistLinks { names: root.track_artists; size: 12px; fades: false; clicked(name) => { root.show-artist(name); } }
+                        if root.has-track && !root.song-is-old : ArtistLinks { names: root.track_artists; size: 12px; fades: false; clicked(name) => { root.show-artist(name); } }
+                        if root.song-is-old : LastSeen { device: root.playing_device_name; }
                     }
                 }
 
@@ -8881,7 +9308,7 @@ export component AppWindow inherits Window {
                     width: parent.width * player-bar.played;
                     height: parent.height;
                     border-radius: parent.border-radius;
-                    background: seek.hovering ? AppTheme.accent : AppTheme.text.with-alpha(0.9);
+                    background: seek.hovering ? AppTheme.accent-ink : AppTheme.text.with-alpha(root.song-is-old ? 0.4 : 0.9);
                     animate background { duration: AppTheme.motion-duration; easing: ease-out; }
                 }
             }
@@ -9015,27 +9442,23 @@ export component AppWindow inherits Window {
 
                         // Makes one with the song already in it.
                         Rectangle {
-                            height: 56px;
+                            height: 54px;
                             Rectangle {
                                 x: 8px;
                                 width: parent.width - 16px;
-                                GlassHover { lit: new-pick-touch.has-hover; }
+                                GlassHover { radius: 12px; lit: new-pick-touch.has-hover || root.picker_cursor < 0; }
                                 new-pick-touch := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => {
-                                        let song = root.picker_uri;
-                                        root.close-picker();
-                                        root.open-new-playlist(song);
-                                    }
+                                    clicked => { root.pick-new-playlist(); }
                                 }
                                 HorizontalLayout {
-                                    padding-left: 8px;
+                                    padding-left: 6px;
                                     spacing: 12px;
                                     Rectangle {
-                                        width: 44px;
+                                        width: 40px;
                                         Rectangle {
-                                            width: 42px;
-                                            height: 42px;
+                                            width: 40px;
+                                            height: 40px;
                                             border-radius: 6px;
                                             background: AppTheme.text.transparentize(0.92);
                                             Image { width: 18px; height: 18px; source: root.plus_icon; colorize: AppTheme.text; image-fit: contain; }
@@ -9290,7 +9713,7 @@ export component AppWindow inherits Window {
                                         width: 7px;
                                         height: 7px;
                                         border-radius: 3.5px;
-                                        background: AppTheme.accent;
+                                        background: AppTheme.accent-ink;
                                     }
                                 }
                                 VerticalLayout {
@@ -9440,7 +9863,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: start;
                                     padding-top: 2px;
-                                    if root.connect-busy : WaitingDots { }
+                                    if root.connect-busy : WaitingDots { paused: root.window_hidden; }
                                     if root.signed_in && !root.connect-busy : Path {
                                         width: 16px;
                                         height: 14px;
@@ -9448,7 +9871,7 @@ export component AppWindow inherits Window {
                                         viewbox-height: 14;
                                         commands: "M2 7.5 L6 11.5 L14 2.5";
                                         fill: transparent;
-                                        stroke: AppTheme.accent;
+                                        stroke: AppTheme.accent-ink;
                                         stroke-width: 2px;
                                     }
                                     if root.connect_stage == "failed" && !root.signed_in : Rectangle {
@@ -9486,7 +9909,7 @@ export component AppWindow inherits Window {
                                         LinkText {
                                             text: root.connect_stage == "player" ? "Skip for now" : "Start over";
                                             size: 12px;
-                                            tint: AppTheme.accent;
+                                            tint: AppTheme.accent-ink;
                                             clicked => { root.cancel_sign_in(); }
                                         }
                                     }
@@ -9555,7 +9978,7 @@ export component AppWindow inherits Window {
                                         { name: "Green", tint: #1ed760 },
                                         { name: "Blue", tint: #4e9cff },
                                         { name: "Purple", tint: #ab84ff },
-                                        { name: "White", tint: AppTheme.is-light ? #18181b : #e6e6e6 },
+                                        { name: "White", tint: AppTheme.is-light ? #181818 : #e6e6e6 },
                                     ] : VerticalLayout {
                                         alignment: center;
                                         AccentSwatch {
@@ -9668,11 +10091,20 @@ export component AppWindow inherits Window {
         }
 
         CrossfadeArt {
+            visible: root.has-track;
             x: 12px * mini.ms;
             y: 12px * mini.ms;
             source: root.album_art;
             artwork-size: 88px * mini.ms;
             radius: 8px * mini.ms;
+        }
+        if !root.has-track : EmptyCover {
+            x: 12px * mini.ms;
+            y: 12px * mini.ms;
+            width: 88px * mini.ms;
+            height: 88px * mini.ms;
+            border-radius: 8px * mini.ms;
+            icon: root.playlist_icon;
         }
 
         Text {
@@ -9680,17 +10112,27 @@ export component AppWindow inherits Window {
             y: 17px * mini.ms;
             width: parent.width - (112px + 104px) * mini.ms;
             text: root.track_title;
-            color: AppTheme.text;
+            color: root.song-is-old ? AppTheme.secondary-text : AppTheme.text;
             font-size: 14px * mini.ms;
             font-weight: 600;
             overflow: elide;
         }
+        if root.song-is-old : LastSeen {
+            x: 112px * mini.ms;
+            y: 37px * mini.ms;
+            width: parent.width - (112px + 16px) * mini.ms;
+            device: root.playing_device_name;
+            size: 12px * mini.ms;
+        }
         ArtistLinks {
+            visible: !root.song-is-old;
             x: 112px * mini.ms;
             y: 37px * mini.ms;
             width: parent.width - (112px + 16px) * mini.ms;
             names: root.track_artists;
             size: 12px * mini.ms;
+            // This window keeps more of the album's colour, all the way down.
+            page: AppTheme.flat ? AppTheme.window-bg : AppTheme.ambient.mix(AppTheme.window-bg, 0.45);
         }
 
         IconButton {
@@ -9788,7 +10230,7 @@ export component AppWindow inherits Window {
                 x: 0px;
                 width: parent.width * max(0.0, min(1.0, mini-seek.display-value * 1.0 / max(1, root.progress_max_ms)));
                 height: parent.height;
-                background: mini-seek.hovering ? AppTheme.accent : AppTheme.text.transparentize(0.25);
+                background: mini-seek.hovering ? AppTheme.accent-ink : AppTheme.text.transparentize(root.song-is-old ? 0.6 : 0.25);
                 animate background { duration: AppTheme.motion-duration; easing: ease-out; }
             }
         }
@@ -9941,13 +10383,27 @@ export component AppWindow inherits Window {
             : root.height - 88px - self.height - (root.toast_visible ? 12px : 0px);
         animate y { duration: AppTheme.motion-spring; easing: ease-out; }
         property <length> action-width: root.toast_action == "" ? 0px : ceil(toast-action-label.preferred-width / 1phx) * 1phx + 26px;
-        width: min(toast-label.preferred-width + 36px + self.action-width, root.width - 80px);
-        height: 36px;
-        border-radius: 18px;
-        // A deeper red than the theme's, so the small white words read on it.
-        background: root.toast_error ? #c93338 : AppTheme.text;
-        drop-shadow-blur: 16px;
-        drop-shadow-color: #00000080;
+        // Something that went wrong has a small red mark before its words.
+        property <length> mark-width: root.toast_error ? 16px : 0px;
+        width: min(toast-label.preferred-width + 36px + self.mark-width + self.action-width, root.width - 80px);
+        height: 40px;
+        border-radius: 12px;
+        // The page's own colour, as the menus are.
+        background: AppTheme.page-at(self.y / AppTheme.page-height);
+        drop-shadow-blur: 20px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: AppTheme.is-light ? #00000030 : #00000080;
+        GlassPane {
+            radius: 12px;
+            strength: AppTheme.is-light ? 0.8 : 1.6;
+        }
+        if root.toast_error : Rectangle {
+            x: 18px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: AppTheme.danger;
+        }
         toast-action-touch := TouchArea {
             x: parent.width - parent.action-width - 4px;
             width: parent.action-width;
@@ -9956,22 +10412,21 @@ export component AppWindow inherits Window {
             clicked => { root.toast_acted(); }
             toast-action-label := Text {
                 text: root.toast_action;
-                color: AppTheme.window-bg;
-                opacity: toast-action-touch.has-hover ? 1 : 0.72;
+                color: toast-action-touch.has-hover ? AppTheme.text : AppTheme.secondary-text;
                 font-size: 13px;
                 font-weight: 700;
                 horizontal-alignment: center;
                 vertical-alignment: center;
-                animate opacity { duration: AppTheme.motion-duration; easing: ease-out; }
+                animate color { duration: AppTheme.motion-duration; easing: ease-out; }
             }
         }
         toast-label := Text {
-            x: 18px;
-            width: parent.width - 36px - parent.action-width;
+            x: 18px + parent.mark-width;
+            width: parent.width - 36px - parent.mark-width - parent.action-width;
             text: root.toast_text;
-            color: root.toast_error ? #ffffff : AppTheme.window-bg;
+            color: AppTheme.text;
             font-size: 13px;
-            font-weight: 600;
+            font-weight: 500;
             horizontal-alignment: center;
             overflow: elide;
         }

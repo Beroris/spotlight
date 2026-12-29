@@ -85,23 +85,35 @@ fn pack(log: &Log) -> Result<Vec<u8>> {
     Ok(packed.finish()?)
 }
 
-/// A missing file is an empty log. One that can't be read is moved aside rather than written
-/// over, as it may hold years.
-fn read(path: &Path) -> Log {
-    let Ok(bytes) = fs::read(path) else { return Log::default() };
-    match unpack(&bytes) {
-        Some(log) => log,
-        None => {
-            let aside = beside(path, ".damaged");
-            let moved = fs::rename(path, &aside).is_ok();
-            crate::file_log(&format!(
-                "The listening log {} couldn't be read{}. Counting starts again.",
-                path.display(),
-                if moved { format!(", so it was moved to {}", aside.display()) } else { String::new() }
-            ));
-            Log::default()
-        }
+/// A missing file is an empty log. One that can't be made sense of is moved aside rather than
+/// written over, as it may hold years, and the copy from up to a day before takes its place.
+/// One that can't be opened just now, as while a virus scanner has it, is an error: taken as
+/// empty, it would be written over with next to nothing.
+fn read(path: &Path) -> Result<Log> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Log::default()),
+        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+    };
+    if let Some(log) = unpack(&bytes) {
+        return Ok(log);
     }
+    // Copied rather than moved, and the copy put in its place in one go: whatever goes wrong
+    // on the way, the damaged one is still there to come back to, never no log at all.
+    let aside = beside(path, ".damaged");
+    fs::copy(path, &aside).with_context(|| format!("setting the damaged {} aside", path.display()))?;
+    let copy = fs::read(beside(path, ".bak")).ok().and_then(|bytes| unpack(&bytes));
+    match &copy {
+        Some(log) => put(path, log)?,
+        None => fs::remove_file(path).with_context(|| format!("taking the damaged {} away", path.display()))?,
+    }
+    crate::file_log(&format!(
+        "The listening log {} couldn't be read, so it was set aside as {}. {}",
+        path.display(),
+        aside.display(),
+        if copy.is_some() { "The last copy of it is used instead." } else { "Counting starts again." }
+    ));
+    Ok(copy.unwrap_or_default())
 }
 
 fn write(path: &Path, log: &Log) -> Result<()> {
@@ -109,10 +121,19 @@ fn write(path: &Path, log: &Log) -> Result<()> {
     let copy = beside(path, ".bak");
     let copy_age = fs::metadata(&copy).and_then(|data| data.modified()).ok().and_then(|at| SystemTime::now().duration_since(at).ok());
     if path.exists() && copy_age.is_none_or(|age| age > Duration::from_secs(24 * 3600)) {
-        let _ = fs::copy(path, &copy);
+        // Copied beside it first, so a copy cut short doesn't replace a good one.
+        let next = beside(path, ".bak.partial");
+        if fs::copy(path, &next).is_ok() {
+            let _ = fs::rename(&next, &copy);
+        }
     }
+    put(path, log)
+}
+
+/// Puts the log in its file in one go.
+fn put(path: &Path, log: &Log) -> Result<()> {
     let partial = beside(path, ".partial");
-    fs::write(&partial, pack(log)?)?;
+    config::write_durably(&partial, &pack(log)?)?;
     fs::rename(&partial, path).context("replacing the listening log")?;
     Ok(())
 }
@@ -364,10 +385,10 @@ fn claim(account: &str) -> Result<()> {
         return Ok(());
     }
     let own = path(Some(account))?;
-    let mut log = read(&own);
-    log.take_in(read(&unclaimed));
+    let mut log = read(&own)?;
+    log.take_in(read(&unclaimed)?);
     write(&own, &log)?;
-    // Gone already if it couldn't be read, which moved it aside.
+    // Gone already if it was damaged, which moved it aside.
     let _ = fs::remove_file(unclaimed);
     Ok(())
 }
@@ -399,7 +420,7 @@ pub fn load(account: Option<&str>, own_device: Option<&str>) -> Log {
     if let Some(account) = account {
         let _ = claim(account);
     }
-    let mut log = path(account).map(|path| read(&path)).unwrap_or_default();
+    let mut log = path(account).and_then(|path| read(&path)).unwrap_or_default();
     let everywhere = account.and_then(|account| hub_copy(account).ok()).and_then(|path| fs::read(path).ok()).and_then(|bytes| unpack(&bytes));
     if let Some(mut everywhere) = everywhere {
         let here: Vec<(i64, u32)> = log.plays.iter().map(|play| (play.0, play.2)).collect();
@@ -422,7 +443,8 @@ pub fn packed(account: &str) -> Result<Vec<u8>> {
     let _ = claim(account);
     match fs::read(path(Some(account))?) {
         Ok(bytes) => Ok(bytes),
-        Err(_) => pack(&Log::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => pack(&Log::default()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -464,7 +486,7 @@ pub fn record(heard: &[Heard]) -> Result<()> {
             let _ = claim(account);
         }
         let path = path(account.as_deref())?;
-        let mut log = read(&path);
+        let mut log = read(&path)?;
         for play in heard.iter().filter(|play| &play.account == account) {
             log.hear(play);
         }
@@ -664,25 +686,34 @@ mod tests {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join("listening.json.gz");
-        assert_eq!(read(&path), Log::default());
+        assert_eq!(read(&path).unwrap(), Log::default());
 
         let mut log = Log::default();
         log.hear(&heard(&song("a", "A", &["One"], "First"), 10, 30));
         write(&path, &log).unwrap();
-        assert_eq!(read(&path), log);
+        assert_eq!(read(&path).unwrap(), log);
         // Gzipped: no song name in the clear.
         assert!(!fs::read(&path).unwrap().windows(5).any(|window| window == b"First"));
 
         // A second write keeps the first as the copy.
         log.hear(&heard(&song("b", "B", &["Two"], "Second"), 50, 30));
         write(&path, &log).unwrap();
-        assert_eq!(read(&beside(&path, ".bak")).plays.len(), 1);
-        assert_eq!(read(&path).plays.len(), 2);
+        assert_eq!(read(&beside(&path, ".bak")).unwrap().plays.len(), 1);
+        assert_eq!(read(&path).unwrap().plays.len(), 2);
 
         fs::write(&path, b"not a log").unwrap();
-        assert_eq!(read(&path), Log::default());
-        assert!(!path.exists());
+        assert_eq!(read(&path).unwrap().plays.len(), 1, "the copy from before");
         assert_eq!(fs::read(beside(&path, ".damaged")).unwrap(), b"not a log");
+        assert_eq!(read(&path).unwrap().plays.len(), 1, "and it stays, for the next song to be added to");
+        // Without a copy it starts again, and the damaged one is kept.
+        fs::remove_file(beside(&path, ".bak")).unwrap();
+        fs::write(&path, b"nor this").unwrap();
+        assert_eq!(read(&path).unwrap(), Log::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read(beside(&path, ".damaged")).unwrap(), b"nor this");
+        // One that is there but can't be opened isn't an empty log.
+        fs::create_dir(&path).unwrap();
+        assert!(read(&path).is_err());
         let _ = fs::remove_dir_all(&folder);
     }
 

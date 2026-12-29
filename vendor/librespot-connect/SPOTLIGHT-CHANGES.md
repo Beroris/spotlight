@@ -258,6 +258,12 @@ Now:
     comes up and skips to it.
   - `list_ended_by_hand`: the list was ended that way at some time. Songs put back after
     that are followed by songs like the last of them, not like the list.
+  - `stays_ended` and `stay_on`: once the music has run out in such a list, the player stays
+    on the last song with nothing coming up. A list that runs out by itself goes back to its
+    first song with the rest behind it, and that put back every song taken off. `handle_stop`,
+    `handle_next` and `handle_prev` in `src/spirc.rs` go by them. Such a list doesn't come round
+    again with repeat on either (`fill_up_next_tracks`), until shuffle or repeat is pressed,
+    which puts its songs back (`the_list_may_be_back` in `src/state/handle.rs`).
   - Its tests are in the same file.
 - `src/state.rs`: `ConnectConfig::similar_songs`, the app's own setting, and the fields
   the above keeps (`more_similar_songs_at`, `ended_by_hand`, `list_ended_by_hand`,
@@ -352,3 +358,177 @@ All are marked with a `Spotlight:` comment. Not changed: the account's Autoplay 
 still read and its changes still noted, but nothing goes by them any more.
 
 Run its tests with `cargo test -p librespot-connect similar`.
+
+## The app hears from the player what it has on
+
+The app asked Spotify's web service what plays and what comes up, also while this very player
+had the music. That used up the number of requests Spotify allows in a day, and Next up went
+empty when it ran out.
+
+- `src/state/on_here.rs` (new): `OnHere` is the song, its list, what comes up without the
+  hidden rows, shuffle and repeat. `ConnectState::on_here` reads it.
+- `src/spirc.rs`:
+  - `Spirc::on_here` is a watch channel with the latest of it, sent whenever it changed
+    (`say_what_is_on_here`): after each thing the player deals with, and before Spotify is
+    told. `None` while another device has the music.
+  - `Spirc::skip_to` (`SpircCommand::SkipTo`) plays a song that is coming up, passing over
+    the ones before it. The list, its shuffle and its repeat stay as they are.
+  - `changes_told` and `note_change` count the times Spotify said that something changed on
+    any device, so the app asks after that and not every few seconds.
+- `src/state/tracks.rs`: `next_track_to` takes which of them it is, for a song that is coming
+  up more than once. `repeats_from_now_on` is for repeat turned on or off during a queued song.
+- `src/state/handle.rs`: `handle_set_repeat_context` failed during a queued song, with repeat
+  noted as on but nothing coming round again. What follows the list is now worked out anew.
+  Asked for what it already is, it changes nothing. `handle_shuffle` failed the same way when
+  shuffle was turned off, with the shuffled songs still coming up. `goes_on_in_order`
+  (`tracks.rs`) now goes on after the last song of the list that played, which `shuffle`
+  (`options.rs`) keeps for it. A queued song that is also in the list no longer moves the
+  place in the list for either.
+
+Run its tests with `cargo test -p librespot-connect on_here`.
+
+## A list that couldn't be loaded is tried again
+
+`src/context_resolver.rs`: a list Spotify didn't send is left alone for an hour. The time since
+was worked out backwards, which always gives none, so it was left alone until Spotlight closed.
+
+## A song can be moved in as soon as it has begun
+
+`src/spirc.rs`: `handle_seek` leaves out a place past the end of the song, and measured it
+against the length of the song before until the player had said how long the new one is. The
+move was dropped. `length_is_known` says whether it has.
+
+## A song Spotify won't hand over isn't skipped
+
+The player tells a song that can't play (`Unavailable`) from one Spotify won't hand over just now
+(`Refused`, see librespot-playback's notes). On `Refused`, `src/spirc.rs` doesn't mark the song and
+doesn't move on. The song stands where it was to start (`waiting_at`): loading while the player
+tries again by itself, else paused. Word of a press that isn't the last one is passed over: the
+player still has to answer that one. Every press of play and pause is passed on to the player, also
+one this side takes for made already, as it may be behind. On a song that waits, play tries at once.
+
+## Pause and play in quick succession
+
+The player's word of a pause could arrive after play had been pressed again. It was believed over
+the press, and the player's next word, that it plays, was passed over. The music then played while
+this device said it was paused, so a pause did nothing. `Playing` is now believed after `Paused`
+too: the player says both in the order they happened.
+
+## A song put in front of Next up is the queued one
+
+`set_upcoming` goes by which songs are in the rows. When a song was put in front that was coming up
+already, it took the list's own for the new one, and the one left in its place for a song queued
+by hand. Moved to another device, that one came next, so it was heard twice, and it stayed when
+other music was started. One song in front of the rows as they were is now taken for the new one.
+
+## A shuffled playlist keeps its order on another device
+
+A handover names a playlist, and the device taking over asked Spotify for it and shuffled it
+again, so every move changed what came next and what had been played. A plain list of songs
+kept its order already.
+
+Now the order comes along, from the other device's last report or from the handover:
+
+- `src/state/options.rs`: `shuffle` puts the number it shuffled by, and the song it began with,
+  in the device's own report (`context_metadata`). The same list shuffled by the same number
+  comes out the same.
+- `src/state/handed_over.rs`: `HandedOver` keeps that number (`dealt`), and `HandedOver::reported`
+  prefers the report, as a handover can hold a shuffled playlist as it's written.
+  `carry_on_in_order_of` puts the playlist's songs in the order they had once Spotify has sent
+  them: the reported ones around the song playing, the rest as they were dealt. A device
+  without this fix sends no number. The songs in its report, up to 80 to come, keep their order.
+- `src/state/transfer.rs`: `deal_as` takes over the number before the list is there, and says it
+  from then on, so music moved on at once still keeps its order on the next device.
+  `leave_out_the_queue_of`: music handed to the device that has it had every queued song twice.
+- `src/shuffle_vec.rs`: `put_in_order`.
+- `src/spirc.rs`: `put_in_the_order_it_had`, once the playlist has come. Nothing is waited for or
+  asked for beyond what a handover did already. A device that still waits for the playlist has no
+  songs to come, which doesn't mean the list has ended (`HandedOver::whole`). It keeps what it
+  was told when the same music is handed to it once more (`HandedOver::to_put_in_order_by`).
+- `finish_transfer` (`src/state/transfer.rs`): a queued song playing was put down as a song of the
+  playlist when that one is shuffled.
+
+A song that isn't in the playlist any more, or a playlist that has changed, leaves the order as
+Spotify and the shuffle give it for what can't be placed.
+
+Run its tests with `cargo test -p librespot-connect handed_over`.
+
+## Late word of the device before
+
+A playlist was started on the PC and the iPhone picked 0.3 s later. The iPhone took the music and
+stopped 0.07 s after that, and nothing played on either (27 December 2026, both logs). A device
+reports that it has the music 0.2 s after it was asked to play. Until then Spotify says that the
+music is on the device before, and the iPhone heard so just after it began: it took that for the PC
+having taken the music back.
+
+In `src/spirc.rs`:
+
+- `MusicHere`: whether Spotify has been told that the music is here, and Spotify's own time as it
+  was. It starts anew with each music this device is given. `handle_cluster_update` passes over
+  word of another device from before that. Once the first report has gone out, or couldn't, word
+  without a time and all later word is believed as before. If Spotify's answer to the report still
+  names another device after such word, that was right, and the music stops here (`is_told`).
+- `Spirc::let_go`: stops the music here and says when Spotify has been told everything about it.
+  Spotlight waits for that before it asks another device to play, which helps devices without
+  the above. A list still being asked for, for music started just before, isn't waited for
+  (`SpircTask::load`).
+- `tell_of_the_player`: what the player still has to say once the music has left isn't reported.
+- A device asked for music it couldn't get stayed the active one, unknown to Spotify, and said how
+  the music stopped as it left. That took the music from the device that had it. Asked through
+  Spotify, to play or to take over the music, it now leaves at once, and it says nothing of music
+  that never began (`nothing_began`, `MusicHere::is_known`, `leave`). Music that did begin stays
+  when Spotify can't be told of it.
+
+`src/spirc/two_devices.rs` has two players and a stand-in for Spotify (`StandIn` in `src/state.rs`,
+only in tests), and hands them the messages in the order of the logs.
+
+Run its tests with `cargo test -p librespot-connect two_devices`.
+
+## What the other devices play
+
+Spotify sends every connected player a message (`Cluster`) whenever something changes on any of the
+account's devices: which one has the music, its song, position, songs to come, shuffle and repeat,
+and all devices with their volume. The player only used the part about itself. Spotlight asked
+Spotify's web service for the rest, which allows only so many requests in a day; after that the
+player bar showed a song the iPhone had long finished (27 December 2026).
+
+- `src/state/heard.rs`: `Heard` is that message in the words the app needs. The position is worked
+  out for the moment it was heard, from Spotify's own time. Only devices music can be played on are
+  listed, and always the one that has it.
+- `Spirc::heard` in `src/spirc.rs`: the last one, for the app to follow. It is brought up to date
+  before `changes_told` counts, by each message and by Spotify's answer when the player connects.
+- Word from before the music began here (`MusicHere`) changes only the list of devices
+  (`Heard::take`). When the music comes here or leaves, `say_what_is_on_here` says so at once, but
+  only at that moment: on its way out this player is still the active one, and would otherwise wipe
+  out the name of the device Spotify just said has the music.
+
+- `Spirc::look_again` asks for it, for when word should have come and didn't: the song another device
+  plays is over and nothing was heard of the next one. The player says again that it is there, as it
+  does when it connects, and Spotify answers with what all devices play. That isn't one of the web
+  service's requests. It does nothing while the music is here.
+
+Run its tests with `cargo test -p librespot-connect heard`.
+
+## A device that only listens, and laptops
+
+A laptop may run Spotlight only to show and control what plays elsewhere, yet every list of devices
+offered it as a place to play (28 December 2026).
+
+- `ConnectConfig::takes_music` (default: true) in `src/state.rs`. Off, the player still connects
+  and hears what the other devices play (`Spirc::heard`), but it registers as hidden, not
+  controllable and unable to play, so neither Spotify's apps nor its web service list it. Tried with
+  two players on a real account: word of every change went on arriving.
+- In `src/spirc.rs` such a player refuses music that reaches it all the same (`TakesNoMusic`), from
+  Spotify or from the app, and doesn't take up the music left off last as it connects.
+- `ConnectConfig::is_laptop`: to Spotify a laptop is a computer like any other. The device says it is
+  one in `metadata_map`, under `spotlight_form`, which Spotify passes on as it is. Other Spotlight
+  apps read it as `DeviceThere::is_laptop` (`src/state/heard.rs`).
+
+Run its tests with `cargo test -p librespot-connect no_music_is_played` and `cargo test -p librespot-connect laptop`.
+
+## Hearts pressed on other devices
+
+`src/hearts.rs` (new): `hearts(&session)` gives every song put into Liked Songs or taken out, on any
+of the account's devices, as Spotify tells them all at once. It isn't counted among the web
+service's requests. Call it before `Spirc::new`, so nothing is missed. It needs the vendored
+librespot-core, which reads the message. Run its test with `cargo test -p librespot-connect hearts`.

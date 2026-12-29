@@ -240,23 +240,33 @@ impl<'ct> ConnectState {
     }
 
     /// Spotlight: moves on to the song with this address among those coming up, as when a
-    /// row is picked on another device, passing over the ones before it. Says whether it
-    /// is coming up: if not, as when the rows shown there were out of date, nothing is
-    /// changed. Going on song after song to find it never ended then, and with it the
-    /// player took no more commands.
-    pub fn next_track_to(&mut self, uri: &str) -> Result<bool, Error> {
-        let is_it = |track: &ProvidedTrack| {
-            track.uri == uri
-                && !track.is_unavailable()
-                && !track.uid.starts_with(IDENTIFIER_DELIMITER)
-        };
-        let Some(rows_before_it) = self.next_tracks().iter().position(is_it) else {
+    /// row is picked, passing over the ones before it. `nth` says which of them, counted from
+    /// 0, when it is coming up more than once. Says whether it is coming up: if not, as when
+    /// the rows shown there were out of date, nothing is changed. Going on song after song to
+    /// find it never ended then, and with it the player took no more commands.
+    pub fn next_track_to(&mut self, uri: &str, nth: usize) -> Result<bool, Error> {
+        let mut found = 0;
+        let mut steps = 0;
+        let mut is_coming_up = false;
+        for track in self.next_tracks() {
+            // `next_track` passes over these by itself.
+            if track.uid.starts_with(IDENTIFIER_DELIMITER) || track.is_unavailable() {
+                continue;
+            }
+            steps += 1;
+            if track.uri == uri {
+                if found == nth {
+                    is_coming_up = true;
+                    break;
+                }
+                found += 1;
+            }
+        }
+        if !is_coming_up {
             return Ok(false);
-        };
-        // Each step takes a row at least, so this many reach it.
-        for _ in 0..=rows_before_it {
-            let moved_on = self.next_track()?.is_some();
-            if !moved_on || self.current_track(|track| track.uri == uri) {
+        }
+        for _ in 0..steps {
+            if self.next_track()?.is_none() {
                 break;
             }
         }
@@ -323,15 +333,62 @@ impl<'ct> ConnectState {
         }
     }
 
+    /// Spotlight: the song of the list that played last.
+    pub(super) fn last_of_the_list(&self) -> Option<&ProvidedTrack> {
+        let of_the_list = |track: &&ProvidedTrack| track.is_context() && !is_marker(track);
+        self.prev_tracks().iter().rev().find(of_the_list)
+    }
+
+    /// Spotlight: shuffle was turned off while a song plays that isn't in the list, whose songs
+    /// are in their own order again. It goes on after the last of them that played.
+    pub(super) fn goes_on_in_order(&mut self) -> Result<(), Error> {
+        let list = &self.get_context(ContextType::Default)?.tracks;
+        let place_of = |track: &ProvidedTrack| {
+            let is_it = |other: &ProvidedTrack| other.uri == track.uri;
+            let noted = track.get_context_index();
+            noted
+                .filter(|index| list.get(*index).is_some_and(is_it))
+                .or_else(|| list.iter().position(is_it))
+        };
+        let next = self
+            .last_of_the_list()
+            .and_then(place_of)
+            .map_or(0, |index| index + 1);
+        self.clear_next_tracks();
+        self.fill_up_context = ContextType::Default;
+        self.update_context_index(ContextType::Default, next)?;
+        self.fill_up_next_tracks()?;
+        self.update_restrictions();
+        Ok(())
+    }
+
+    /// Spotlight: the list is repeated from now on, or no longer, while a song plays that isn't
+    /// in it. What is left of the list stays, and what follows the list is worked out anew:
+    /// more rounds of it, or the similar songs.
+    pub(super) fn repeats_from_now_on(&mut self) -> Result<(), Error> {
+        if let Some(end_of_list) = self.next_tracks().iter().position(is_marker) {
+            self.next_tracks_mut().truncate(end_of_list);
+            self.fill_up_context = ContextType::Default;
+            let end = self.get_context(ContextType::Default)?.tracks.len();
+            self.update_context_index(ContextType::Default, end)?;
+            if self.get_context(ContextType::Autoplay).is_ok() {
+                self.update_context_index(ContextType::Autoplay, 0)?;
+            }
+        }
+        self.fill_up_next_tracks()
+    }
+
     pub fn fill_up_next_tracks(&mut self) -> Result<(), Error> {
         let ctx = self.get_context(self.fill_up_context)?;
         let mut new_index = ctx.index.track as usize;
         let mut iteration = ctx.index.page;
+        // Spotlight: a list ended by hand doesn't come round again, also once a song was added.
+        let repeats = self.repeat_context() && !self.list_ended_by_hand;
 
         while self.next_tracks().len() < SPOTIFY_MAX_NEXT_TRACKS_SIZE {
             let ctx = self.get_context(self.fill_up_context)?;
             let track = match ctx.tracks.get(new_index) {
-                None if self.repeat_context() => {
+                None if repeats => {
                     let delimiter = Self::new_delimiter(iteration.into());
                     iteration += 1;
                     new_index = 0;
@@ -339,7 +396,7 @@ impl<'ct> ConnectState {
                 }
                 None if !matches!(self.fill_up_context, ContextType::Autoplay)
                     && self.autoplay_context.is_some()
-                    && !self.repeat_context() =>
+                    && !repeats =>
                 {
                     self.update_context_index(self.fill_up_context, new_index)?;
 
@@ -470,10 +527,15 @@ impl<'ct> ConnectState {
             // front of the rows and is skipped to.
             self.songs_are_put_back();
         }
+        // One song put in front of the rows as they were is the new one, also when it is among
+        // them already. The one in the list was taken for it, and the one left behind for a
+        // song queued by hand: on another device that one came next, so it was heard twice.
+        let new_in_front = rows_after.split_first().is_some_and(|(_, rest)| rest == rows_before);
         let mut waiting = std::mem::take(self.next_tracks_mut());
         let mut upcoming = Vec::with_capacity(rows_after.len() + waiting.len());
-        for uri in rows_after {
-            match waiting.iter().position(|track| &track.uri == uri) {
+        for (row, uri) in rows_after.iter().enumerate() {
+            let known = waiting.iter().position(|track| &track.uri == uri);
+            match known.filter(|_| row > 0 || !new_in_front) {
                 Some(at) => upcoming.push(waiting.remove(at)),
                 None => {
                     let mut track = ProvidedTrack {
@@ -664,6 +726,40 @@ mod set_upcoming_tests {
     }
 
     #[test]
+    fn a_song_put_in_front_is_the_queued_one_also_when_it_was_coming_up() {
+        let mut state = state_of(&["a", "b", "c"]);
+        state.set_upcoming(&list(&["a", "b", "c"]), &list(&["b", "a", "b", "c"]));
+        assert_eq!(uris(&state), ["b", "a", "b", "c"]);
+        let queued: Vec<bool> = state.next_tracks().iter().map(|track| track.is_queue()).collect();
+        assert_eq!(queued, [true, false, false, false], "the list keeps its own");
+        // Added at the end, it's the one at the end.
+        state.set_upcoming(&list(&["b", "a", "b", "c"]), &list(&["b", "a", "b", "c", "a"]));
+        assert!(state.next_tracks()[4].is_queue() && !state.next_tracks()[1].is_queue());
+    }
+
+    #[test]
+    fn a_song_keeps_its_mark_when_rows_are_moved_or_picked() {
+        let queued = |state: &ConnectState| -> Vec<bool> { state.next_tracks().iter().map(|track| track.is_queue()).collect() };
+        // "n" was added by hand.
+        let start = || state_with(&[("n", Provider::Queue), ("a", Provider::Context), ("b", Provider::Context), ("c", Provider::Context)]);
+        let rows = list(&["n", "a", "b", "c"]);
+
+        let mut moved = start();
+        moved.set_upcoming(&rows, &list(&["a", "b", "n", "c"]));
+        assert_eq!((uris(&moved), queued(&moved)), (vec!["a", "b", "n", "c"], vec![false, false, true, false]));
+        moved.set_upcoming(&list(&["a", "b", "n", "c"]), &list(&["c", "a", "b", "n"]));
+        assert_eq!((uris(&moved), queued(&moved)), (vec!["c", "a", "b", "n"], vec![false, false, false, true]));
+
+        let mut picked = start();
+        picked.set_upcoming(&rows, &list(&["b", "n", "a", "c"]));
+        assert_eq!((uris(&picked), queued(&picked)), (vec!["b", "n", "a", "c"], vec![false, true, false, false]));
+
+        let mut skipped_to = start();
+        skipped_to.set_upcoming(&rows, &list(&["b", "c"]));
+        assert_eq!((uris(&skipped_to), queued(&skipped_to)), (vec!["b", "c"], vec![false, false]));
+    }
+
+    #[test]
     fn a_list_the_rows_dont_match_is_kept_behind_them() {
         let mut state = state_of(&["x", "y"]);
         state.set_upcoming(&list(&["a"]), &list(&["a", "b"]));
@@ -753,6 +849,18 @@ mod set_upcoming_tests {
         assert_eq!(state.current_track(|track| track.uri.clone()), "d");
         state.prev_track().unwrap();
         assert_eq!(state.current_track(|track| track.uri.clone()), "a");
+    }
+
+    /// A song picked that was coming up already. What was left queued behind it came along to
+    /// the next device and played there after the first song of a new playlist.
+    #[test]
+    fn a_picked_song_leaves_nothing_queued_behind() {
+        let mut state = playing(&list(&["a", "b", "c", "d"]));
+        state.set_upcoming(&list(&["b", "c", "d"]), &list(&["d", "b", "c", "d"]));
+        state.next_track().unwrap();
+        assert_eq!(state.current_track(|track| track.uri.clone()), "d");
+        assert_eq!(uris(&state), ["b", "c", "d"]);
+        assert!(!state.next_tracks().iter().any(|track| track.is_queue()));
     }
 
     #[test]

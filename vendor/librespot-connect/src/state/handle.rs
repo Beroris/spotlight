@@ -150,6 +150,21 @@ fn added_in(rows: &[ProvidedTrack], rows_then: &RowsSent, sent_by: &str) -> Vec<
 
 impl ConnectState {
     pub fn handle_shuffle(&mut self, shuffle: bool) -> Result<(), Error> {
+        let done = self.shuffle_or_not(shuffle);
+        self.the_list_may_be_back();
+        done
+    }
+
+    /// Spotlight: shuffle and repeat put the list's songs back into what comes up, also after
+    /// they were all taken off by hand. The list then ends as any other does.
+    fn the_list_may_be_back(&mut self) {
+        let of_the_list = |track: &ProvidedTrack| track.is_context() && !is_marker(track);
+        if self.next_tracks().iter().any(of_the_list) {
+            self.list_ended_by_hand = false;
+        }
+    }
+
+    fn shuffle_or_not(&mut self, shuffle: bool) -> Result<(), Error> {
         self.set_shuffle(shuffle);
 
         if shuffle {
@@ -162,14 +177,24 @@ impl ConnectState {
             return Ok(());
         }
 
+        // Spotlight: a queued song has no place in the list, also when the same song is in it.
+        if self.current_track(|t| t.is_queue()) {
+            return self.goes_on_in_order();
+        }
+
         match self.current_track(|t| t.get_context_index()) {
             Some(current_index) => self.reset_playback_to_position(Some(current_index)),
             None => {
                 let ctx = self.get_context(ContextType::Default)?;
                 let current_index = ConnectState::find_index_in_context(ctx, |c| {
                     self.current_track(|t| c.uri == t.uri)
-                })?;
-                self.reset_playback_to_position(Some(current_index))
+                });
+                match current_index {
+                    Ok(current_index) => self.reset_playback_to_position(Some(current_index)),
+                    // Spotlight: the error left the shuffled songs coming up, with shuffle
+                    // noted as off.
+                    Err(_) => self.goes_on_in_order(),
+                }
             }
         }
     }
@@ -283,17 +308,39 @@ impl ConnectState {
     }
 
     pub fn handle_set_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {
+        // Spotlight: nothing to work out anew, which would undo what was changed by hand in
+        // what comes up.
+        if self.repeat_context() == repeat {
+            return Ok(());
+        }
         self.set_repeat_context(repeat);
+        let done = self.repeat_or_not(repeat);
+        self.the_list_may_be_back();
+        done
+    }
 
+    fn repeat_or_not(&mut self, repeat: bool) -> Result<(), Error> {
         if repeat {
+            // Asked for by hand, so the list is wanted again.
+            self.list_ended_by_hand = false;
             if let ContextType::Autoplay = self.fill_up_context {
                 self.fill_up_context = ContextType::Default;
             }
         }
 
+        // Spotlight: a queued song has no place in the list, also when the same song is in it.
+        if self.current_track(|t| t.is_queue()) {
+            return self.repeats_from_now_on();
+        }
+
         let ctx = self.get_context(ContextType::Default)?;
         let current_track =
-            ConnectState::find_index_in_context(ctx, |t| self.current_track(|t| &t.uri) == &t.uri)?;
-        self.reset_playback_to_position(Some(current_track))
+            ConnectState::find_index_in_context(ctx, |t| self.current_track(|t| &t.uri) == &t.uri);
+        match current_track {
+            Ok(current_track) => self.reset_playback_to_position(Some(current_track)),
+            // Spotlight: a queued song isn't in the list. The error left the repeat on without
+            // the songs that come round again, or the other way about.
+            Err(_) => self.repeats_from_now_on(),
+        }
     }
 }

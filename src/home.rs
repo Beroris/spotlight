@@ -106,7 +106,7 @@ fn kind_of(uri: &str) -> Option<CardKind> {
 }
 
 /// Covers come at up to 640 px, far more than a card shows.
-fn smaller_image_url(url: &str) -> String {
+pub fn smaller_image_url(url: &str) -> String {
     const SIZES: [(&str, &str); 2] = [
         // Album: 640 px to 300 px.
         ("ab67616d0000b273", "ab67616d00001e02"),
@@ -195,19 +195,6 @@ fn choose_rows(mut found: Vec<(String, HomeSection)>) -> Vec<HomeSection> {
     rows
 }
 
-/// Adds the artists this account follows to the end of the artists' row.
-pub fn add_followed_artists(sections: &mut Vec<HomeSection>, followed: Vec<HomeCard>) {
-    if followed.is_empty() {
-        return;
-    }
-    let row = sections.iter().position(|section| section.title == ARTISTS_ROW).unwrap_or_else(|| {
-        let after_shortcuts = usize::from(sections.first().is_some_and(|section| section.tiles));
-        sections.insert(after_shortcuts, HomeSection { title: ARTISTS_ROW.to_string(), cards: Vec::new(), tiles: false });
-        after_shortcuts
-    });
-    add_new_cards(&mut sections[row].cards, followed);
-}
-
 /// The rows of the Home page. Cards before any heading are left out: they repeat the shortcuts.
 pub fn parse_home(json: &[u8]) -> Result<Vec<HomeSection>> {
     let page: Value = serde_json::from_slice(json)?;
@@ -249,24 +236,55 @@ fn is_song(uri: &str) -> bool {
 
 /// The songs in a playlist, mix or album, in order.
 pub async fn context_song_uris(session: &Session, uri: &str) -> Result<Vec<String>> {
+    let (mut uris, _) = context_entries(session, uri, MAX_SONGS).await?;
+    uris.truncate(MAX_SONGS);
+    uris.retain(|uri| is_song(uri));
+    Ok(uris)
+}
+
+/// Every entry of a playlist, mix or album, in order, until there are `enough`, and whether
+/// there are more. An entry can be a local file or a podcast, which `is_song` tells apart.
+async fn context_entries(session: &Session, uri: &str, enough: usize) -> Result<(Vec<String>, bool)> {
     let spclient = session.spclient();
     let context = spclient.get_context(uri).await?;
     let mut uris = Vec::new();
     let mut next_page = String::new();
     for page in &context.pages {
-        uris.extend(page.tracks.iter().map(|track| track.uri().to_string()).filter(|uri| is_song(uri)));
+        uris.extend(page.tracks.iter().map(|track| track.uri().to_string()));
         if next_page.is_empty() {
             next_page = page.next_page_url().to_string();
         }
     }
-    while !next_page.is_empty() && uris.len() < MAX_SONGS {
+    while !next_page.is_empty() && uris.len() < enough {
         let page: Value = serde_json::from_slice(&spclient.get_next_page(&next_page).await?)?;
         let tracks = page.get("tracks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        uris.extend(tracks.iter().filter_map(|track| track.get("uri")?.as_str()).filter(|uri| is_song(uri)).map(String::from));
+        uris.extend(tracks.iter().filter_map(|track| track.get("uri")?.as_str()).map(String::from));
         next_page = page.get("next_page_url").and_then(Value::as_str).unwrap_or_default().to_string();
     }
-    uris.truncate(MAX_SONGS);
-    Ok(uris)
+    Ok((uris, !next_page.is_empty()))
+}
+
+/// Part of a playlist or album over the player's own connection, as the Web API would give it:
+/// the songs among the `count` entries from `from` on. For when Spotify has the Web API wait.
+pub async fn songs_in(session: &Session, uri: &str, from: usize, count: usize) -> Result<crate::spotify::Part<FullTrack>> {
+    let (entries, more) = context_entries(session, uri, from.saturating_add(count)).await?;
+    let (wanted, total, more_from) = part_of(&entries, more, from, count);
+    let wanted: Vec<String> = wanted.iter().filter(|uri| is_song(uri)).cloned().collect();
+    let items = songs_by_uri(session, &wanted).await;
+    if items.is_empty() && !wanted.is_empty() {
+        return Err(anyhow!("the songs couldn't be looked up"));
+    }
+    Ok(crate::spotify::Part { items, total, more_from })
+}
+
+/// The entries from `from` on, `count` at most, how long the list is as far as is known, and
+/// where the next part starts, if there is one.
+fn part_of(entries: &[String], more: bool, from: usize, count: usize) -> (&[String], usize, Option<usize>) {
+    let start = from.min(entries.len());
+    let end = from.saturating_add(count).min(entries.len());
+    let more_from = (end < entries.len() || more).then_some(end);
+    // With more to come its length isn't known yet, only that it's longer.
+    (&entries[start..end], entries.len() + usize::from(more), more_from)
 }
 
 /// The playlist Spotify makes as a song's radio: songs like it, starting with it.
@@ -308,13 +326,14 @@ pub struct Similar {
     pub image_url: Option<String>,
 }
 
-/// What an artist's page shows: their songs, their releases with the newest first (albums
+/// What an artist's page shows: their picture, their songs, their releases with the newest first (albums
 /// before singles), and artists like them.
 #[derive(Clone, Debug, Default)]
 pub struct ArtistPage {
     pub songs: Vec<FullTrack>,
     pub releases: Vec<Release>,
     pub similar: Vec<Similar>,
+    pub image_url: Option<String>,
 }
 
 const MAX_SIMILAR: usize = 12;
@@ -329,7 +348,7 @@ pub async fn artist_page(session: &Session, artist_id: &str) -> Result<ArtistPag
     // An album says which songs are on it and nothing about them, so the albums are read
     // first and the songs looked up after. A release that can't be read is left out.
     let releases: Vec<String> = artist.albums_current().chain(artist.singles_current()).filter_map(|release| release.to_uri().ok()).collect();
-    let albums: HashMap<String, Album> = many(session, ExtensionKind::ALBUM_V4, &releases).await;
+    let albums: HashMap<String, Album> = many(session, ExtensionKind::ALBUM_V4, &releases).await.0;
     let mut seen: HashSet<String> = uris.iter().cloned().collect();
     for album in releases.iter().filter_map(|release| albums.get(release)) {
         uris.extend(album.tracks().filter_map(|track| track.to_uri().ok()).filter(|uri| is_song(uri) && seen.insert(uri.clone())));
@@ -350,7 +369,7 @@ pub async fn artist_page(session: &Session, artist_id: &str) -> Result<ArtistPag
     shown.sort_by(|a, b| (b.kind == "Album").cmp(&(a.kind == "Album")).then(b.album.release_date.cmp(&a.album.release_date)));
 
     let (songs, similar) = tokio::join!(songs_by_uri(session, &uris), similar_artists(session, &artist));
-    Ok(ArtistPage { songs: once_each(songs), releases: shown, similar })
+    Ok(ArtistPage { songs: once_each(songs), releases: shown, similar, image_url: portrait_of(&artist) })
 }
 
 /// The artists Spotify lists as related. It sends them by link, some with a name and a
@@ -358,7 +377,7 @@ pub async fn artist_page(session: &Session, artist_id: &str) -> Result<ArtistPag
 async fn similar_artists(session: &Session, artist: &Artist) -> Vec<Similar> {
     let related: Vec<&Artist> = artist.related.0.iter().take(MAX_SIMILAR).collect();
     let bare: Vec<String> = related.iter().filter(|other| other.name.is_empty() || portrait_of(other).is_none()).filter_map(|other| other.id.to_uri().ok()).collect();
-    let looked_up: HashMap<String, Artist> = if bare.is_empty() { HashMap::new() } else { many(session, ExtensionKind::ARTIST_V4, &bare).await };
+    let looked_up: HashMap<String, Artist> = if bare.is_empty() { HashMap::new() } else { many(session, ExtensionKind::ARTIST_V4, &bare).await.0 };
     related
         .into_iter()
         .filter_map(|other| {
@@ -404,8 +423,9 @@ fn once_each(songs: Vec<FullTrack>) -> Vec<FullTrack> {
 /// Songs or albums by their links, many to a request. Spotify's connection takes only so many
 /// requests in a while (300, then 10 a second, the player's own among them), and one for
 /// each of an artist's six hundred songs ran into that after the first hundred. Whatever
-/// doesn't come back is simply not in the answer.
-async fn many<M: Metadata + Send + 'static>(session: &Session, kind: ExtensionKind, uris: &[String]) -> HashMap<String, M> {
+/// doesn't come back is simply not in the answer. Also says whether Spotify answered for all of
+/// them: what is missing then is something it doesn't have.
+async fn many<M: Metadata + Send + 'static>(session: &Session, kind: ExtensionKind, uris: &[String]) -> (HashMap<String, M>, bool) {
     let mut requests = JoinSet::new();
     for group in uris.chunks(LOOKUPS_A_REQUEST) {
         let request = BatchedEntityRequest {
@@ -423,9 +443,17 @@ async fn many<M: Metadata + Send + 'static>(session: &Session, kind: ExtensionKi
         requests.spawn(async move { session.spclient().get_extended_metadata(request).await });
     }
     let mut found = HashMap::new();
+    let mut all_answered = true;
     while let Some(answer) = requests.join_next().await {
-        let Ok(Ok(answer)) = answer else { continue };
+        let Ok(Ok(answer)) = answer else {
+            all_answered = false;
+            continue;
+        };
         for entity in answer.extended_metadata.into_iter().flat_map(|of_a_kind| of_a_kind.extension_data) {
+            // Too many requests, or trouble at Spotify: it says nothing about the song.
+            if matches!(entity.header.status_code, 429 | 500..=599) {
+                all_answered = false;
+            }
             let parsed = (|| {
                 let message = M::Message::parse_from_bytes(&entity.extension_data.as_ref()?.value).ok()?;
                 M::parse(&message, &SpotifyUri::from_uri(&entity.entity_uri).ok()?).ok()
@@ -435,7 +463,7 @@ async fn many<M: Metadata + Send + 'static>(session: &Session, kind: ExtensionKi
             }
         }
     }
-    found
+    (found, all_answered)
 }
 
 fn id_of(uri: &SpotifyUri) -> Option<String> {
@@ -466,13 +494,26 @@ fn full_track(uri: String, track: Track) -> FullTrack {
 
 /// Full details for each song, in the order given. A song that can't be looked up is left out.
 pub async fn songs_by_uri(session: &Session, uris: &[String]) -> Vec<FullTrack> {
-    let mut together: HashMap<String, Track> = many(session, ExtensionKind::TRACK_V4, uris).await;
+    look_up_songs(session, uris).await.0
+}
+
+/// The same, and whether Spotify answered for all of them. A song missing then is one it doesn't
+/// have, and asking again won't bring it.
+pub async fn look_up_songs(session: &Session, uris: &[String]) -> (Vec<FullTrack>, bool) {
+    let mut once: Vec<String> = Vec::with_capacity(uris.len());
+    let mut asked = HashSet::new();
+    once.extend(uris.iter().filter(|uri| asked.insert(uri.as_str())).cloned());
+    let (together, all_answered): (HashMap<String, Track>, bool) = many(session, ExtensionKind::TRACK_V4, &once).await;
     // Asking for many at once is new here (it was one request a song); should Spotify stop
     // answering that, the short lists still load the way they did.
     if together.is_empty() && uris.len() <= MAX_SONGS {
-        return songs_one_by_one(session, uris).await;
+        let songs = songs_one_by_one(session, uris).await;
+        let all_answered = all_answered || songs.len() == uris.len();
+        return (songs, all_answered);
     }
-    uris.iter().filter_map(|uri| Some(full_track(uri.clone(), together.remove(uri)?))).collect()
+    let songs: HashMap<String, FullTrack> = together.into_iter().map(|(uri, track)| (uri.clone(), full_track(uri, track))).collect();
+    // A list can have the same song in it twice, and then has it twice here too.
+    (uris.iter().filter_map(|uri| songs.get(uri).cloned()).collect(), all_answered)
 }
 
 async fn songs_one_by_one(session: &Session, uris: &[String]) -> Vec<FullTrack> {
@@ -507,6 +548,20 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_part_of_a_list_says_where_the_next_one_starts() {
+        let entries: Vec<String> = (0..250).map(|number| number.to_string()).collect();
+        let (part, total, more_from) = part_of(&entries, false, 0, 100);
+        assert_eq!((part.len(), total, more_from), (100, 250, Some(100)));
+        let (part, total, more_from) = part_of(&entries, false, 200, 100);
+        assert_eq!((part.len(), total, more_from), (50, 250, None));
+        // Spotify has more than was read.
+        let (part, _, more_from) = part_of(&entries, true, 200, 50);
+        assert_eq!((part.len(), more_from), (50, Some(250)));
+        let (part, _, more_from) = part_of(&entries, false, 400, 100);
+        assert_eq!((part.len(), more_from), (0, None));
+    }
 
     fn header(section: &str, title: &str) -> Value {
         json!({ "id": format!("spotify:section:{section}-header"), "component": { "id": "glue:sectionHeader" }, "text": { "title": title } })
@@ -620,28 +675,13 @@ mod tests {
         body.extend(row(OTHER_ROWS[0], "Your top mixes", vec![("2000s Mix", "spotify:playlist:two")]));
         body.extend(row(FAVORITE_ARTISTS, "Your favorite artists", vec![("Rihanna", "spotify:artist:rihanna"), ("Jessie Reyez", "spotify:artist:jessie")]));
 
-        let mut sections = parse_home(&page(body)).unwrap();
+        let sections = parse_home(&page(body)).unwrap();
         let titles = |sections: &[HomeSection]| sections.iter().map(|section| section.title.clone()).collect::<Vec<_>>();
         assert_eq!(titles(&sections), ["Shortcuts", "Your artists", "Your top mixes"], "with mixes to show, the stations are left out");
         assert!(sections[0].tiles && !sections[1].tiles);
         let names = |section: &HomeSection| section.cards.iter().map(|card| card.title.clone()).collect::<Vec<_>>();
         assert_eq!(names(&sections[1]), ["Jessie Reyez", "Rihanna"], "in the shortcuts first, and no one twice");
 
-        let followed = |name: &str, id: &str| HomeCard { title: name.into(), subtitle: String::new(), uri: format!("spotify:artist:{id}"), image_url: None, kind: CardKind::Artist };
-        add_followed_artists(&mut sections, vec![followed("Rihanna", "rihanna"), followed("Masego", "masego")]);
-        assert_eq!(names(&sections[1]), ["Jessie Reyez", "Rihanna", "Masego"]);
-        assert_eq!(sections.len(), 3);
-    }
-
-    #[test]
-    fn followed_artists_get_a_row_when_spotify_sends_none() {
-        let followed = HomeCard { title: "Masego".into(), subtitle: String::new(), uri: "spotify:artist:masego".into(), image_url: None, kind: CardKind::Artist };
-        let shortcuts = HomeSection { title: "Shortcuts".into(), cards: Vec::new(), tiles: true };
-        let mixes = HomeSection { title: "Your top mixes".into(), cards: Vec::new(), tiles: false };
-        let mut sections = vec![shortcuts, mixes];
-        add_followed_artists(&mut sections, vec![followed]);
-        assert_eq!(sections[1].title, ARTISTS_ROW);
-        assert_eq!(sections[1].cards.len(), 1);
     }
 
     #[test]

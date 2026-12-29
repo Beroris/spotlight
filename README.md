@@ -6,30 +6,30 @@ alone it all but disappears: no frames drawn, next to no CPU, and its idle memor
 
 ## Install
 
-Download **`Spotlight-1.12.0-Setup.exe`** from the
+Download **`Spotlight-1.13.0-Setup.exe`** from the
 [latest release](https://github.com/Beroris/spotlight/releases/latest) and run it. It installs for
 your account, adds Spotlight to the Start menu and can start it in the tray when you sign in.
 Uninstall it from Settings → Apps.
 
-Rather not install anything? Take **`Spotlight-1.12.0-Portable.exe`** instead. It runs from
+Rather not install anything? Take **`Spotlight-1.13.0-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
 You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
 
 ### On a Mac
 
-Download **`Spotlight-1.12.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
+Download **`Spotlight-1.13.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
 Macs with Apple silicon (M1 or later) on macOS 11 or later. The app isn't signed by Apple, so the
 first time, macOS refuses to open it: go to System Settings → Privacy & Security and press
 **Open Anyway** beside Spotlight.
 
 ### On Linux
 
-Download **`Spotlight-1.12.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
+Download **`Spotlight-1.13.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
 
 ```sh
-tar -xzf Spotlight-1.12.0-Linux-x86_64.tar.gz
-Spotlight-1.12.0/install.sh
+tar -xzf Spotlight-1.13.0-Linux-x86_64.tar.gz
+Spotlight-1.13.0/install.sh
 ```
 
 It installs for your user, without root, and adds Spotlight to your app launcher. Settings live in
@@ -105,7 +105,9 @@ librespot's own sign-in on `http://127.0.0.1:5544/login`, to play it on this PC.
 - **A mini player** that stays on top while you work. Drag it anywhere, double-click it to come back.
 - **Both sidebars resize**: drag their edges, double-click to reset.
 - **Plays here or anywhere**: Spotlight is a Spotify Connect device called "Spotlight PC", and it
-  can control your other devices too. It never takes over playback on its own.
+  can control your other devices too. A song, a skip or a heart on one shows up here at once. It
+  never takes over playback on its own, and a computer that should only be the remote can stay
+  out of every list of devices.
 - **Fits into Windows**: the media controls by the volume and on the lock screen, play and skip
   buttons on the taskbar preview, media keys and your own global shortcuts.
 - **Assistants can drive it**: switch on control from other apps and Claude, or any assistant that

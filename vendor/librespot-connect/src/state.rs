@@ -1,6 +1,10 @@
 pub(super) mod context;
 pub(super) mod handle;
+// Spotlight: what Spotify says of all the account's devices, for the app to read.
+mod heard;
 mod metadata;
+// Spotlight: what this player has on, for the app to read.
+mod on_here;
 mod options;
 pub(super) mod provider;
 mod restrictions;
@@ -39,6 +43,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+
+pub use heard::{DeviceThere, Heard, PlayingThere};
+pub use on_here::OnHere;
 
 // these limitations are essential, otherwise to many tracks will overload the web-player
 const SPOTIFY_MAX_PREV_TRACKS_SIZE: usize = 10;
@@ -101,6 +108,14 @@ pub struct ConnectConfig {
     /// Autoplay does. This is the app's own setting: the account's isn't looked at. Changed
     /// while the player runs with `Spirc::set_similar_songs` (default: true)
     pub similar_songs: bool,
+    /// Spotlight: whether music may be played on this device. If not, it only listens: it hears
+    /// what the account's other devices play, but no list of devices has it, nothing can be
+    /// sent to it, and it takes no music up by itself (default: true)
+    pub takes_music: bool,
+    /// Spotlight: whether this device is a laptop, which Spotify calls a computer like any
+    /// other. Told to the account's other devices, see [`heard::DeviceThere::is_laptop`]
+    /// (default: false)
+    pub is_laptop: bool,
 }
 
 impl Default for ConnectConfig {
@@ -114,7 +129,31 @@ impl Default for ConnectConfig {
             volume_steps: 64,
             only_marked_volume: false,
             similar_songs: true,
+            takes_music: true,
+            is_laptop: false,
         }
+    }
+}
+
+/// Spotlight: stands in for Spotify in the tests. Given the device and what it reports, or `None`
+/// when it says that the music isn't there any more. Gives what Spotify answers.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct StandIn(
+    pub std::sync::Arc<dyn Fn(&str, Option<&PutStateRequest>) -> Option<Vec<u8>> + Send + Sync>,
+);
+
+#[cfg(test)]
+fn stood_in(answer: Option<Vec<u8>>) -> SpClientResult {
+    answer
+        .map(Into::into)
+        .ok_or_else(|| Error::unavailable("the stand-in for Spotify can't be reached"))
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for StandIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StandIn")
     }
 }
 
@@ -169,6 +208,10 @@ pub(super) struct ConnectState {
 
     /// The volume adjustment per step when handling individual volume adjustments.
     pub volume_step_size: u16,
+
+    /// Spotlight: stands in for Spotify in the tests.
+    #[cfg(test)]
+    pub(super) stand_in: Option<StandIn>,
 }
 
 impl ConnectState {
@@ -176,7 +219,7 @@ impl ConnectState {
         let volume_step_size = u16::MAX.checked_div(cfg.volume_steps).unwrap_or(1024);
 
         let device_info = DeviceInfo {
-            can_play: true,
+            can_play: cfg.takes_music,
             volume: cfg.initial_volume.into(),
             name: cfg.name,
             device_id: session.device_id().to_string(),
@@ -190,11 +233,11 @@ impl ConnectState {
                 disable_volume: cfg.disable_volume,
 
                 gaia_eq_connect_id: true,
-                can_be_player: true,
+                can_be_player: cfg.takes_music,
                 needs_full_player_state: true,
-                is_observable: true,
-                is_controllable: true,
-                hidden: false,
+                is_observable: cfg.takes_music,
+                is_controllable: cfg.takes_music,
+                hidden: !cfg.takes_music,
 
                 supports_gzip_pushes: true,
                 // todo: enable after logout handling is implemented, see spirc logout_request
@@ -226,6 +269,11 @@ impl ConnectState {
 
                 ..Default::default()
             }),
+            metadata_map: cfg
+                .is_laptop
+                .then(|| (heard::FORM.to_string(), heard::LAPTOP.to_string()))
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
 
@@ -365,6 +413,13 @@ impl ConnectState {
         } else {
             self.request.is_active = false;
             self.active_since = None
+        }
+    }
+
+    /// Spotlight: counts the music as having begun here now, if this is the active device.
+    pub fn began_just_now(&mut self) {
+        if self.request.is_active {
+            self.active_since = Some(SystemTime::now());
         }
     }
 
@@ -533,6 +588,10 @@ impl ConnectState {
         self.reset();
         self.reset_context(ResetContext::Completely);
 
+        #[cfg(test)]
+        if let Some(StandIn(spotify)) = &self.stand_in {
+            return stood_in(spotify(session.device_id(), None));
+        }
         session.spclient().put_connect_state_inactive(false).await
     }
 
@@ -568,6 +627,10 @@ impl ConnectState {
         // whether or not it arrives: one that didn't is named by no one, and one left out
         // that did would let a late reorder through.
         self.rows_are_sent();
+        #[cfg(test)]
+        if let Some(StandIn(spotify)) = &self.stand_in {
+            return stood_in(spotify(session.device_id(), Some(&self.request)));
+        }
         session
             .spclient()
             .put_connect_state_request(&self.request)

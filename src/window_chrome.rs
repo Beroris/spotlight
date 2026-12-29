@@ -105,6 +105,32 @@ pub fn mini_scale_to_fit(scale: f32, room: (f32, f32)) -> f32 {
     scale
 }
 
+/// A window's left, top, right and bottom, in physical px.
+pub type Edges = (i32, i32, i32, i32);
+
+/// Whether the windows `in_front` leave nothing of `window` to be seen on `screen`.
+pub fn is_covered(window: Edges, screen: Edges, in_front: &[Edges]) -> bool {
+    let has_room = |&(left, top, right, bottom): &Edges| left < right && top < bottom;
+    let both = |one: Edges, other: Edges| (one.0.max(other.0), one.1.max(other.1), one.2.min(other.2), one.3.min(other.3));
+    let mut seen: Vec<Edges> = [both(window, screen)].into_iter().filter(has_room).collect();
+    for &cover in in_front {
+        seen = seen
+            .into_iter()
+            .flat_map(|part| {
+                let (left, top, right, bottom) = part;
+                let over = both(part, cover);
+                if !has_room(&over) {
+                    return [part, (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)];
+                }
+                // What it leaves above, below, and to either side.
+                [(left, top, right, over.1), (left, over.3, right, bottom), (left, over.1, over.0, over.3), (over.2, over.1, right, over.3)]
+            })
+            .filter(has_room)
+            .collect();
+    }
+    seen.is_empty()
+}
+
 /// Whether a point (logical px, client area) on the mini player is somewhere to drag it by,
 /// rather than one of its buttons or the seek strip. Its pin, full size and close buttons
 /// sit in the top right corner, previous, play, next and like just right of the cover, and
@@ -277,9 +303,10 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::Threading::{GetCurrentProcessId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient, MONITORINFO,
-            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+            GetMonitorInfoW, GetWindowRgnBox, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, RGN_ERROR,
         },
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
@@ -289,16 +316,18 @@ mod imp {
             },
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
-                EnumThreadWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, RegisterWindowMessageW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+                EnumThreadWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, RegisterWindowMessageW, GetClientRect, GetCursorPos, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
                 IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-                ShowWindow, WindowFromPoint, GWL_STYLE, HTBORDER, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTTOP,
-                HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
-                SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYCAPTION, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                ShowWindow, WindowFromPoint, GWL_EXSTYLE, GWL_STYLE, HTBORDER, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTTOP,
+                HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, MINMAXINFO, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
+                SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXVIRTUALSCREEN, SM_CYCAPTION, SM_CYSIZEFRAME, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPOS,
                 WM_CHAR, WM_CLOSE, WM_DEADCHAR, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
                 WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
                 WM_MOVING, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-                WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WS_MAXIMIZEBOX, XBUTTON1,
+                WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WS_EX_LAYERED,
+                WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, XBUTTON1,
             },
         },
     };
@@ -428,6 +457,22 @@ mod imp {
                 PostMessageW(hwnd, message, 0, 0);
             }
         }
+    }
+
+    /// Has Windows load the graphics card's driver while the app reads its settings and library.
+    /// The window can't be made without it, and waited for it: 60 ms of the 300 it took to
+    /// open, and far longer just after the computer starts.
+    pub fn load_graphics_driver() {
+        use windows_sys::Win32::Graphics::{
+            Gdi::{GetDC, ReleaseDC},
+            OpenGL::DescribePixelFormat,
+        };
+        let _ = std::thread::Builder::new().name("graphics driver".into()).spawn(|| unsafe {
+            let screen = GetDC(ptr::null_mut());
+            // Asking what the driver can draw is what loads it. The answer isn't used.
+            DescribePixelFormat(screen, 1, 0, ptr::null_mut());
+            ReleaseDC(ptr::null_mut(), screen);
+        });
     }
 
     /// Asks every other running Spotlight to quit, as the installer does before it replaces or
@@ -1018,6 +1063,89 @@ mod imp {
         !window.is_null() && unsafe { IsWindowVisible(window) == 0 || IsIconic(window) != 0 }
     }
 
+    /// Whether any of the window can be seen: it isn't minimized or in the tray, on another
+    /// desktop, or wholly behind other windows. Windows tells an app when a window is hidden, but
+    /// not when it's covered, so the windows in front are looked at.
+    pub fn can_be_seen() -> bool {
+        let window = window();
+        if window.is_null() {
+            return true;
+        }
+        if window_is_hidden() || is_cloaked(window) {
+            return false;
+        }
+        let Some(edges) = edges_of(window) else { return true };
+        let mut front = InFront { of: window, edges: Vec::new() };
+        // From the front to the back.
+        unsafe { EnumWindows(Some(note_in_front), &mut front as *mut InFront as LPARAM) };
+        // All the screens together, so a part that hangs off them doesn't count.
+        let (left, top) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+        let (width, height) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+        !super::is_covered(edges, (left, top, left + width, top + height), &front.edges)
+    }
+
+    struct InFront {
+        of: HWND,
+        edges: Vec<super::Edges>,
+    }
+
+    unsafe extern "system" fn note_in_front(window: HWND, front: LPARAM) -> i32 {
+        let front = unsafe { &mut *(front as *mut InFront) };
+        if window == front.of {
+            return 0;
+        }
+        if unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 } && hides_what_is_behind(window) {
+            front.edges.extend(edges_of(window));
+        }
+        1
+    }
+
+    /// Whether nothing shows through the window. One that may let something through, as an
+    /// overlay over the whole screen does, counts as letting it.
+    fn hides_what_is_behind(window: HWND) -> bool {
+        unsafe {
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            // Browsers and most new apps draw their window themselves, and so do overlays, which
+            // stay on top of everything.
+            let overlay = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST;
+            if style & WS_EX_TRANSPARENT != 0 || style & overlay == overlay {
+                return false;
+            }
+            if style & WS_EX_LAYERED != 0 {
+                let (mut alpha, mut told) = (0, 0);
+                let known = GetLayeredWindowAttributes(window, ptr::null_mut(), &mut alpha, &mut told) != 0;
+                if !known || told & LWA_COLORKEY != 0 || (told & LWA_ALPHA != 0 && alpha != 255) {
+                    return false;
+                }
+            }
+            let mut shape = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // Cut to a shape of its own.
+            if GetWindowRgnBox(window, &mut shape) != RGN_ERROR {
+                return false;
+            }
+            !is_cloaked(window)
+        }
+    }
+
+    /// Whether Windows keeps the window out of sight though it counts as shown, as on another
+    /// desktop.
+    fn is_cloaked(window: HWND) -> bool {
+        let mut cloaked = 0u32;
+        let asked = unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut _, 4) };
+        asked == 0 && cloaked != 0
+    }
+
+    /// The window as it's seen, without the invisible borders it's resized by.
+    fn edges_of(window: HWND) -> Option<super::Edges> {
+        let mut edges = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let size = std::mem::size_of::<RECT>() as u32;
+        let known = unsafe {
+            DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut edges as *mut RECT as *mut _, size) == 0
+                || GetWindowRect(window, &mut edges) != 0
+        };
+        known.then_some((edges.left, edges.top, edges.right, edges.bottom))
+    }
+
     /// Spread a wheel notch over several frames.
     fn add_scroll(delta_notches: f32, position: (f32, f32)) {
         SCROLL.with(|scroll| {
@@ -1352,6 +1480,31 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_covered_once_nothing_of_it_shows() {
+        let (window, screen) = ((100, 100, 500, 400), (0, 0, 1920, 1080));
+        let covered = |in_front: &[Edges]| is_covered(window, screen, in_front);
+        assert!(!covered(&[]));
+        assert!(covered(&[(0, 0, 1920, 1080)]), "behind a game that fills the screen");
+        assert!(covered(&[window]));
+        assert!(!covered(&[(0, 0, 499, 1080)]), "a strip at the right shows");
+        assert!(!covered(&[(500, 100, 900, 400), (100, 400, 500, 900)]), "beside it");
+        // Two that cover it between them, also where they overlap.
+        assert!(covered(&[(0, 0, 300, 1080), (300, 0, 600, 1080)]));
+        assert!(covered(&[(0, 0, 350, 1080), (250, 0, 600, 1080)]));
+        assert!(!covered(&[(0, 0, 299, 1080), (300, 0, 600, 1080)]), "a line shows between them");
+        // Around the edges, with the middle open, then the middle too.
+        let around = [(0, 0, 600, 200), (0, 300, 600, 500), (0, 0, 200, 500), (400, 0, 600, 500)];
+        assert!(!covered(&around));
+        assert!(covered(&[around.as_slice(), &[(200, 200, 400, 300)]].concat()));
+        assert!(!covered(&[(300, 300, 300, 300), (400, 400, 100, 100)]), "windows without a size");
+        // Half off the screen, behind a window that fills it.
+        let hangs_off = (1800, 100, 2300, 400);
+        assert!(is_covered(hangs_off, screen, &[screen]));
+        assert!(!is_covered(hangs_off, screen, &[(0, 0, 1919, 1080)]));
+        assert!(is_covered((2000, 100, 2300, 400), screen, &[]), "off every screen");
+    }
 
     #[test]
     fn scroll_settles_at_the_same_speed_at_any_frame_rate() {

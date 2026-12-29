@@ -89,6 +89,43 @@ impl<T> ShuffleVec<T> {
         }
     }
 
+    /// Spotlight: puts the entries in the order `places` gives, each named once by where it is
+    /// now. `unshuffle` still gives back the order from before any shuffling.
+    pub fn put_in_order(&mut self, places: &[usize]) {
+        let len = self.vec.len();
+        debug_assert_eq!(places.len(), len);
+        if len <= 1 || places.len() != len {
+            return;
+        }
+
+        // Where each entry is now, in the order from before.
+        let mut now_at = ShuffleVec {
+            vec: (0..len).collect::<Vec<_>>(),
+            indices: self.indices.clone(),
+            original_first_position: self.original_first_position,
+        };
+        now_at.unshuffle();
+        self.unshuffle();
+        let mut originally_at = vec![0; len];
+        for (original, &now) in now_at.vec.iter().enumerate() {
+            originally_at[now] = original;
+        }
+
+        // The swaps a shuffle would have made to end up with this order.
+        let mut holds: Vec<usize> = (0..len).collect();
+        let mut held_at = holds.clone();
+        let mut indices = Vec::with_capacity(len - 1);
+        for i in (1..len).rev() {
+            let from = held_at[originally_at[places[i]]];
+            indices.push(from);
+            self.vec.swap(i, from);
+            holds.swap(i, from);
+            held_at[holds[i]] = i;
+            held_at[holds[from]] = from;
+        }
+        self.indices = Some(indices);
+    }
+
     pub fn unshuffle(&mut self) {
         let indices = match self.indices.take() {
             Some(indices) => indices,
@@ -120,6 +157,31 @@ mod test {
 
         let vec = range.collect::<Vec<_>>();
         (vec.into(), seed)
+    }
+
+    #[test]
+    fn an_order_put_in_by_hand_is_undone_like_a_shuffle() {
+        for shuffled_before in [false, true] {
+            let (base_vec, seed) = base(0..100);
+            let mut vec = base_vec.clone();
+            if shuffled_before {
+                vec.shuffle_with_seed(seed, |&n| n == 7);
+            }
+            let before = vec.clone();
+            let mut places: ShuffleVec<usize> = (0..100).collect::<Vec<_>>().into();
+            places.shuffle_with_seed(seed / 3, |_| false);
+
+            vec.put_in_order(&places);
+            let expected: Vec<_> = places.iter().map(|&place| before[place]).collect();
+            assert_eq!(*vec, expected);
+
+            // And once more on top of that one.
+            vec.put_in_order(&(0..100).rev().collect::<Vec<_>>());
+            assert_eq!(*vec, expected.into_iter().rev().collect::<Vec<_>>());
+
+            vec.unshuffle();
+            assert_eq!(vec, base_vec);
+        }
     }
 
     #[test]
