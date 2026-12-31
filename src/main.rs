@@ -26,6 +26,7 @@ mod media_keys;
 mod memory_trim;
 mod mix;
 mod models;
+mod only_copy;
 mod own_player;
 mod playback;
 mod premium;
@@ -50,7 +51,7 @@ use media_keys::{MediaCommand, MediaKeyGuard};
 use models::{AppConfig, CachedLikedSong, CachedPlaylist, Device, FullTrack, LIKED_SONGS_PLAYLIST_URI, Modes, PlaybackState, QueueResponse, TokenStore};
 use rand::Rng;
 use state_lock::StateMutex;
-use single_instance::SingleInstance;
+use only_copy::SingleInstance;
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::{runtime::Runtime, sync::mpsc};
 
@@ -1199,7 +1200,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let not_removed = start_over::if_asked();
+    let reset_trouble = start_over::if_asked();
     #[cfg(target_os = "windows")]
     window_chrome::load_graphics_driver();
     memory_trim::start();
@@ -1214,8 +1215,8 @@ fn main() -> Result<()> {
     window_chrome::prepare()?;
     let ui = AppWindow::new()?;
     keep_icons(&ui);
-    if !not_removed.is_empty() {
-        append_log(&ui, &format!("Reset failed to remove {}", not_removed.join(", ")));
+    if let Some(trouble) = reset_trouble {
+        append_log(&ui, &trouble);
     }
     ui.set_is_mac(cfg!(target_os = "macos"));
     ui.set_is_linux(cfg!(target_os = "linux"));
@@ -2612,6 +2613,10 @@ fn bind_callbacks(
                     guard.config.account_id = None;
                     guard.account_asked_at = None;
                     guard.no_premium = false;
+                    // The next account's player would wait for this one's sign-in to end.
+                    if guard.signing_in_player {
+                        auth::cancel_player_sign_in();
+                    }
                     guard.play_watch.stopped();
                     guard.liked_answers.clear();
                     guard.heart_presses = Default::default();
@@ -14963,11 +14968,15 @@ async fn start_local_playback(
     ui_weak: slint::Weak<AppWindow>,
     allow_browser_sign_in: bool,
 ) -> Result<()> {
-    let start_lock = state.lock().unwrap().local_playback_start_lock.clone();
+    let (start_lock, session) = {
+        let guard = state.lock().unwrap();
+        (guard.local_playback_start_lock.clone(), guard.session)
+    };
     let _start_guard = start_lock.lock().await;
-    let session = state.lock().unwrap().session;
     {
         let mut guard = state.lock().unwrap();
+        // Signed out while it waited for its turn: the browser mustn't open for that account now.
+        ensure_same_session(&guard, session)?;
         // One whose account turned out to have no Premium is about to stop.
         if guard.own_player_runs() && !guard.no_premium {
             return Ok(());

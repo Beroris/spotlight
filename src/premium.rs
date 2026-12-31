@@ -186,7 +186,9 @@ pub async fn set_up_player(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMute
         }
         let Some(trouble) = trouble else {
             ui.set_connect_error("".into());
-            ui.set_connect_stage("done".into());
+            // Skipping the browser after "Check again" doesn't give the account Premium.
+            let still_none = result.is_err() && state.lock().unwrap().no_premium;
+            ui.set_connect_stage(if still_none { "player-failed" } else { "done" }.into());
             return;
         };
         let no_premium = result.is_err_and(|error| error.is::<NoPremium>());

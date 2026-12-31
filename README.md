@@ -163,7 +163,7 @@ Leave out `--install` to only build, into `dist/linux` and the download beside i
 
 - Settings, the sign-in, saved covers and songs, your mixes, where the music was left and what was
   played here live in `%LOCALAPPDATA%\Spotlight`, or in "Spotlight settings" beside the portable
-  copy. The sign-in tokens are stored unencrypted. To erase it all, switch on
+  copy. The sign-in tokens are stored unencrypted. To erase it, switch on
   Developer options in Settings, then use Reset app data on the Developer page.
 - Spotify doesn't count songs that Spotlight plays: they don't reach your Spotify listening
   history or Wrapped, or a Last.fm account you linked to Spotify. Spotlight keeps its own list for

@@ -31,6 +31,11 @@ pub fn cancel_sign_in() {
     end_sign_in(&[(5543, "/callback/"), (5544, "/login")], "error=cancelled");
 }
 
+/// Stops only the player's sign-in.
+pub fn cancel_player_sign_in() {
+    end_sign_in(&[(5544, "/login")], "error=cancelled");
+}
+
 /// Stops the player's sign-in, which has waited long enough.
 pub fn give_up_player_sign_in() {
     end_sign_in(&[(5544, "/login")], TOOK_TOO_LONG);
