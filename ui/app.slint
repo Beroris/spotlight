@@ -9803,7 +9803,7 @@ export component AppWindow inherits Window {
 
                         GuideNote {
                             title: "Use an account with Spotify Premium";
-                            text: "It's Spotify's rule: the app you create only works if the account that made it has Premium.";
+                            text: "Spotify's rule: the app only works if the account that made it has Premium.";
                         }
                         Rectangle { height: 16px; }
                         VerticalLayout {
@@ -9950,7 +9950,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 3px;
                                     Text {
-                                        text: connect-page.player-trouble ? (root.no_premium ? "Sign in with a Premium account, or upgrade this one." : root.connect_stage == "failed" ? "Spotify didn't take it." : "The second sign-in didn't work.")
+                                        text: connect-page.player-trouble ? (root.no_premium ? "Sign in with a Premium account, or upgrade this one." : root.connect_stage == "failed" ? "Spotify didn't take it." : "Playing on " + root.this-computer + " isn't set up.")
                                             : root.connect_stage == "checking" ? "Checking your account."
                                             : root.signed_in && !root.connect-busy ? "You're connected."
                                             : root.connect_stage == "library" ? "Agree in your browser to let Spotlight in."

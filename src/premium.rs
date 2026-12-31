@@ -12,7 +12,7 @@ pub struct NoPremium;
 pub const NO_PREMIUM: &str = "This Spotify account doesn't have Premium, so Spotlight can't play music";
 
 /// Spotify refuses what the developer app asks for, because of who made it.
-pub const OWNER_WITHOUT_PREMIUM: &str = "Spotify says the account this app was made with doesn't have Premium, and only takes apps from Premium accounts. Make one with a Premium account and paste its Client ID here. After upgrading, Spotify can take a few hours to notice.";
+pub const OWNER_WITHOUT_PREMIUM: &str = "Spotify says this Client ID is from an account without Premium, and doesn't accept those. Paste one made with a Premium account. If you just upgraded, it can take a few hours to work.";
 
 impl std::fmt::Display for NoPremium {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
