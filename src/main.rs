@@ -2173,7 +2173,8 @@ fn bind_callbacks(
         let runtime = Arc::clone(&runtime);
         move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            // Signed in already, it only looks again, and the browser stays shut.
+            // Signed in already, it only looks again. The browser opens if that sign-in has run
+            // out, and the guide then says so.
             let signed_in = state.lock().unwrap().local_playback_token.is_some();
             ui.set_connect_stage(if signed_in { "checking" } else { "player" }.into());
             runtime.spawn(premium::set_up_player(ui_weak.clone(), Arc::clone(&state)));
@@ -14856,7 +14857,7 @@ async fn sign_in_for_player(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateM
     }
     let unfinished = tokio::spawn(async {
         tokio::time::sleep(WITHIN).await;
-        auth::cancel_sign_in();
+        auth::give_up_player_sign_in();
     });
     let token = auth::login_for_local_playback(client_id).await;
     unfinished.abort();
@@ -14963,7 +14964,8 @@ async fn start_local_playback(
     let session = state.lock().unwrap().session;
     {
         let mut guard = state.lock().unwrap();
-        if guard.own_player_runs() {
+        // One whose account turned out to have no Premium is about to stop.
+        if guard.own_player_runs() && !guard.no_premium {
             return Ok(());
         }
         if guard.no_premium && !allow_browser_sign_in {
@@ -15045,9 +15047,7 @@ async fn start_local_playback(
         .await {
             Ok(engine) => engine,
             Err(error) if error.is::<premium::NoPremium>() => {
-                if ensure_same_session(&state.lock().unwrap(), session).is_ok() {
-                    premium::account_has_none(&ui_weak, &state, false);
-                }
+                premium::account_has_none(&ui_weak, &state, |guard| ensure_same_session(guard, session).is_ok(), false);
                 return Err(error);
             }
             Err(error) => {
@@ -15062,12 +15062,22 @@ async fn start_local_playback(
                 return Err(error);
             }
         };
-        if premium_in_doubt && premium::is_known(engine.premium(), Duration::from_secs(5)).await == Some(false) {
-            engine.shutdown();
-            if ensure_same_session(&state.lock().unwrap(), session).is_ok() {
-                premium::account_has_none(&ui_weak, &state, false);
+        if premium_in_doubt {
+            match premium::is_known(engine.premium(), Duration::from_secs(5)).await {
+                Some(true) => {}
+                Some(false) => {
+                    engine.shutdown();
+                    premium::account_has_none(&ui_weak, &state, |guard| ensure_same_session(guard, session).is_ok(), false);
+                    return Err(premium::NoPremium.into());
+                }
+                // One that had none is only taken at its word that it has it now. For a new
+                // one, `premium::follow` says so once it's known.
+                None if state.lock().unwrap().no_premium => {
+                    engine.shutdown();
+                    return Err(anyhow!(premium::DIDNT_SAY));
+                }
+                None => {}
             }
-            return Err(premium::NoPremium.into());
         }
         let has_premium = engine.premium();
         let events = engine.take_player_events();
@@ -17514,6 +17524,9 @@ fn playback_trouble(detail: &str) -> String {
     }
     if detail.contains(premium::NO_PREMIUM) {
         return premium::NO_PREMIUM.to_string();
+    }
+    if detail.contains(premium::DIDNT_SAY) {
+        return premium::DIDNT_SAY.to_string();
     }
     if detail.contains(NOTHING_STARTED) || detail == OTHER_MUSIC_MEANWHILE {
         return detail.to_string();

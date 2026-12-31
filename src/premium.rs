@@ -11,6 +11,9 @@ pub struct NoPremium;
 /// In the few words a note has room for. The setup guide says more.
 pub const NO_PREMIUM: &str = "This Spotify account doesn't have Premium, so Spotlight can't play music";
 
+/// Asked again of an account that had none, and Spotify gave no answer.
+pub const DIDNT_SAY: &str = "Spotify didn't say whether this account has Premium. Try again in a moment";
+
 /// Spotify refuses what the developer app asks for, because of who made it.
 pub const OWNER_WITHOUT_PREMIUM: &str = "Spotify says this Client ID is from an account without Premium, and doesn't accept those. Paste one made with a Premium account. If you just upgraded, it can take a few hours to work.";
 
@@ -47,12 +50,14 @@ pub async fn follow(
 ) {
     loop {
         let has_premium = *premium.borrow_and_update();
-        if state.lock().unwrap().playback_engine_generation != engine_generation {
+        // Signing out takes the token first and the player a moment later.
+        let still_its_player = |guard: &AppState| guard.playback_engine_generation == engine_generation && guard.token.is_some();
+        if !still_its_player(&state.lock().unwrap()) {
             return;
         }
         match has_premium {
-            Some(true) => account_has_it(&ui_weak, &state),
-            Some(false) => return account_has_none(&ui_weak, &state, true),
+            Some(true) => account_has_it(&ui_weak, &state, still_its_player),
+            Some(false) => return account_has_none(&ui_weak, &state, still_its_player, true),
             None => {}
         }
         if premium.changed().await.is_err() {
@@ -61,24 +66,36 @@ pub async fn follow(
     }
 }
 
-fn account_has_it(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>) {
-    if !std::mem::take(&mut state.lock().unwrap().no_premium) {
-        return;
+fn account_has_it(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>, still_about_it: impl FnOnce(&AppState) -> bool) {
+    {
+        let mut guard = state.lock().unwrap();
+        if !still_about_it(&guard) || !std::mem::take(&mut guard.no_premium) {
+            return;
+        }
     }
     file_log("Premium: the account has it now");
-    let ui_weak = ui_weak.clone();
+    let (ui_weak, state) = (ui_weak.clone(), Arc::clone(state));
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
-            ui.set_no_premium(false);
+            ui.set_no_premium(state.lock().unwrap().no_premium);
         }
     });
 }
 
 /// Says so. The setup guide opens the first time. `stops_music` when the player may have been
 /// given some already, which then waits in the player bar. Else whoever asked for it is told.
-pub fn account_has_none(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>, stops_music: bool) {
+/// Nothing happens unless `still_about_it`: the account may have signed out meanwhile.
+pub fn account_has_none(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Arc<StateMutex<AppState>>,
+    still_about_it: impl FnOnce(&AppState) -> bool,
+    stops_music: bool,
+) {
     let is_news = {
         let mut guard = state.lock().unwrap();
+        if !still_about_it(&guard) {
+            return;
+        }
         !std::mem::replace(&mut guard.no_premium, true)
     };
     if stops_music {
@@ -110,6 +127,7 @@ pub fn account_has_none(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex
             }
         }
         if is_news {
+            ui.set_connect_error("".into());
             ui.invoke_show_account_trouble();
         }
     });
@@ -125,6 +143,10 @@ pub fn player_trouble(error: &anyhow::Error) -> Option<String> {
     let unreachable = playback_trouble(&said).starts_with("Couldn't reach Spotify");
     Some(if error.is::<NoPremium>() {
         as_sentence(NO_PREMIUM)
+    } else if said.contains(DIDNT_SAY) {
+        as_sentence(DIDNT_SAY)
+    } else if said.contains(auth::TOOK_TOO_LONG) {
+        "The sign-in in your browser wasn't finished in time. Try again.".to_string()
     } else if said.contains("error=access_denied") {
         "You didn't agree in the browser. Music can't play here until you do.".to_string()
     } else if said.contains("Failed to bind server") {
@@ -153,6 +175,10 @@ pub async fn set_up_player(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMute
     };
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
+        // Signing out happens on this thread, so from here on it can't come in between.
+        if state.lock().unwrap().session != session {
+            return;
+        }
         ui.set_player_ready(player_ready);
         let trouble = result.as_ref().err().and_then(player_trouble);
         if let Err(error) = &result {
@@ -163,9 +189,11 @@ pub async fn set_up_player(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMute
             ui.set_connect_stage("done".into());
             return;
         };
-        ui.set_connect_error(trouble.clone().into());
+        let no_premium = result.is_err_and(|error| error.is::<NoPremium>());
+        // The guide has more to say about that than this.
+        ui.set_connect_error(if no_premium { "" } else { trouble.as_str() }.into());
         ui.set_connect_stage("player-failed".into());
-        if result.is_err_and(|error| error.is::<NoPremium>()) {
+        if no_premium {
             ui.invoke_show_account_trouble();
         } else if ui.get_onboarding_step() == 0 || ui.get_show_settings() {
             // Connected from Settings, with the guide closed.
@@ -208,12 +236,31 @@ mod tests {
         // "Skip for now" is no trouble.
         assert_eq!(failed("Auth code param not found in URI http://localhost/login?error=cancelled"), None);
         assert!(failed("Auth code param not found in URI http://localhost/login?error=access_denied").unwrap().contains("didn't agree"));
+        // Left alone until it was given up, which nobody chose.
+        assert!(failed("Auth code param not found in URI http://localhost/login?error=took-too-long").unwrap().contains("in time"));
+        assert!(player_trouble(&anyhow!(DIDNT_SAY)).unwrap().contains("didn't say"));
+        assert_eq!(playback_trouble(DIDNT_SAY), DIDNT_SAY);
         assert!(failed("Failed to bind server to 127.0.0.1:5544 (in use)").unwrap().contains("still waiting"));
         assert!(failed("Failed to exchange code for access token (error sending request)").unwrap().contains("Couldn't reach"));
         assert!(failed("Failed to parse redirect URI from HTTP request").unwrap().contains("second sign-in"));
         assert!(player_trouble(&NoPremium.into()).unwrap().contains("doesn't have Premium"));
         // Nothing technical in any of them.
         assert_eq!(player_trouble(&anyhow!("os error 5")).unwrap(), "Spotify's player didn't start. Try again.");
+    }
+
+    /// What the player before said can come in just as its account signs out.
+    #[tokio::test]
+    async fn an_account_that_signed_out_is_not_in_trouble() {
+        let session = Session::new(SessionConfig::default(), None);
+        session.set_user_attribute("type", "open");
+        let state = Arc::new(StateMutex::new(AppState::new(AppConfig::default(), Vec::new())));
+        let generation = state.lock().unwrap().playback_engine_generation;
+        follow(session.premium(), slint::Weak::default(), Arc::clone(&state), generation).await;
+        assert!(!state.lock().unwrap().no_premium);
+        let token = TokenStore { access_token: "a".into(), refresh_token: "r".into(), expires_at_epoch: u64::MAX };
+        state.lock().unwrap().token = Some(token);
+        follow(session.premium(), slint::Weak::default(), Arc::clone(&state), generation).await;
+        assert!(state.lock().unwrap().no_premium);
     }
 
     /// The next start finds the sign-in kept, and nothing brings the player back by itself.

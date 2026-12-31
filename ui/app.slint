@@ -9962,7 +9962,7 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: connect-page.player-trouble ? (root.no_premium ? "Upgrading is done on Spotify's website. Press Check again once you have." : root.connect_error)
+                                        text: connect-page.player-trouble ? (root.no_premium && root.connect_error == "" ? "Upgrading is done on Spotify's website. Press Check again once you have." : root.connect_error)
                                             : root.connect_stage == "checking" ? "This takes a few seconds."
                                             : root.signed_in && !root.connect-busy ? (root.player_ready ? "Your library is here, and music plays on " + root.this-computer + "." : "Your library is here. Playing on " + root.this-computer + " is set up the first time you press play.")
                                             : root.connect_stage == "library" ? "Seeing an error from Spotify instead? Check the Client ID, and that the Redirect URI matches exactly."
