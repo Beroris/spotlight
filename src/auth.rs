@@ -41,7 +41,9 @@ pub fn cancel_sign_in() {
     });
 }
 
-pub async fn login(config: &AppConfig) -> Result<TokenStore> {
+/// `ask_who` has Spotify show which account the browser is signed in to, with a way to change it,
+/// rather than go on with that one.
+pub async fn login(config: &AppConfig, ask_who: bool) -> Result<TokenStore> {
     let (verifier, challenge) = pkce_pair();
     let redirect = config.redirect_uri.clone();
     let client_id = config.client_id.clone();
@@ -101,11 +103,12 @@ pub async fn login(config: &AppConfig) -> Result<TokenStore> {
     ].join(" ");
 
     let auth_url = format!(
-        "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={}&scope={}",
+        "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={}&scope={}{}",
         urlencoding::encode(&client_id),
         urlencoding::encode(&redirect),
         urlencoding::encode(&challenge),
-        urlencoding::encode(&scopes)
+        urlencoding::encode(&scopes),
+        if ask_who { "&show_dialog=true" } else { "" }
     );
 
     if let Err(error) = webbrowser::open(&auth_url) {
