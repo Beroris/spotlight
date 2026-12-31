@@ -21,19 +21,31 @@ struct CallbackQuery {
 /// The error from a sign-in stopped by `cancel_sign_in`.
 pub const CANCELLED: &str = "sign-in cancelled";
 
+/// In the error from a sign-in of the player that nobody finished.
+pub const TOOK_TOO_LONG: &str = "error=took-too-long";
+
 /// Stops whichever sign-in is waiting on the browser, as if the browser had come back without
 /// agreeing. librespot's waits in a way nothing else can interrupt, and holds up playing on this
 /// PC until it ends.
 pub fn cancel_sign_in() {
+    end_sign_in(&[(5543, "/callback/"), (5544, "/login")], "error=cancelled");
+}
+
+/// Stops the player's sign-in, which has waited long enough.
+pub fn give_up_player_sign_in() {
+    end_sign_in(&[(5544, "/login")], TOOK_TOO_LONG);
+}
+
+fn end_sign_in(waiting_at: &'static [(u16, &'static str)], why: &'static str) {
     use std::io::{Read, Write};
-    std::thread::spawn(|| {
-        for (port, path) in [(5543, "/callback/"), (5544, "/login")] {
+    std::thread::spawn(move || {
+        for (port, path) in waiting_at.iter().copied() {
             let address = SocketAddr::from(([127, 0, 0, 1], port));
             let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300)) else {
                 continue;
             };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let request = format!("GET {path}?error=cancelled HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+            let request = format!("GET {path}?{why} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
             if stream.write_all(request.as_bytes()).is_ok() {
                 let _ = stream.read(&mut [0u8; 1024]);
             }
@@ -41,7 +53,9 @@ pub fn cancel_sign_in() {
     });
 }
 
-pub async fn login(config: &AppConfig) -> Result<TokenStore> {
+/// `ask_who` has Spotify show which account the browser is signed in to, with a way to change it,
+/// rather than go on with that one.
+pub async fn login(config: &AppConfig, ask_who: bool) -> Result<TokenStore> {
     let (verifier, challenge) = pkce_pair();
     let redirect = config.redirect_uri.clone();
     let client_id = config.client_id.clone();
@@ -101,11 +115,12 @@ pub async fn login(config: &AppConfig) -> Result<TokenStore> {
     ].join(" ");
 
     let auth_url = format!(
-        "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={}&scope={}",
+        "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={}&scope={}{}",
         urlencoding::encode(&client_id),
         urlencoding::encode(&redirect),
         urlencoding::encode(&challenge),
-        urlencoding::encode(&scopes)
+        urlencoding::encode(&scopes),
+        if ask_who { "&show_dialog=true" } else { "" }
     );
 
     if let Err(error) = webbrowser::open(&auth_url) {

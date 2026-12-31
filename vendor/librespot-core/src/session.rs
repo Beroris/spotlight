@@ -3,7 +3,6 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    process::exit,
     sync::{Arc, OnceLock, RwLock, Weak},
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -37,7 +36,7 @@ use pin_project_lite::pin_project;
 use quick_xml::events::Event;
 use thiserror::Error;
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{Duration as TokioDuration, Instant as TokioInstant, Sleep, sleep},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -55,6 +54,28 @@ pub enum SessionError {
     NotConnected,
     #[error("packet {0} unknown")]
     Packet(u8),
+    /// Spotlight: Spotify lets no other app play music on this account.
+    #[error("the account doesn't have Spotify Premium")]
+    NoPremium,
+}
+
+/// Spotlight: whether what went wrong is that the account has no Premium. Spotify can say so in
+/// turning the sign-in down, or once signed in.
+pub fn is_no_premium(error: &Error) -> bool {
+    matches!(
+        error.error.downcast_ref::<SessionError>(),
+        Some(
+            SessionError::NoPremium
+                | SessionError::AuthenticationError(AuthenticationError::LoginFailed(
+                    ErrorCode::PremiumAccountRequired
+                ))
+        )
+    ) || matches!(
+        error.error.downcast_ref::<AuthenticationError>(),
+        Some(AuthenticationError::LoginFailed(
+            ErrorCode::PremiumAccountRequired
+        ))
+    )
 }
 
 impl From<SessionError> for Error {
@@ -64,6 +85,7 @@ impl From<SessionError> for Error {
             SessionError::IoError(_) => Error::unavailable(err),
             SessionError::NotConnected => Error::unavailable(err),
             SessionError::Packet(_) => Error::unimplemented(err),
+            SessionError::NoPremium => Error::permission_denied(err),
         }
     }
 }
@@ -100,6 +122,8 @@ struct SessionData {
 struct SessionInternal {
     config: SessionConfig,
     data: RwLock<SessionData>,
+    /// Spotlight: whether the account has Premium, `None` until Spotify has said.
+    premium: watch::Sender<Option<bool>>,
 
     http_client: HttpClient,
     tx_connection: OnceLock<mpsc::UnboundedSender<(u8, Vec<u8>)>>,
@@ -145,6 +169,7 @@ impl Session {
         Self(Arc::new(SessionInternal {
             config,
             data: RwLock::new(session_data),
+            premium: watch::Sender::new(None),
             http_client,
             tx_connection: OnceLock::new(),
             cache: cache.map(Arc::new),
@@ -361,15 +386,32 @@ impl Session {
         );
     }
 
-    fn check_catalogue(attributes: &UserAttributes) {
-        if let Some(account_type) = attributes.get("type") {
-            if account_type != "premium" {
-                error!("librespot does not support {account_type:?} accounts.");
-                info!("Please support Spotify and your artists and sign up for a premium account.");
+    /// Spotlight: an account without Premium ends the session, where librespot closed the whole
+    /// app. `premium` says why it ended.
+    fn check_catalogue(&self, attributes: &UserAttributes) {
+        let Some(account_type) = attributes.get("type") else {
+            return;
+        };
+        let has_premium = account_type == "premium";
+        if !has_premium {
+            error!("Spotify lets no other app play music on {account_type:?} accounts.");
+            self.shutdown();
+        }
+        // Told last, so that whoever it wakes finds the session ended.
+        self.0.premium.send_replace(Some(has_premium));
+    }
 
-                // TODO: logout instead of exiting
-                exit(1);
-            }
+    /// Spotlight: whether the account has Premium, `None` until Spotify has said. It says so
+    /// right after signing in, and again when it changes. Without it the session ends.
+    pub fn premium(&self) -> watch::Receiver<Option<bool>> {
+        self.0.premium.subscribe()
+    }
+
+    /// Spotlight: an error once Spotify has said that the account has no Premium.
+    pub fn check_premium(&self) -> Result<(), Error> {
+        match *self.0.premium.borrow() {
+            Some(false) => Err(SessionError::NoPremium.into()),
+            _ => Ok(()),
         }
     }
 
@@ -597,7 +639,7 @@ impl Session {
     pub fn set_user_attribute(&self, key: &str, value: &str) -> Option<String> {
         let mut dummy_attributes = UserAttributes::new();
         dummy_attributes.insert(key.to_owned(), value.to_owned());
-        Self::check_catalogue(&dummy_attributes);
+        self.check_catalogue(&dummy_attributes);
 
         self.0
             .data
@@ -609,7 +651,7 @@ impl Session {
     }
 
     pub fn set_user_attributes(&self, attributes: UserAttributes) {
-        Self::check_catalogue(&attributes);
+        self.check_catalogue(&attributes);
 
         self.0
             .data
@@ -844,7 +886,7 @@ where
                 }
 
                 trace!("Received product info: {user_attributes:#?}");
-                Session::check_catalogue(&user_attributes);
+                session.check_catalogue(&user_attributes);
 
                 session
                     .0
@@ -953,5 +995,59 @@ where
         }
 
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod no_premium_tests {
+    use super::*;
+    use futures_util::{FutureExt, stream};
+
+    const FREE: &str = "<products><product><type>open</type><autoplay>1</autoplay></product></products>";
+    const PREMIUM: &str = "<products><product><type>premium</type></product></products>";
+
+    /// A session that Spotify has told this about its account, as it does right after signing in.
+    fn told(product_info: &'static str) -> Session {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let session = Session::new(SessionConfig::default(), None);
+            let packet = (PacketType::ProductInfo as u8, Bytes::from_static(product_info.as_bytes()));
+            let from_spotify = stream::iter([Ok::<_, io::Error>(packet)]).chain(stream::pending());
+            let _ = Box::pin(DispatchTask::new(session.weak(), Box::pin(from_spotify))).now_or_never();
+            session
+        })
+    }
+
+    #[test]
+    fn an_account_without_premium_ends_the_session_and_not_the_app() {
+        let free = told(FREE);
+        assert!(free.is_invalid());
+        assert_eq!(*free.premium().borrow(), Some(false));
+        assert!(is_no_premium(&free.check_premium().unwrap_err()));
+
+        let premium = told(PREMIUM);
+        assert!(!premium.is_invalid());
+        assert_eq!(*premium.premium().borrow(), Some(true));
+        assert!(premium.check_premium().is_ok());
+
+        // Nothing said of it yet.
+        let unknown = told("<products><product><autoplay>1</autoplay></product></products>");
+        assert!(!unknown.is_invalid() && unknown.premium().borrow().is_none());
+    }
+
+    #[test]
+    fn premium_that_runs_out_while_signed_in_ends_the_session_too() {
+        let session = told(PREMIUM);
+        session.set_user_attribute("type", "open");
+        assert!(session.is_invalid());
+        assert_eq!(*session.premium().borrow(), Some(false));
+    }
+
+    #[test]
+    fn a_sign_in_turned_down_for_want_of_premium_is_told_from_others() {
+        let turned_down = |code| Error::from(AuthenticationError::LoginFailed(code));
+        assert!(is_no_premium(&turned_down(ErrorCode::PremiumAccountRequired)));
+        assert!(!is_no_premium(&turned_down(ErrorCode::BadCredentials)));
+        assert!(!is_no_premium(&SessionError::NotConnected.into()));
     }
 }

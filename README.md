@@ -4,6 +4,10 @@ A Spotify player for Windows, the Mac and Linux that feels instant. It's native 
 with no browser inside, it animates at your monitor's full refresh rate, and when you leave it
 alone it all but disappears: no frames drawn, next to no CPU, and its idle memory handed back.
 
+**You need Spotify Premium.** Spotify only lets apps like this one play music for Premium
+accounts, and the Spotify app you make while setting up only works if the account that made it has
+Premium. With a free account, Spotlight can't play anything.
+
 ## Install
 
 Download **`Spotlight-1.13.0-Setup.exe`** from the
@@ -14,7 +18,7 @@ Uninstall it from Settings → Apps.
 Rather not install anything? Take **`Spotlight-1.13.0-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
-You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
+You need Spotify Premium and Windows 10 (version 1809) or later, 64-bit.
 
 ### On a Mac
 
@@ -57,8 +61,8 @@ Spotlight signs in through a Spotify app of your own, which takes a minute to ma
 guide walks you through it the first time Spotlight opens, and opens again whenever you're
 signed out. By hand:
 
-1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard) and create an app.
-   If you already have one, you can use that.
+1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard), sign in
+   with your Premium account and create an app. If you already have one, you can use that.
 2. Add this redirect URI to it, exactly:
 
    ```text

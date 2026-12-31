@@ -129,7 +129,7 @@ impl PlaybackEngine {
             credentials,
             player,
             mixer,
-        ).await?;
+        ).await.map_err(crate::premium::why_no_player)?;
 
         // The Connect loop ends for good when the connection to Spotify drops, as after
         // sleep or a network blip, and the device vanishes from Spotify's list with it.
@@ -153,6 +153,11 @@ impl PlaybackEngine {
     /// The connection to Spotify, for reading what the public API doesn't offer.
     pub fn session(&self) -> Session {
         self.session.clone()
+    }
+
+    /// Whether the account has Premium, `None` until Spotify has said. Without it the player stops.
+    pub fn premium(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
+        self.session.premium()
     }
 
     pub fn take_player_events(&mut self) -> Option<PlayerEventChannel> {

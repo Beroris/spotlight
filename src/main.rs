@@ -28,6 +28,7 @@ mod mix;
 mod models;
 mod own_player;
 mod playback;
+mod premium;
 mod remote;
 mod saved_mixes;
 mod scrobble;
@@ -237,6 +238,11 @@ struct AppState {
     /// The settings that player was made with.
     player_made_with: Option<MadeWith>,
     local_playback_start_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Spotify said that the account has no Premium, so this computer's player is only started
+    /// when asked for, in case that changed.
+    no_premium: bool,
+    /// The next sign-in is to be with another account than the browser's.
+    ask_who_signs_in: bool,
     track_start_generation: u64,
     track_start_lock: Arc<tokio::sync::Mutex<()>>,
     /// The session whose library refresh is under way. One left over from an account that
@@ -454,6 +460,8 @@ impl AppState {
             playback_engine_generation: 0,
             player_made_with: None,
             local_playback_start_lock: Arc::new(tokio::sync::Mutex::new(())),
+            no_premium: false,
+            ask_who_signs_in: false,
             track_start_generation: 0,
             track_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             library_refresh_in_flight: None,
@@ -1818,6 +1826,10 @@ fn main() -> Result<()> {
                 let ui_weak_error = ui_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak_error.upgrade() {
+                        // The setup guide says so.
+                        if error.is::<premium::NoPremium>() {
+                            return;
+                        }
                         ui.set_player_status("Local player failed".into());
                         append_log(&ui, &format!("Startup local playback restore failed: {error}"));
                     }
@@ -2167,6 +2179,37 @@ fn bind_callbacks(
     });
     ui.on_copy_text(|text| window_chrome::copy_text(text.as_str()));
     ui.on_cancel_sign_in(auth::cancel_sign_in);
+    let ui_weak = ui.as_weak();
+    ui.on_set_up_player({
+        let state = Arc::clone(&state);
+        let runtime = Arc::clone(&runtime);
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            // Signed in already, it only looks again. The browser opens if that sign-in has run
+            // out, and the guide then says so.
+            let signed_in = state.lock().unwrap().local_playback_token.is_some();
+            ui.set_connect_stage(if signed_in { "checking" } else { "player" }.into());
+            runtime.spawn(premium::set_up_player(ui_weak.clone(), Arc::clone(&state)));
+        }
+    });
+    let ui_weak = ui.as_weak();
+    ui.on_use_another_account({
+        let state = Arc::clone(&state);
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.invoke_sign_out();
+            // The app made with the account before only lets that one in, and Spotify takes no
+            // app from an account without Premium.
+            ui.set_client_id("".into());
+            {
+                let mut guard = state.lock().unwrap();
+                guard.ask_who_signs_in = true;
+                guard.config.client_id.clear();
+                config::save_config_background(&guard.config);
+            }
+            ui.set_onboarding_step(2);
+        }
+    });
     ui.on_client_id_problem(|text| client_id_problem(text.as_str()).into());
 
     let ui_weak = ui.as_weak();
@@ -2568,6 +2611,7 @@ fn bind_callbacks(
                     // still waiting to count doesn't count for whoever comes next.
                     guard.config.account_id = None;
                     guard.account_asked_at = None;
+                    guard.no_premium = false;
                     guard.play_watch.stopped();
                     guard.liked_answers.clear();
                     guard.heart_presses = Default::default();
@@ -2634,7 +2678,9 @@ fn bind_callbacks(
                 ui.set_player_status("Offline".into());
                 ui.set_sync_trouble("".into());
                 ui.set_signed_in(false);
+                ui.set_no_premium(false);
                 ui.set_connect_stage("".into());
+                ui.set_connect_error("".into());
                 ui.set_player_ready(false);
                 ui.set_show_settings(false);
                 ui.set_onboarding_step(if ui.get_client_id().trim().is_empty() { 1 } else { 3 });
@@ -2709,14 +2755,28 @@ fn bind_callbacks(
                     return;
                 }
                 spotify::requests_are_for(&config_snapshot.client_id);
-                match auth::login(&config_snapshot).await {
+                let ask_who = state.lock().unwrap().ask_who_signs_in;
+                match auth::login(&config_snapshot, ask_who).await {
                     Ok(token) => {
                         // Signed in to another account this time: the one before signs out
                         // first, so its player, library and Next up don't carry over to this one.
                         // Only an account known to be the same one keeps them. If either can't
                         // be told, it signs out too: signing the player in again is better than
                         // playing on someone else's.
-                        let now_signed_in = spotify_api.account_id(&token).await.ok();
+                        let asked = spotify_api.account_id(&token).await;
+                        if asked.as_ref().is_err_and(spotify::wants_premium) {
+                            file_log("Connect: Spotify takes nothing from this Client ID, as its owner has no Premium");
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_weak.upgrade() {
+                                    ui.set_connection_status("Connect failed".into());
+                                    ui.set_connect_error(premium::OWNER_WITHOUT_PREMIUM.into());
+                                    ui.set_connect_stage("failed".into());
+                                    ui.invoke_show_account_trouble();
+                                }
+                            });
+                            return;
+                        }
+                        let now_signed_in = asked.ok();
                         let (signed_in_before, other_account) = {
                             let guard = state.lock().unwrap();
                             let signed_in_before = guard.token.is_some() || guard.local_playback_token.is_some();
@@ -2761,6 +2821,7 @@ fn bind_callbacks(
                             guard.mix.clear();
                             guard.playing_source = None;
                             guard.token = Some(token.clone());
+                            guard.ask_who_signs_in = false;
                             guard.config.token = Some(token.clone());
                             // Known now, so a Reconnect straight after can still tell.
                             guard.config.account_id = now_signed_in.clone();
@@ -2783,18 +2844,7 @@ fn bind_callbacks(
 
                         let state_clone = Arc::clone(&state);
                         let spotify_clone = spotify_api.clone();
-                        let player = ensure_local_playback(Arc::clone(&state), ui_weak.clone()).await;
-                        let player_ready = state.lock().unwrap().local_playback_token.is_some();
-                        let ui_weak_ready = ui_weak.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_weak_ready.upgrade() {
-                                ui.set_player_ready(player_ready);
-                                ui.set_connect_stage("done".into());
-                                if let Err(error) = player {
-                                    append_log(&ui, &format!("Playing on this PC isn't set up: {error}"));
-                                }
-                            }
-                        });
+                        premium::set_up_player(ui_weak.clone(), Arc::clone(&state)).await;
 
                         let _ = refresh_everything(ui_weak, state_clone, spotify_clone, true, true, false).await;
                     }
@@ -12963,7 +13013,7 @@ async fn refresh_everything(
                 let guard = state.lock().unwrap();
                 (guard.local_device_id.is_some(), guard.config.plays_here)
             };
-            let status = if !plays_here { "Music plays on other devices only" } else if device_ready { "Local player ready" } else { "Waiting for local player" };
+            let status = if ui.get_no_premium() { "No Spotify Premium" } else if !plays_here { "Music plays on other devices only" } else if device_ready { "Local player ready" } else { "Waiting for local player" };
             ui.set_player_status(status.into());
             if log_refresh {
                 let device_log = if device_summary.is_empty() {
@@ -14124,6 +14174,8 @@ async fn watch_for_wake(ui_weak: slint::Weak<AppWindow>, state: Arc<StateMutex<A
                         }
                         match start_local_playback(Arc::clone(&state), ui_weak.clone(), false).await {
                             Ok(()) => break,
+                            // Only an upgrade helps, and a press of play notices one.
+                            Err(error) if error.is::<premium::NoPremium>() => break,
                             Err(error) => {
                                 file_log(&format!("Woke: this computer's player didn't start yet ({error})"));
                                 tokio::time::sleep(delay).await;
@@ -14791,6 +14843,14 @@ async fn sign_in_for_player(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateM
         guard.signing_in_player = true;
         guard.on_its_way_here().is_some()
     };
+    {
+        let ui_weak = ui_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade().filter(|ui| ui.get_connect_stage() == "checking") {
+                ui.set_connect_stage("player".into());
+            }
+        });
+    }
     if music_waits {
         let ui_weak = ui_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -14801,7 +14861,7 @@ async fn sign_in_for_player(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateM
     }
     let unfinished = tokio::spawn(async {
         tokio::time::sleep(WITHIN).await;
-        auth::cancel_sign_in();
+        auth::give_up_player_sign_in();
     });
     let token = auth::login_for_local_playback(client_id).await;
     unfinished.abort();
@@ -14832,6 +14892,7 @@ async fn ensure_local_playback(
 /// browser sign-in, which never pops up unasked.
 fn restart_local_player_when_it_stops(
     finished: tokio::sync::oneshot::Receiver<()>,
+    premium: tokio::sync::watch::Receiver<Option<bool>>,
     state: Arc<StateMutex<AppState>>,
     ui_weak: slint::Weak<AppWindow>,
     engine_generation: u64,
@@ -14839,6 +14900,9 @@ fn restart_local_player_when_it_stops(
     tokio::spawn(async move {
         // An error only means the player went without saying so; it has stopped all the same.
         let _ = finished.await;
+        if *premium.borrow() == Some(false) {
+            return; // It would stop at once again. `premium::follow` says so.
+        }
         // The session as it is now: Reconnect starts a new one and leaves the player be.
         let session = {
             let guard = state.lock().unwrap();
@@ -14869,6 +14933,9 @@ fn restart_local_player_when_it_stops(
             match start_local_playback(Arc::clone(&state), ui_weak.clone(), false).await {
                 Ok(()) => return,
                 Err(error) => {
+                    if error.is::<premium::NoPremium>() {
+                        return;
+                    }
                     let gave_up = error.downcast_ref::<auth::SignInExpired>().is_some();
                     let message = if gave_up {
                         "This PC's player stopped and needs signing in again. Press play here to sign in.".to_string()
@@ -14901,8 +14968,12 @@ async fn start_local_playback(
     let session = state.lock().unwrap().session;
     {
         let mut guard = state.lock().unwrap();
-        if guard.own_player_runs() {
+        // One whose account turned out to have no Premium is about to stop.
+        if guard.own_player_runs() && !guard.no_premium {
             return Ok(());
+        }
+        if guard.no_premium && !allow_browser_sign_in {
+            return Err(premium::NoPremium.into());
         }
         if let Some(engine) = guard.playback_engine.take() {
             engine.shutdown();
@@ -14921,6 +14992,9 @@ async fn start_local_playback(
 
     let config_snapshot = state.lock().unwrap().config.clone();
     let local_client_id = librespot_core::config::SessionConfig::default().client_id;
+    // A new account, or one that had no Premium: whether it has is waited for, as music sent to
+    // a player that is about to stop would only go quiet. Others are taken at their last word.
+    let mut premium_in_doubt = state.lock().unwrap().no_premium;
     let local_playback_token = {
         let existing = state.lock().unwrap().local_playback_token.clone();
         if let Some(existing) = existing {
@@ -14932,6 +15006,7 @@ async fn start_local_playback(
                     Err(error) if error.downcast_ref::<auth::SignInExpired>().is_none() => return Err(error),
                     Err(error) if !allow_browser_sign_in => return Err(error),
                     Err(_) => {
+                        premium_in_doubt = true;
                         let local_token = sign_in_for_player(&ui_weak, &state, &local_client_id).await?;
                         keep_local_playback_token(&state, session, local_token)?
                     }
@@ -14943,6 +15018,7 @@ async fn start_local_playback(
             if !allow_browser_sign_in {
                 return Err(auth::SignInExpired::needed().into());
             }
+            premium_in_doubt = true;
             let local_token = sign_in_for_player(&ui_weak, &state, &local_client_id).await?;
             keep_local_playback_token(&state, session, local_token)?
         }
@@ -14953,7 +15029,7 @@ async fn start_local_playback(
     // to it, undoing a mute or a change made from a phone, and to full when volumes aren't
     // remembered.
     let startup_volume = state.lock().unwrap().local_volume_percent.clamp(0, 100);
-    let (events, finished, hearts, on_here, engine_generation) = loop {
+    let (events, finished, hearts, on_here, has_premium, engine_generation) = loop {
         let settings = made_with(&state.lock().unwrap().config);
         let (audio_quality, normalize_volume, volume_from, similar_songs, song_cache_gb, plays_here) = settings.clone();
         let song_cache = (song_cache_gb > 0)
@@ -14974,6 +15050,10 @@ async fn start_local_playback(
         )
         .await {
             Ok(engine) => engine,
+            Err(error) if error.is::<premium::NoPremium>() => {
+                premium::account_has_none(&ui_weak, &state, |guard| ensure_same_session(guard, session).is_ok(), false);
+                return Err(error);
+            }
             Err(error) => {
                 let message = error.to_string();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -14986,6 +15066,24 @@ async fn start_local_playback(
                 return Err(error);
             }
         };
+        if premium_in_doubt {
+            match premium::is_known(engine.premium(), Duration::from_secs(5)).await {
+                Some(true) => {}
+                Some(false) => {
+                    engine.shutdown();
+                    premium::account_has_none(&ui_weak, &state, |guard| ensure_same_session(guard, session).is_ok(), false);
+                    return Err(premium::NoPremium.into());
+                }
+                // One that had none is only taken at its word that it has it now. For a new
+                // one, `premium::follow` says so once it's known.
+                None if state.lock().unwrap().no_premium => {
+                    engine.shutdown();
+                    return Err(anyhow!(premium::DIDNT_SAY));
+                }
+                None => {}
+            }
+        }
+        let has_premium = engine.premium();
         let events = engine.take_player_events();
         let finished = engine.take_finished_signal();
         let hearts = engine.take_hearts();
@@ -15015,7 +15113,7 @@ async fn start_local_playback(
             }
         };
         match taken_on {
-            Ok(generation) => break (events, finished, hearts, on_here, generation),
+            Ok(generation) => break (events, finished, hearts, on_here, has_premium, generation),
             // One with the new answer is started.
             Err(engine) => engine.shutdown(),
         }
@@ -15033,8 +15131,9 @@ async fn start_local_playback(
         tokio::spawn(hearts::follow(hearts, ui_weak.clone(), Arc::clone(&state), engine_generation));
     }
     if let Some(finished) = finished {
-        restart_local_player_when_it_stops(finished, Arc::clone(&state), ui_weak.clone(), engine_generation);
+        restart_local_player_when_it_stops(finished, has_premium.clone(), Arc::clone(&state), ui_weak.clone(), engine_generation);
     }
+    tokio::spawn(premium::follow(has_premium, ui_weak.clone(), Arc::clone(&state), engine_generation));
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_connection_status("Connected".into());
@@ -17426,6 +17525,12 @@ fn playback_trouble(detail: &str) -> String {
     let has = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
     if let Some(at) = detail.find(spotify::ASKED_TO_WAIT) {
         return detail[at..].to_string();
+    }
+    if detail.contains(premium::NO_PREMIUM) {
+        return premium::NO_PREMIUM.to_string();
+    }
+    if detail.contains(premium::DIDNT_SAY) {
+        return premium::DIDNT_SAY.to_string();
     }
     if detail.contains(NOTHING_STARTED) || detail == OTHER_MUSIC_MEANWHILE {
         return detail.to_string();
