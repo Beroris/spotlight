@@ -1,5 +1,6 @@
 //! Control from other apps: assistants such as Claude or Mia play, pause and choose music
-//! here, over the home network. Off until it's switched on in Settings.
+//! here, over the home network. Off until it's switched on in Settings. A device with an address
+//! out on the internet gets no answer, but any network Spotlight's computer joins can reach it.
 //!
 //! Three doors, all behind the same key:
 //! - `/mcp`, a Model Context Protocol server over plain HTTP (JSON answers, no streams), so an
@@ -10,12 +11,13 @@
 //!
 //! What the tools do is up to `main.rs`, which hands over a `Handler`.
 
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::{Arc, LazyLock, Mutex}, time::{Duration, Instant, SystemTime}};
+use std::{future::Future, net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, LazyLock, Mutex}, time::{Duration, Instant, SystemTime}};
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -133,9 +135,11 @@ async fn serve_on(address: SocketAddr, key: Option<String>, handler: Handler) ->
         .route("/api/hello", get(hello))
         .route("/api/tool/:name", post(api_tool))
         .route("/api/changes", get(api_changes))
-        .with_state(shared);
+        .with_state(shared)
+        // Around everything else, so that nothing they send is read.
+        .layer(middleware::from_fn(only_nearby));
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {
                 let _ = stop_rx.await;
             })
@@ -166,6 +170,25 @@ struct Shared {
 #[derive(Deserialize)]
 struct KeyQuery {
     key: Option<String>,
+}
+
+async fn only_nearby(ConnectInfo(from): ConnectInfo<SocketAddr>, request: axum::extract::Request, next: Next) -> Response {
+    // Some offices and universities give computers addresses from the internet. One of those still
+    // answers itself.
+    if !is_nearby(from.ip()) && lan_address() != Some(from.ip()) {
+        return (StatusCode::FORBIDDEN, "Spotlight only answers private addresses.").into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether an address is one that networks give out themselves, at home or in a VPN, and not one
+/// on the internet, as when a router passes the port on.
+fn is_nearby(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        // 100.64.0.0/10 is what Tailscale gives a person's own devices.
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
 }
 
 /// The key, from `Authorization: Bearer` or the link's `?key=`.
@@ -869,6 +892,16 @@ mod tests {
 
     /// There is one server, so the tests that run it take turns.
     static TURNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn answers_private_addresses_only() {
+        for near in ["127.0.0.1", "192.168.1.20", "10.0.0.5", "172.16.4.4", "169.254.1.1", "100.100.1.2", "::1", "fe80::1", "fd00::5", "::ffff:192.168.1.20"] {
+            assert!(is_nearby(near.parse().unwrap()), "{near}");
+        }
+        for far in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "100.63.0.1", "2001:4860::8888", "::ffff:8.8.8.8"] {
+            assert!(!is_nearby(far.parse().unwrap()), "{far}");
+        }
+    }
 
     /// The real server, on this computer only, with a handler that says what it was asked.
     #[tokio::test]

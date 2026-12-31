@@ -32,6 +32,7 @@ mod remote;
 mod saved_mixes;
 mod scrobble;
 mod spotify;
+mod start_over;
 mod startup_entry;
 mod state_lock;
 mod taskbar;
@@ -1152,6 +1153,13 @@ fn utc_timestamp(time: std::time::SystemTime) -> String {
 }
 
 fn main() -> Result<()> {
+    // From here on Windows' DLLs come from Windows' own folder, never from beside a copy of
+    // Spotlight run from the downloads. `build.rs` sees to those loaded before this.
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     // Before anything starts a thread.
     #[cfg(target_os = "linux")]
     window_chrome::choose_graphics_setup();
@@ -1183,6 +1191,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    let not_removed = start_over::if_asked();
     #[cfg(target_os = "windows")]
     window_chrome::load_graphics_driver();
     memory_trim::start();
@@ -1197,6 +1206,9 @@ fn main() -> Result<()> {
     window_chrome::prepare()?;
     let ui = AppWindow::new()?;
     keep_icons(&ui);
+    if !not_removed.is_empty() {
+        append_log(&ui, &format!("Reset failed to remove {}", not_removed.join(", ")));
+    }
     ui.set_is_mac(cfg!(target_os = "macos"));
     ui.set_is_linux(cfg!(target_os = "linux"));
     #[cfg(target_os = "linux")]
@@ -2645,29 +2657,21 @@ fn bind_callbacks(
             }
             ALBUM_ART_IMAGES.with(|cached| cached.borrow_mut().clear());
             PLAYLIST_COVERS.with(|cached| cached.borrow_mut().clear());
-            if let Ok(dir) = config::config_dir() {
-                let _ = std::fs::remove_dir_all(dir.join("album-art"));
-                // Recently played, for every account that signed in here.
-                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with("history") && name.ends_with(".json") {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
-                }
+            // The rest goes as Spotlight opens again, when nothing has a file open or writes one
+            // more. The theme, the window and the shortcuts start from the defaults then too.
+            if let Err(error) = start_over::ask() {
+                append_log(&ui, &format!("Reset failed after your settings and sign-in: {error}"));
+                return;
             }
-            // Everything else, from the theme to the window and the shortcuts, starts again from
-            // the defaults too, as on a first run. Opening again is the sure way to get that.
             if let Ok(exe) = std::env::current_exe() {
-                let reopened = std::process::Command::new(exe)
+                let _ = std::process::Command::new(exe)
                     .arg(updates::AFTER_UPDATE_ARG)
                     .arg(std::process::id().to_string())
                     .spawn();
-                if reopened.is_ok() {
-                    config::exit_after_saving();
-                }
             }
-            ui.set_status_log("Ready.".into());
-            append_log(&ui, "Reset app data. Open Spotlight again to start afresh.");
+            // Also when it couldn't be opened again: whatever is done here from now on would go
+            // too, the next time it opens.
+            config::exit_after_saving();
         }
     });
 
@@ -15046,8 +15050,8 @@ async fn start_local_playback(
     Ok(())
 }
 
-fn full_track_from_audio_item(audio_item: &librespot::metadata::audio::AudioItem) -> FullTrack {
-    use librespot::metadata::audio::UniqueFields;
+fn full_track_from_audio_item(audio_item: &librespot_metadata::audio::AudioItem) -> FullTrack {
+    use librespot_metadata::audio::UniqueFields;
 
     let (artists, album_name) = match &audio_item.unique_fields {
         UniqueFields::Track { artists, album, .. } => (

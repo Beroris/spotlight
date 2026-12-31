@@ -7931,7 +7931,7 @@ export component AppWindow inherits Window {
                                                 title: "Other apps";
                                                 SettingToggle {
                                                     label: "Control from other apps";
-                                                    description: "Let assistants like Claude play, pause and choose music here, from this computer or another on your network.";
+                                                    description: "Let assistants like Claude play, pause and choose music here, from this computer or another on the same network. Switch it off on networks you share with strangers.";
                                                     checked <=> root.remote_control;
                                                     toggled => { root.remote_control_changed(root.remote_control); }
                                                 }
@@ -8161,7 +8161,7 @@ export component AppWindow inherits Window {
                                                 title: "Start over";
                                                 SettingRow {
                                                     label: "Reset app data";
-                                                    description: "Erases your settings and sign-in on " + root.this-computer + ".";
+                                                    description: "Erases your settings, sign-in, listening history, saved mixes and songs on " + root.this-computer + ".";
                                                     control-width: 170px;
                                                     TextButton {
                                                         x: 170px - self.width;

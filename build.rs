@@ -16,6 +16,16 @@ fn main() {
     #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_icon().expect("embed windows icon");
+        // The DLLs Spotlight is linked to come from Windows' own folder. `main` sees to the rest.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+            // These bring in others by name, without saying where from. Loaded when they're first
+            // used and not before `main`, they do so after `main` has said it.
+            for dll in ["advapi32.dll", "opengl32.dll", "powrprof.dll", "secur32.dll"] {
+                println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+            }
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        }
     }
 }
 

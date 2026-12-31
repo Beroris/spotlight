@@ -5,7 +5,9 @@ you: "play NF", "skip this", "put on my gym playlist", "what's this song?". It s
 [Model Context Protocol](https://modelcontextprotocol.io), so Claude and other assistants
 that know MCP only need a link. Anything else can use the same tools over plain HTTP.
 
-It's off until you switch it on, and it only answers on your home network.
+It's off until you switch it on. Then it answers devices on the same network as this computer, if
+they have the key, and never an address on the internet. That goes for any network, so on a laptop
+switch it off before you join one you share with strangers, such as a café's.
 
 ## Switch it on
 
@@ -110,6 +112,8 @@ computer's own player, also while Spotify has Spotlight wait.
 
 ## Notes
 
-- It listens on port 4128, beside the home hub's 4127. Over plain HTTP, so keep it to your
-  home network: don't forward the port on your router.
+- It listens on port 4128, beside the home hub's 4127. It's plain HTTP, so someone who can listen in
+  on the network can read the link's key while it's used. Keep it to networks you trust.
+- It answers private addresses only (such as 192.168.x.x and 10.x.x.x, and Tailscale's 100.64.0.0/10).
+  Don't forward the port on your router.
 - What it was asked to do is noted in `spotlight.log`, in lines that start with "Remote:".

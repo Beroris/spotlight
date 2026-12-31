@@ -157,11 +157,14 @@ Leave out `--install` to only build, into `dist/linux` and the download beside i
 
 ## Notes
 
-- Settings, the sign-in, saved covers, where the music was left and the last 50 songs played here live in
-  `%LOCALAPPDATA%\Spotlight`, or in "Spotlight settings" beside the portable copy. The sign-in
-  tokens are stored unencrypted.
+- Settings, the sign-in, saved covers and songs, your mixes, where the music was left and what was
+  played here live in `%LOCALAPPDATA%\Spotlight`, or in "Spotlight settings" beside the portable
+  copy. The sign-in tokens are stored unencrypted. To erase it all, switch on
+  Developer options in Settings, then use Reset app data on the Developer page.
 - Spotify doesn't count songs that Spotlight plays: they don't reach your Spotify listening
-  history, Wrapped or Last.fm. Spotlight keeps its own list for Recently played.
+  history or Wrapped, or a Last.fm account you linked to Spotify. Spotlight keeps its own list for
+  Recently played, and sends your plays to ListenBrainz or your own hub only if you connect one.
+  The downloads can't send to Last.fm: that needs a build with your own Last.fm API key.
 - If Spotlight ever closes on an error, what went wrong is in `crash.log` in that same folder.
 - The update check asks GitHub's public API for the latest release. It sends nothing about you.
 - Sound goes through librespot. The Web API login asks Spotify for these permissions:

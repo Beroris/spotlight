@@ -1,5 +1,4 @@
 use anyhow::Result;
-use librespot::discovery::Discovery;
 use librespot_connect::{ConnectConfig, Heart, Spirc};
 use librespot_core::{authentication::Credentials, config::DeviceType, Session, SessionConfig};
 use librespot_playback::{
@@ -42,8 +41,6 @@ pub fn set_volume_now(volume_percent: u16) {
 
 pub struct PlaybackEngine {
     session: Session,
-    /// `None` while no music plays on this computer: it tells the network around that it does.
-    _discovery: Option<Discovery>,
     takes_music: bool,
     _spirc: Spirc,
     _spirc_task: JoinHandle<()>,
@@ -70,14 +67,6 @@ impl PlaybackEngine {
         let credentials = Credentials::with_access_token(access_token);
         let mut session_config = SessionConfig::default();
         session_config.client_id = client_id;
-        let discovery = takes_music
-            .then(|| {
-                Discovery::builder(session_config.device_id.clone(), session_config.client_id.clone())
-                    .name(device_name.clone())
-                    .device_type(DeviceType::Computer)
-                    .launch()
-            })
-            .transpose()?;
         // Songs played before are kept on disk, still as Spotify's encrypted files, so a replay
         // starts at once and uses no data. Past the limit, the ones played longest ago go.
         let cache = song_cache.and_then(|(folder, limit_bytes)| {
@@ -152,7 +141,6 @@ impl PlaybackEngine {
 
         Ok(Self {
             session,
-            _discovery: discovery,
             takes_music,
             _spirc: spirc,
             _spirc_task: handle,
