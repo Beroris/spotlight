@@ -8017,7 +8017,7 @@ export component AppWindow inherits Window {
                                             SettingsGroup {
                                                 SettingRow {
                                                     label: "Spotify";
-                                                    description: !root.signed_in ? "Not connected" : root.no_premium ? "Connected, but this account doesn't have Premium, so no music plays." : "Connected";
+                                                    description: !root.signed_in ? "Not connected" : root.no_premium ? "Connected. No Premium, so no music plays." : "Connected";
                                                     control-width: 200px;
                                                     if root.signed_in : TextButton {
                                                         x: 0px;
@@ -9805,9 +9805,9 @@ export component AppWindow inherits Window {
                             title: "Use an account with Spotify Premium";
                             text: "Spotify's rule: the app only works if the account that made it has Premium.";
                         }
-                        Rectangle { height: 16px; }
+                        Rectangle { height: 14px; }
                         VerticalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
                             GuideStep {
                                 number: 1;
                                 title: "Open the Spotify developer dashboard";
@@ -9857,7 +9857,7 @@ export component AppWindow inherits Window {
                             font-size: 12px;
                             wrap: word-wrap;
                         }
-                        Rectangle { height: 24px; }
+                        Rectangle { height: 20px; }
                         HorizontalLayout {
                             spacing: 10px;
                             TextButton {
