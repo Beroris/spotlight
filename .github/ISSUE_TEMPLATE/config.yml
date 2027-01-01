@@ -1,0 +1,6 @@
+# Reports go through the form, so that each says what happened.
+blank_issues_enabled: false
+contact_links:
+  - name: Report a safety problem privately
+    url: https://github.com/Beroris/spotlight/security/advisories/new
+    about: For anything that could put people's files or accounts at risk. Only the people who look after Spotlight see it.
