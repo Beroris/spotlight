@@ -171,6 +171,8 @@ Leave out `--install` to only build, into `dist/linux` and the download beside i
   The downloads can't send to Last.fm: that needs a build with your own Last.fm API key.
 - If Spotlight ever closes on an error, what went wrong is in `crash.log` in that same folder.
 - The update check asks GitHub's public API for the latest release. It sends nothing about you.
+- "Report a problem" in Settings opens a form on GitHub in your browser. The address has Spotlight's
+  version and your system's in it, and nothing is posted until you press Submit there.
 - Sound goes through librespot. The Web API login asks Spotify for these permissions:
   `app-remote-control`, `streaming`, `user-read-email`, `user-read-private`,
   `user-read-playback-state`, `user-modify-playback-state`, `user-read-currently-playing`,

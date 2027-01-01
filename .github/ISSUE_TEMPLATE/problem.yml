@@ -1,0 +1,50 @@
+name: Report a problem
+description: Something in Spotlight is broken or not how you'd expect.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us. A few sentences are enough.
+
+        **Reports are public.** Please leave out passwords and private details, and check your pictures for them too.
+
+        Is it a safety problem, one that could put people's files or accounts at risk? Please [report it privately](https://github.com/Beroris/spotlight/security/advisories/new) instead.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you were doing, and what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: picture
+    attributes:
+      label: A picture, if it helps
+      description: Paste one here, or drag it in.
+
+  - type: input
+    id: version
+    attributes:
+      label: Spotlight's version
+      description: Not sure? Just say so.
+      placeholder: 1.13.0
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      placeholder: Windows 11, macOS 15.4 or Ubuntu 24.04
+    validations:
+      required: true

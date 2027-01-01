@@ -3845,6 +3845,9 @@ export component AppWindow inherits Window {
     callback check_for_update();
     callback install_update();
     callback open_update_notes();
+    // What reporting a problem fills in on GitHub's form.
+    in property <string> report_note;
+    callback report_problem();
 
     // Settings
     in-out property <bool> artwork_enabled: true;
@@ -7518,6 +7521,20 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                                 if root.is-windows : SettingToggle { label: "Check for updates"; description: "Look for a new version when Spotlight opens, and once a day."; checked <=> root.check_for_updates; toggled => { root.save_settings(); } }
+                                            }
+
+                                            SettingsGroup {
+                                                title: "About";
+                                                SettingRow {
+                                                    label: "Report a problem";
+                                                    description: root.report_note;
+                                                    control-width: 112px;
+                                                    TextButton {
+                                                        text: "Open GitHub";
+                                                        button-width: 112px;
+                                                        clicked => { root.report_problem(); }
+                                                    }
+                                                }
                                             }
 
                                             SettingsGroup {
