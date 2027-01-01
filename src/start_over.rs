@@ -15,6 +15,8 @@ use std::{
 const NOTE: &str = "start-over";
 /// What the note says once it no longer counts, in case it can't be removed.
 const DONE: &[u8] = b"done";
+/// There while a note that no longer counts can't be changed, so that the next start knows too.
+const CALLED_OFF: &str = "start-over-called-off";
 /// Held by this copy while it runs: see `single_instance_name`.
 const RUNNING: &str = "running.lock";
 /// Until when Spotify asked not to be asked for anything. A reset doesn't end that wait, and asking
@@ -33,6 +35,7 @@ pub fn ask() -> anyhow::Result<()> {
     let note = crate::config::config_dir()?.join(NOTE);
     let mut asked = asked();
     retrying(|| fs::write(&note, b""))?;
+    retrying(|| gone(&note.with_file_name(CALLED_OFF)))?;
     *asked = true;
     Ok(())
 }
@@ -46,6 +49,10 @@ pub fn if_asked() -> Option<String> {
 fn empty(folder: &Path) -> Option<String> {
     const UNFINISHED: &str = "Reset failed to finish. Try it again in Settings.";
     let note = folder.join(NOTE);
+    if folder.join(CALLED_OFF).exists() {
+        call_off(&note);
+        return None;
+    }
     let started = retrying(|| match fs::read(&note) {
         Ok(says) if says == DONE => Ok(false),
         // It stays until the end, so that a reset cut short by a power cut is finished the next
@@ -79,11 +86,13 @@ fn empty(folder: &Path) -> Option<String> {
 }
 
 /// Takes the note back: from now on the folder holds what's new, which the next start mustn't
-/// erase. While something else has the note open, it goes on trying behind the app.
+/// erase. While something else has the note open, it goes on trying behind the app, and leaves
+/// word beside it in case the app quits first.
 fn call_off(note: &Path) {
     if retrying(|| take_back(note)).is_ok() {
         return;
     }
+    let _ = retrying(|| fs::write(note.with_file_name(CALLED_OFF), b""));
     let note = note.to_path_buf();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -97,8 +106,13 @@ fn call_off(note: &Path) {
 
 /// A note that only says it's done is as good as none.
 fn take_back(note: &Path) -> io::Result<()> {
-    match fs::remove_file(note) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => fs::write(note, DONE),
+    gone(note).or_else(|_| fs::write(note, DONE))?;
+    gone(&note.with_file_name(CALLED_OFF))
+}
+
+fn gone(file: &Path) -> io::Result<()> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
@@ -189,13 +203,20 @@ mod tests {
         fs::write(folder.join("config.json"), b"mine").unwrap();
         assert!(empty(&folder).unwrap().contains("failed to finish"));
         assert!(folder.join("config.json").exists());
+        assert!(folder.join(CALLED_OFF).exists(), "the next start must know too");
         // Let go of, and it's taken back while the app runs.
         fs::remove_dir(&note).unwrap();
         fs::write(&note, b"").unwrap();
         std::thread::sleep(Duration::from_millis(1_500));
-        assert!(!note.exists());
+        assert!(!note.exists() && !folder.join(CALLED_OFF).exists());
         assert!(empty(&folder).is_none());
         assert!(folder.join("config.json").exists());
+        // Let go of only after the app quit: the next start takes it back and erases nothing.
+        fs::write(&note, b"started").unwrap();
+        fs::write(folder.join(CALLED_OFF), b"").unwrap();
+        assert!(empty(&folder).is_none());
+        assert!(folder.join("config.json").exists());
+        assert!(!note.exists() && !folder.join(CALLED_OFF).exists());
         fs::remove_dir_all(&folder).unwrap();
     }
 }

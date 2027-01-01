@@ -14840,11 +14840,13 @@ fn ensure_same_session(guard: &AppState, session: u64) -> Result<()> {
 }
 
 /// Has this PC's player signed in to in the browser. A sign-in nobody finishes ends by itself:
-/// it held up every song played on this PC after it, until Spotlight was closed.
-async fn sign_in_for_player(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>, client_id: &str) -> Result<TokenStore> {
+/// it held up every song played on this PC after it, until Spotlight was closed. Errs without
+/// opening the browser if the account of `session` has signed out.
+async fn sign_in_for_player(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateMutex<AppState>>, client_id: &str, session: u64) -> Result<TokenStore> {
     const WITHIN: Duration = Duration::from_secs(10 * 60);
     let music_waits = {
         let mut guard = state.lock().unwrap();
+        ensure_same_session(&guard, session)?;
         guard.signing_in_player = true;
         guard.on_its_way_here().is_some()
     };
@@ -14870,7 +14872,10 @@ async fn sign_in_for_player(ui_weak: &slint::Weak<AppWindow>, state: &Arc<StateM
     });
     let token = auth::login_for_local_playback(client_id).await;
     unfinished.abort();
-    state.lock().unwrap().signing_in_player = false;
+    let mut guard = state.lock().unwrap();
+    guard.signing_in_player = false;
+    // Signing out ended it: that it wasn't finished is no news then.
+    ensure_same_session(&guard, session)?;
     token
 }
 
@@ -15016,7 +15021,7 @@ async fn start_local_playback(
                     Err(error) if !allow_browser_sign_in => return Err(error),
                     Err(_) => {
                         premium_in_doubt = true;
-                        let local_token = sign_in_for_player(&ui_weak, &state, &local_client_id).await?;
+                        let local_token = sign_in_for_player(&ui_weak, &state, &local_client_id, session).await?;
                         keep_local_playback_token(&state, session, local_token)?
                     }
                 }
@@ -15028,7 +15033,7 @@ async fn start_local_playback(
                 return Err(auth::SignInExpired::needed().into());
             }
             premium_in_doubt = true;
-            let local_token = sign_in_for_player(&ui_weak, &state, &local_client_id).await?;
+            let local_token = sign_in_for_player(&ui_weak, &state, &local_client_id, session).await?;
             keep_local_playback_token(&state, session, local_token)?
         }
     };
