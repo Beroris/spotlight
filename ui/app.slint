@@ -3570,6 +3570,37 @@ component GuidePage inherits Rectangle {
     }
 }
 
+// What setting up needs, said where it matters: the need, and under it the reason.
+component GuideNote inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    height: note-text.preferred-height + 24px;
+    border-radius: 12px;
+    background: AppTheme.text.with-alpha(0.04);
+    border-width: 1px;
+    border-color: AppTheme.text.with-alpha(0.07);
+    note-text := VerticalLayout {
+        x: 14px;
+        y: 12px;
+        width: root.width - 28px;
+        height: self.preferred-height;
+        spacing: 3px;
+        Text {
+            text: root.title;
+            color: AppTheme.text;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.text;
+            color: AppTheme.subtle-text;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 // A numbered step in making a Spotify app, with room on the right for a button.
 component GuideStep inherits Rectangle {
     in property <int> number;
@@ -3706,6 +3737,8 @@ export component AppWindow inherits Window {
     // Spotify refuses the song in the player bar, and it's asked for again soon.
     in-out property <bool> waits_for_spotify: false;
     in-out property <string> player_status: "Offline";
+    // Spotify lets other apps play music only for Premium accounts, and this one has none.
+    in-out property <bool> no_premium: false;
     in-out property <bool> signed_in: false;
     in-out property <string> track_title: "Nothing playing";
     in-out property <[string]> track_artists: [""];
@@ -4316,8 +4349,10 @@ export component AppWindow inherits Window {
     // The settings button sits straight after the search box.
     // So does the note about the sign-in, which is clicked to put it right.
     property <length> caption-search-right: search-box.absolute-position.x + search-box.width + 48px
-        + (root.trouble-is-sign-in && root.signed_in ? 240px : 0px);
+        + (root.trouble-opens && root.signed_in ? 240px : 0px);
     property <bool> trouble-is-sign-in: !root.waits_for_spotify && root.sync_trouble == "Reconnect Spotify in Settings";
+    // Whether the note about it is pressed to put it right.
+    property <bool> trouble-opens: root.no_premium || root.trouble-is-sign-in;
     // Settings turns to its first page as it opens, so this is asked for after that.
     property <bool> wants-account: false;
     function open-account-settings() {
@@ -4343,8 +4378,9 @@ export component AppWindow inherits Window {
     // choices to finish. It opens by itself while nobody is signed in.
     in-out property <int> onboarding_step: 0;
     // How connecting is going: "" before it starts, "library" while the browser asks to let
-    // Spotlight in, "player" while it asks again for playing on this PC, then "done" or
-    // "failed".
+    // Spotlight in, "player" while it asks again for playing on this PC, then "done", "failed"
+    // or, if only the second went wrong, "player-failed". "checking" is the player looked at
+    // again without the browser.
     in-out property <string> connect_stage: "";
     in-out property <string> connect_error: "";
     // Whether playing on this PC was signed in too, or put off.
@@ -4353,11 +4389,20 @@ export component AppWindow inherits Window {
     callback copy_text(string) -> bool;
     // Stops waiting on the browser for whichever sign-in is open.
     callback cancel_sign_in();
+    // Has another go at playing on this computer, signing in for it if needed.
+    callback set_up_player();
+    // Signs out, to set up again with an account that has Premium.
+    callback use_another_account();
+    // Opens the page of the guide that says what's wrong with the account.
+    public function show-account-trouble() {
+        root.show_settings = false;
+        root.onboarding_step = 3;
+    }
     // What's wrong with a Client ID, or nothing.
     pure callback client_id_problem(string) -> string;
     property <bool> onboarding-shown: root.onboarding_step > 0 && !root.show_settings && !root.mini_mode;
     property <bool> top-connect-shown: !root.signed_in && !root.onboarding-shown;
-    property <bool> connect-busy: root.connect_stage == "library" || root.connect_stage == "player";
+    property <bool> connect-busy: root.connect_stage == "library" || root.connect_stage == "player" || root.connect_stage == "checking";
     changed connect_stage => {
         if (root.connect_stage == "done" && root.onboarding_step == 3) {
             root.onboarding_step = 4;
@@ -5501,7 +5546,7 @@ export component AppWindow inherits Window {
                         // box in one that has it anyway.
                         min-width: max(0px, 94px - (root.window-room - 1100px) * 0.6);
                         // Quiet, and only while it lasts, so the app doesn't look stuck.
-                        if (root.waits_for_spotify || root.sync_trouble != "") && root.signed_in : Rectangle {
+                        if (root.no_premium || root.waits_for_spotify || root.sync_trouble != "") && root.signed_in : Rectangle {
                             // The short words stand in when the full ones don't fit. Both are always
                             // here: a text that picked its words by another's width would have
                             // Slint measure one inside the other, which crashes it.
@@ -5510,7 +5555,7 @@ export component AppWindow inherits Window {
                             width: min(parent.width - 8px, ceil((self.in-full ? trouble-full.preferred-width : trouble-short.preferred-width) / 1px) * 1px + 38px);
                             height: 28px;
                             border-radius: 14px;
-                            background: AppTheme.text.with-alpha(trouble-touch.has-hover && root.trouble-is-sign-in ? 0.09 : 0.05);
+                            background: AppTheme.text.with-alpha(trouble-touch.has-hover && root.trouble-opens ? 0.09 : 0.05);
                             animate background { duration: AppTheme.motion-duration; easing: ease-out; }
                             Rectangle {
                                 x: 13px;
@@ -5524,7 +5569,7 @@ export component AppWindow inherits Window {
                                 width: parent.width - 37px;
                                 height: parent.height;
                                 visible: parent.in-full;
-                                text: root.waits_for_spotify ? "Spotify isn't letting songs play" : root.sync_trouble;
+                                text: root.no_premium ? "No Spotify Premium" : root.waits_for_spotify ? "Spotify isn't letting songs play" : root.sync_trouble;
                                 color: AppTheme.secondary-text;
                                 font-size: 12px;
                                 vertical-alignment: center;
@@ -5535,16 +5580,18 @@ export component AppWindow inherits Window {
                                 width: parent.width - 37px;
                                 height: parent.height;
                                 visible: !parent.in-full;
-                                text: root.waits_for_spotify ? "Waiting to play" : root.sync_trouble_short;
+                                text: root.no_premium ? "No Premium" : root.waits_for_spotify ? "Waiting to play" : root.sync_trouble_short;
                                 color: AppTheme.secondary-text;
                                 font-size: 12px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
                             trouble-touch := TouchArea {
-                                mouse-cursor: root.trouble-is-sign-in ? pointer : default;
+                                mouse-cursor: root.trouble-opens ? pointer : default;
                                 clicked => {
-                                    if (root.trouble-is-sign-in) {
+                                    if (root.no_premium) {
+                                        root.show-account-trouble();
+                                    } else if (root.trouble-is-sign-in) {
                                         root.open-account-settings();
                                     }
                                 }
@@ -7948,7 +7995,7 @@ export component AppWindow inherits Window {
                                                 title: "Other apps";
                                                 SettingToggle {
                                                     label: "Control from other apps";
-                                                    description: "Let assistants like Claude play, pause and choose music here, from this computer or another on your network.";
+                                                    description: "Let assistants like Claude play, pause and choose music here, from this computer or another on the same network. Switch it off on networks you share with strangers.";
                                                     checked <=> root.remote_control;
                                                     toggled => { root.remote_control_changed(root.remote_control); }
                                                 }
@@ -7987,7 +8034,7 @@ export component AppWindow inherits Window {
                                             SettingsGroup {
                                                 SettingRow {
                                                     label: "Spotify";
-                                                    description: root.signed_in ? "Connected" : "Not connected";
+                                                    description: !root.signed_in ? "Not connected" : root.no_premium ? "Connected. No Premium, so no music plays." : "Connected";
                                                     control-width: 200px;
                                                     if root.signed_in : TextButton {
                                                         x: 0px;
@@ -8178,7 +8225,7 @@ export component AppWindow inherits Window {
                                                 title: "Start over";
                                                 SettingRow {
                                                     label: "Reset app data";
-                                                    description: "Erases your settings and sign-in on " + root.this-computer + ".";
+                                                    description: "Erases your settings, sign-in, listening history, saved mixes and songs on " + root.this-computer + ".";
                                                     control-width: 170px;
                                                     TextButton {
                                                         x: 170px - self.width;
@@ -9715,6 +9762,11 @@ export component AppWindow inherits Window {
                         title: "Welcome to Spotlight";
                         lead: "Your Spotify music in a player that opens in an instant and stays light while it plays.";
 
+                        GuideNote {
+                            title: "Spotlight needs Spotify Premium";
+                            text: "Spotify only lets apps like this one play music for Premium accounts.";
+                        }
+                        Rectangle { height: 20px; }
                         VerticalLayout {
                             spacing: 12px;
                             for point in [
@@ -9744,7 +9796,7 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             Text {
-                                text: "Needs Spotify Premium. Setting up takes about two minutes.";
+                                text: "Setting up takes about two minutes.";
                                 color: AppTheme.muted-text;
                                 font-size: 12px;
                                 vertical-alignment: center;
@@ -9766,12 +9818,17 @@ export component AppWindow inherits Window {
                         lead: "Spotify lets players like Spotlight in through an app you create on its developer site. It's free and takes a minute.";
                         property <bool> copied: false;
 
+                        GuideNote {
+                            title: "Use an account with Spotify Premium";
+                            text: "Spotify's rule: the app only works if the account that made it has Premium.";
+                        }
+                        Rectangle { height: 14px; }
                         VerticalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
                             GuideStep {
                                 number: 1;
                                 title: "Open the Spotify developer dashboard";
-                                detail: "Sign in with your Spotify account.";
+                                detail: "Sign in with your Premium account.";
                                 control-width: 92px;
                                 TextButton {
                                     text: "Open";
@@ -9817,7 +9874,7 @@ export component AppWindow inherits Window {
                             font-size: 12px;
                             wrap: word-wrap;
                         }
-                        Rectangle { height: 24px; }
+                        Rectangle { height: 20px; }
                         HorizontalLayout {
                             spacing: 10px;
                             TextButton {
@@ -9839,8 +9896,16 @@ export component AppWindow inherits Window {
                     // Connecting
                     if root.onboarding_step == 3 : connect-page := GuidePage {
                         property <string> problem: root.client_id_problem(root.client_id);
-                        title: root.connect_stage == "player" ? "Almost there" : (root.signed_in ? "Connected" : "Connect your account");
+                        // What went wrong with an account that is signed in otherwise.
+                        property <bool> player-trouble: root.signed_in && !root.connect-busy && (root.no_premium || root.connect_stage == "player-failed" || root.connect_stage == "failed");
+                        property <bool> in-trouble: self.player-trouble || (!root.signed_in && root.connect_stage == "failed");
+                        title: root.connect_stage == "player" ? "Almost there"
+                            : root.signed_in && root.no_premium ? "This account doesn't have Premium"
+                            : self.player-trouble ? (root.connect_stage == "failed" ? "Couldn't reconnect" : "Music can't play here yet")
+                            : root.signed_in ? "Connected" : "Connect your account";
                         lead: root.connect_stage == "player" ? "Spotlight can see your music now."
+                            : root.signed_in && root.no_premium ? "Spotify only lets other apps play music on Premium accounts, so Spotlight can't play here."
+                            : self.player-trouble ? (root.connect_stage == "failed" ? "Nothing changed, and Spotlight is still signed in as before." : "Spotlight can see your music, but not play it.")
                             : root.signed_in ? "Spotlight is signed in to your Spotify account."
                             : "On your app's page on the dashboard, open Settings and copy its Client ID.";
 
@@ -9867,9 +9932,9 @@ export component AppWindow inherits Window {
                         if root.signed_in || root.connect_stage != "" : Rectangle {
                             height: status-rows.preferred-height + 24px;
                             border-radius: 12px;
-                            background: root.connect_stage == "failed" ? AppTheme.danger.with-alpha(0.1) : AppTheme.text.with-alpha(0.04);
+                            background: connect-page.in-trouble ? AppTheme.danger.with-alpha(0.1) : AppTheme.text.with-alpha(0.04);
                             border-width: 1px;
-                            border-color: root.connect_stage == "failed" ? AppTheme.danger.with-alpha(0.35) : AppTheme.text.with-alpha(0.07);
+                            border-color: connect-page.in-trouble ? AppTheme.danger.with-alpha(0.35) : AppTheme.text.with-alpha(0.07);
 
                             status-rows := HorizontalLayout {
                                 x: 14px;
@@ -9881,7 +9946,7 @@ export component AppWindow inherits Window {
                                     alignment: start;
                                     padding-top: 2px;
                                     if root.connect-busy : WaitingDots { paused: root.window_hidden; }
-                                    if root.signed_in && !root.connect-busy : Path {
+                                    if root.signed_in && !root.connect-busy && !connect-page.player-trouble : Path {
                                         width: 16px;
                                         height: 14px;
                                         viewbox-width: 16;
@@ -9891,7 +9956,7 @@ export component AppWindow inherits Window {
                                         stroke: AppTheme.accent-ink;
                                         stroke-width: 2px;
                                     }
-                                    if root.connect_stage == "failed" && !root.signed_in : Rectangle {
+                                    if connect-page.in-trouble : Rectangle {
                                         width: 16px;
                                         height: 16px;
                                         border-radius: 8px;
@@ -9902,7 +9967,9 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 3px;
                                     Text {
-                                        text: root.signed_in && !root.connect-busy ? "You're connected."
+                                        text: connect-page.player-trouble ? (root.no_premium ? "Sign in with a Premium account, or upgrade this one." : root.connect_stage == "failed" ? "Spotify didn't take it." : "Playing on " + root.this-computer + " isn't set up.")
+                                            : root.connect_stage == "checking" ? "Checking your account."
+                                            : root.signed_in && !root.connect-busy ? "You're connected."
                                             : root.connect_stage == "library" ? "Agree in your browser to let Spotlight in."
                                             : root.connect_stage == "player" ? "One more: agree again so Spotlight can play music on " + root.this-computer + "."
                                             : "Couldn't connect.";
@@ -9912,7 +9979,9 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: root.signed_in && !root.connect-busy ? (root.player_ready ? "Your library is here, and music plays on " + root.this-computer + "." : "Your library is here. Playing on " + root.this-computer + " is set up the first time you press play.")
+                                        text: connect-page.player-trouble ? (root.no_premium && root.connect_error == "" ? "Upgrading is done on Spotify's website. Press Check again once you have." : root.connect_error)
+                                            : root.connect_stage == "checking" ? "This takes a few seconds."
+                                            : root.signed_in && !root.connect-busy ? (root.player_ready ? "Your library is here, and music plays on " + root.this-computer + "." : "Your library is here. Playing on " + root.this-computer + " is set up the first time you press play.")
                                             : root.connect_stage == "library" ? "Seeing an error from Spotify instead? Check the Client ID, and that the Redirect URI matches exactly."
                                             : root.connect_stage == "player" ? "This second sign-in is Spotify's own, for its player."
                                             : root.connect_error;
@@ -9920,7 +9989,17 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
-                                    if root.connect-busy : HorizontalLayout {
+                                    if connect-page.player-trouble && root.no_premium : HorizontalLayout {
+                                        padding-top: 4px;
+                                        alignment: start;
+                                        LinkText {
+                                            text: "See Spotify Premium";
+                                            size: 12px;
+                                            tint: AppTheme.accent-ink;
+                                            clicked => { root.open_link("https://www.spotify.com/premium/"); }
+                                        }
+                                    }
+                                    if root.connect-busy && root.connect_stage != "checking" : HorizontalLayout {
                                         padding-top: 4px;
                                         alignment: start;
                                         LinkText {
@@ -9960,7 +10039,36 @@ export component AppWindow inherits Window {
                                     root.connect_spotify();
                                 }
                             }
-                            if root.signed_in : TextButton {
+                            if connect-page.player-trouble && root.no_premium : TextButton {
+                                text: "Check again";
+                                button-width: 112px;
+                                clicked => { root.set_up_player(); }
+                            }
+                            if connect-page.player-trouble && root.no_premium : TextButton {
+                                text: "Use another account";
+                                primary: true;
+                                button-width: 164px;
+                                clicked => { root.use_another_account(); }
+                            }
+                            if connect-page.player-trouble && !root.no_premium : TextButton {
+                                text: "Skip for now";
+                                ghost: true;
+                                button-width: 112px;
+                                clicked => { root.onboarding_step = 4; }
+                            }
+                            if connect-page.player-trouble && !root.no_premium : TextButton {
+                                text: "Try again";
+                                primary: true;
+                                button-width: 112px;
+                                clicked => {
+                                    if (root.connect_stage == "failed") {
+                                        root.connect_spotify();
+                                    } else {
+                                        root.set_up_player();
+                                    }
+                                }
+                            }
+                            if root.signed_in && !connect-page.player-trouble : TextButton {
                                 text: "Next";
                                 primary: true;
                                 button-width: 112px;

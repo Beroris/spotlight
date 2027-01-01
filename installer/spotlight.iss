@@ -185,7 +185,7 @@ begin
   end;
   if (CurUninstallStep = usPostUninstall) and DirExists(SettingsFolder()) and not UninstallSilent() then
   begin
-    if MsgBox('Also remove your Spotlight settings, sign-in and saved covers?' #13#10#13#10 'Keep them if you might install Spotlight again.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    if MsgBox('Also remove everything Spotlight keeps on this PC: settings, sign-in, listening history, saved mixes and saved songs?' #13#10#13#10 'Keep them if you might install Spotlight again.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(SettingsFolder(), True, True, True);
   end;
 end;

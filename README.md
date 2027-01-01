@@ -4,32 +4,36 @@ A Spotify player for Windows, the Mac and Linux that feels instant. It's native 
 with no browser inside, it animates at your monitor's full refresh rate, and when you leave it
 alone it all but disappears: no frames drawn, next to no CPU, and its idle memory handed back.
 
+**You need Spotify Premium.** Spotify only lets apps like this one play music for Premium
+accounts, and the Spotify app you make while setting up only works if the account that made it has
+Premium. With a free account, Spotlight can't play anything.
+
 ## Install
 
-Download **`Spotlight-1.13.0-Setup.exe`** from the
+Download **`Spotlight-1.14.0-Setup.exe`** from the
 [latest release](https://github.com/Beroris/spotlight/releases/latest) and run it. It installs for
 your account, adds Spotlight to the Start menu and can start it in the tray when you sign in.
 Uninstall it from Settings → Apps.
 
-Rather not install anything? Take **`Spotlight-1.13.0-Portable.exe`** instead. It runs from
+Rather not install anything? Take **`Spotlight-1.14.0-Portable.exe`** instead. It runs from
 anywhere and keeps its settings in a "Spotlight settings" folder beside itself.
 
-You need Windows 10 (version 1809) or later, 64-bit, and Spotify Premium to play music on this PC.
+You need Spotify Premium and Windows 10 (version 1809) or later, 64-bit.
 
 ### On a Mac
 
-Download **`Spotlight-1.13.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
+Download **`Spotlight-1.14.0-macOS.zip`**, open it and drag Spotlight into Applications. It's for
 Macs with Apple silicon (M1 or later) on macOS 11 or later. The app isn't signed by Apple, so the
 first time, macOS refuses to open it: go to System Settings → Privacy & Security and press
 **Open Anyway** beside Spotlight.
 
 ### On Linux
 
-Download **`Spotlight-1.13.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
+Download **`Spotlight-1.14.0-Linux-x86_64.tar.gz`**, unpack it and run its install script:
 
 ```sh
-tar -xzf Spotlight-1.13.0-Linux-x86_64.tar.gz
-Spotlight-1.13.0/install.sh
+tar -xzf Spotlight-1.14.0-Linux-x86_64.tar.gz
+Spotlight-1.14.0/install.sh
 ```
 
 It installs for your user, without root, and adds Spotlight to your app launcher. Settings live in
@@ -57,8 +61,8 @@ Spotlight signs in through a Spotify app of your own, which takes a minute to ma
 guide walks you through it the first time Spotlight opens, and opens again whenever you're
 signed out. By hand:
 
-1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard) and create an app.
-   If you already have one, you can use that.
+1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard), sign in
+   with your Premium account and create an app. If you already have one, you can use that.
 2. Add this redirect URI to it, exactly:
 
    ```text
@@ -157,11 +161,14 @@ Leave out `--install` to only build, into `dist/linux` and the download beside i
 
 ## Notes
 
-- Settings, the sign-in, saved covers, where the music was left and the last 50 songs played here live in
-  `%LOCALAPPDATA%\Spotlight`, or in "Spotlight settings" beside the portable copy. The sign-in
-  tokens are stored unencrypted.
+- Settings, the sign-in, saved covers and songs, your mixes, where the music was left and what was
+  played here live in `%LOCALAPPDATA%\Spotlight`, or in "Spotlight settings" beside the portable
+  copy. The sign-in tokens are stored unencrypted. To erase it, switch on
+  Developer options in Settings, then use Reset app data on the Developer page.
 - Spotify doesn't count songs that Spotlight plays: they don't reach your Spotify listening
-  history, Wrapped or Last.fm. Spotlight keeps its own list for Recently played.
+  history or Wrapped, or a Last.fm account you linked to Spotify. Spotlight keeps its own list for
+  Recently played, and sends your plays to ListenBrainz or your own hub only if you connect one.
+  The downloads can't send to Last.fm: that needs a build with your own Last.fm API key.
 - If Spotlight ever closes on an error, what went wrong is in `crash.log` in that same folder.
 - The update check asks GitHub's public API for the latest release. It sends nothing about you.
 - "Report a problem" in Settings opens a form on GitHub in your browser. The address has Spotlight's

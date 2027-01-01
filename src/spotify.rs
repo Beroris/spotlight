@@ -1011,6 +1011,14 @@ impl std::fmt::Display for RequestRefused {
 
 impl std::error::Error for RequestRefused {}
 
+/// Whether Spotify refuses because the account that made the developer app has no Premium. It then
+/// takes nothing at all from that app.
+pub fn wants_premium(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RequestRefused>()
+        .is_some_and(|refused| refused.status == StatusCode::FORBIDDEN && refused.message.to_ascii_lowercase().contains("premium"))
+}
+
 /// Whether Spotify said that what was asked for isn't to be had at this address, and so did
 /// nothing.
 fn address_refused(error: &anyhow::Error) -> bool {
@@ -1028,7 +1036,15 @@ fn endpoint_with_device(base: &str, device_id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{address_refused, join_in_order, later_pages, left_of, over_at, request_kind, DayCount, KeptWait, RateLimitError, RequestRefused, DAY_SECS};
+    use super::{address_refused, join_in_order, later_pages, left_of, over_at, request_kind, wants_premium, DayCount, KeptWait, RateLimitError, RequestRefused, DAY_SECS};
+
+    #[test]
+    fn a_developer_app_without_premium_is_told_from_other_refusals() {
+        let refused = |status, message: &str| RequestRefused { status, message: message.into() }.into();
+        assert!(wants_premium(&refused(reqwest::StatusCode::FORBIDDEN, "Active premium subscription required for the owner of the app.")));
+        assert!(!wants_premium(&refused(reqwest::StatusCode::FORBIDDEN, "User not registered in the Developer Dashboard")));
+        assert!(!wants_premium(&anyhow::anyhow!("premium")));
+    }
 
     #[test]
     fn a_wait_from_before_counts_for_the_same_client_id_while_it_lasts() {

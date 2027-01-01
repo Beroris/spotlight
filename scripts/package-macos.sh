@@ -61,11 +61,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Spotlight shows up as a device in Spotify on your phone and other computers.</string>
-    <key>NSBonjourServices</key>
-    <array>
-        <string>_spotify-connect._tcp</string>
-    </array>
+    <string>Spotlight connects to your home hub, if you set one up.</string>
 </dict>
 </plist>
 EOF

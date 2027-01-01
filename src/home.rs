@@ -9,13 +9,11 @@
 use std::{collections::{HashMap, HashSet}, path::Path, sync::Arc};
 
 use anyhow::{anyhow, Result};
-use librespot::{
-    core::{Session, SpotifyUri},
-    metadata::{Album, Artist, Metadata, Track},
-    protocol::{
-        extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
-        extension_kind::ExtensionKind,
-    },
+use librespot_core::{Session, SpotifyUri};
+use librespot_metadata::{Album, Artist, Metadata, Track};
+use librespot_protocol::{
+    extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
+    extension_kind::ExtensionKind,
 };
 use protobuf::{EnumOrUnknown, Message};
 use reqwest::Method;
@@ -741,7 +739,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a Spotify login"]
     async fn real_home_and_mix_can_be_read() {
-        use librespot::core::{authentication::Credentials, SessionConfig};
+        use librespot_core::{authentication::Credentials, SessionConfig};
 
         let token = std::env::var("SPOTLIGHT_PROBE_TOKEN").expect("token");
         let session = Session::new(SessionConfig::default(), None);

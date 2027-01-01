@@ -1,6 +1,6 @@
 [package]
 name = "spotlight"
-version = "1.13.0"
+version = "1.14.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/Beroris/spotlight"
@@ -21,11 +21,14 @@ base64 = "0.22"
 dirs = "5"
 global-hotkey = "0.6"
 mimalloc = { version = "0.1", default-features = false }
-librespot = "0.8"
+# librespot's parts by themselves. The `librespot` package would bring `librespot-discovery` with it,
+# a server that anyone on the network can reach.
 librespot-connect = "0.8"
 librespot-core = "0.8"
+librespot-metadata = "0.8"
 librespot-oauth = "0.8"
 librespot-playback = { version = "0.8", default-features = true }
+librespot-protocol = "0.8"
 # Asks Spotify for many songs in one request, which librespot only does one at a time.
 # The same version librespot already builds.
 protobuf = "3.7"
@@ -39,7 +42,6 @@ serde_json = "1"
 sha2 = "0.10"
 # Last.fm signs its calls with MD5. The same family as sha2.
 md5 = { package = "md-5", version = "0.10" }
-single-instance = "0.3"
 slint = { version = "1.7", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg"] }
 # Slint's own window backend, patched below, for opening in the tray with the window kept hidden.
 i-slint-backend-winit = { version = "=1.16.1", default-features = false }
@@ -99,6 +101,9 @@ cpal = "0.16"
 libc = "0.2"
 
 # The Mac's window, clipboard and Now Playing. The same versions Slint's window backend already builds.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+single-instance = "0.3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"

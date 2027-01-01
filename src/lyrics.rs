@@ -3,7 +3,7 @@
 //! unexpected becomes "no lyrics" or an error message, never a crash.
 
 use anyhow::{anyhow, Result};
-use librespot::core::{Session, SpotifyId};
+use librespot_core::{Session, SpotifyId};
 use reqwest::{
     header::{HeaderMap, HeaderValue},
     Method,
@@ -179,7 +179,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a Spotify login"]
     async fn real_lyrics_can_be_read() {
-        use librespot::core::{authentication::Credentials, SessionConfig};
+        use librespot_core::{authentication::Credentials, SessionConfig};
 
         let token = std::env::var("SPOTLIGHT_PROBE_TOKEN").expect("token");
         let song = std::env::var("SPOTLIGHT_PROBE_SONG").expect("song");

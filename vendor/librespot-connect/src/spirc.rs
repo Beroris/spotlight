@@ -571,7 +571,11 @@ impl Spirc {
         session.connect(credentials, true).await?;
 
         // pre-acquire access_token (we need to be authenticated to retrieve a token)
-        let _ = session.login5().auth_token().await?;
+        let access_token = session.login5().auth_token().await;
+        // Spotlight: Spotify has often said by now that the account has no Premium, which is then
+        // the reason to give, also for a token that didn't come.
+        session.check_premium()?;
+        let _ = access_token?;
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -911,6 +915,9 @@ impl SpircTask {
             return;
         }
 
+        // Spotlight: an account without Premium ends the session, which nothing else would wake
+        // this for.
+        let mut premium = self.session.premium();
         while !self.session.is_invalid() && !self.shutdown {
             let commands = self.commands.as_mut();
             let player_events = self.player_events.as_mut();
@@ -920,6 +927,7 @@ impl SpircTask {
             let allow_context_resolving = !self.update_state && !self.update_volume;
 
             tokio::select! {
+                Ok(()) = premium.changed() => (),
                 // startup of the dealer requires a connection_id, which is retrieved at the very beginning
                 connection_id_update = self.connection_id_update.next() => unwrap! {
                     connection_id_update,
