@@ -29,6 +29,7 @@ mod models;
 mod own_player;
 mod playback;
 mod remote;
+mod report;
 mod saved_mixes;
 mod scrobble;
 mod spotify;
@@ -7746,6 +7747,10 @@ fn stream_row_art(ui_weak: slint::Weak<AppWindow>, generation: u64, urls: Vec<St
 fn bind_updates(ui: &AppWindow, runtime: &Arc<Runtime>, http: reqwest::Client, check_automatically: bool) {
     let kind = updates::this_copy();
     ui.set_app_version(updates::CURRENT_VERSION.into());
+    ui.set_report_note(report::hint(updates::CURRENT_VERSION, &report::system_name()).into());
+    ui.on_report_problem(|| {
+        let _ = webbrowser::open(&report::form_url(updates::CURRENT_VERSION, &report::system_name()));
+    });
     ui.set_update_installs_here(kind.installs_itself());
     UPDATE_AUTO_CHECK.store(check_automatically, Ordering::Relaxed);
 
